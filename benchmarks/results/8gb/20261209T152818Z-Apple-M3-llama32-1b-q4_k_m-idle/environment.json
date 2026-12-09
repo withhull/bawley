@@ -1,0 +1,19 @@
+{
+  "schema": "chine-baseline-env-v1",
+  "started_utc": "20261209T152818Z",
+  "tier": "8gb",
+  "chip": "Apple M3",
+  "memory_bytes": 8589934592,
+  "macos": "27.0.1 (26A434)",
+  "power_source": "AC Power",
+  "chine_commit": "34029a3ba2ab87a0fb8fd8705ffab36d0fd9eef3",
+  "chine_tree_dirty": false,
+  "llama_cpp": "b11695 (pinned, scripts/fetch-llama.sh)",
+  "artifact": "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+  "artifact_bytes": 807694464,
+  "artifact_sha256": "6f85a640a97cf2bf5b8e764087b1e83da0fdb51d7c9fab7d0fece9385611df83",
+  "memory_budget": "2GiB",
+  "kv_precision": "f16",
+  "ignore_eos": true,
+  "shape": {"input": 512, "output": 256, "repetitions": 3, "context": 2048, "rounds": 3}
+}

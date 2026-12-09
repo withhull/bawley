@@ -1,0 +1,97 @@
+{
+  "schema_version": 5,
+  "run_id": "72570dca37449ddc5c7525298de835d012815a302c968acd944f6f1d13187e92",
+  "started_unix_ms": 1796830565437,
+  "device_id": "ba21df61ac2b1321f1d27c2a8de898bbd6fbafa969f5294b8e890a6a144fbc8e",
+  "artifact_id": "6b470519913961bbe92caa28893cf0a840c8a24638a4489bddadc674e27ce727",
+  "plan_id": "a581d16d20cc69cb7213e6af5ea19ca5b8ba47a5c4914467d50b3cce948a7526",
+  "engine": {
+    "engine": "llama.cpp",
+    "certified": false,
+    "backend_abi_version": 1,
+    "worker_protocol_version": 10,
+    "kernels": [
+      "llama.cpp:ngl=99:metal"
+    ],
+    "build_id": "chine 0.2.0 (release)"
+  },
+  "workload": {
+    "suite": "standard-v1",
+    "input_tokens": 512,
+    "output_tokens": 256,
+    "repetitions": 3,
+    "prompt_set": "frozen-synthetic-ids"
+  },
+  "cache_state": "cache-uncontrolled",
+  "samples": [
+    {
+      "prompt_id": "std-512-256-r0",
+      "ttft_ms": 1044.875833,
+      "committed_tokens": 256,
+      "generated_tokens": 256,
+      "visible_chunks": 256,
+      "total_ms": 9674.981875,
+      "gap_p95_ms": 62.501084,
+      "gap_max_ms": 113.218875,
+      "footprint_peak_bytes": 400853392,
+      "logical_read_bytes": 0,
+      "throughput_decode_tps": 29.557743709810097,
+      "worker_total_ms": 8979.989417,
+      "worker_decode_ms": 8627.180833,
+      "notes": []
+    },
+    {
+      "prompt_id": "std-512-256-r1",
+      "ttft_ms": 1340.5630419999998,
+      "committed_tokens": 256,
+      "generated_tokens": 256,
+      "visible_chunks": 256,
+      "total_ms": 10291.329208000001,
+      "gap_p95_ms": 57.630666999999995,
+      "gap_max_ms": 348.435875,
+      "footprint_peak_bytes": 400378256,
+      "logical_read_bytes": 0,
+      "throughput_decode_tps": 28.497244601754716,
+      "worker_total_ms": 9545.938333,
+      "worker_decode_ms": 8948.233542,
+      "notes": []
+    },
+    {
+      "prompt_id": "std-512-256-r2",
+      "ttft_ms": 1159.544833,
+      "committed_tokens": 256,
+      "generated_tokens": 256,
+      "visible_chunks": 256,
+      "total_ms": 9901.981458,
+      "gap_p95_ms": 62.665791,
+      "gap_max_ms": 80.91900000000001,
+      "footprint_peak_bytes": 400378232,
+      "logical_read_bytes": 0,
+      "throughput_decode_tps": 29.1741781237168,
+      "worker_total_ms": 9283.565917,
+      "worker_decode_ms": 8740.606124999998,
+      "notes": []
+    }
+  ],
+  "summary": {
+    "ttft_median_ms": 1159.544833,
+    "ttft_p95_ms": 1340.5630419999998,
+    "throughput_median_tps": 25.853411368809695,
+    "throughput_decode_median_tps": 29.1741781237168,
+    "gap_p95_ms": 62.665791,
+    "completion_rate": 1.0,
+    "footprint_peak_bytes": 400853392
+  },
+  "performance_class": "interactive",
+  "confidence": "estimated",
+  "slow_mode_accepted": false,
+  "caveats": [
+    "suite standard-v1 frozen: frozen workload definition; prompts are synthetic token-id sets derived deterministically from prompt ids, so no private user prompts are collected; standard measurement shape: 512 input / 256 output tokens with exact recorded prompt ids and cache conditions; cache labels are explicit: cold-declared, warm, prefix-hit, or cache-uncontrolled; a first run is not automatically a cold-storage run; reference inputs are compared only through the four-way identity in PRD section 20.1 (R0/R1/T0/T1); draft tokens are never reported as final throughput",
+    "all throughput figures count model tokens from the worker's Done frame: throughput_median_tps is end-to-end (generated tokens / total request time, including TTFT) and throughput_decode_median_tps is (generated - 1) over the worker's first-to-last sampled-token span; ttft_ms, visible_chunks, and the gap percentiles describe the visible stream (user experience), not token production",
+    "experimental backend llama.cpp: uncertified kernels; real weights executed, performance and quality unmeasured",
+    "logical read traffic is measured weight bytes read via positioned reads; not physical SSD counters",
+    "footprint sampled from proc_pid_rusage at ~50ms cadence",
+    "cold-start and warm-cache are separate labels; this run's cache state is declared explicitly",
+    "cache state was not controlled or established; treated as uncontrolled"
+  ]
+}

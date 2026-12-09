@@ -1,0 +1,99 @@
+{
+  "schema_version": 5,
+  "run_id": "bca3ada939217fc971b7520b00733f208a442aec7cc54b03b2298dc376c0bca0",
+  "started_unix_ms": 1796830369578,
+  "device_id": "ba21df61ac2b1321f1d27c2a8de898bbd6fbafa969f5294b8e890a6a144fbc8e",
+  "artifact_id": "1351269b31ef8855d89aabf7e57309ee8970a3482425929299c1cdf977f5544f",
+  "plan_id": "02bde9e33bc6c60326d3f580de1b09f4524c5494141c53b4658aaacad253114e",
+  "engine": {
+    "engine": "llama.cpp",
+    "certified": false,
+    "backend_abi_version": 1,
+    "worker_protocol_version": 10,
+    "kernels": [
+      "llama.cpp:ngl=99:metal"
+    ],
+    "build_id": "chine 0.2.0 (release)"
+  },
+  "workload": {
+    "suite": "standard-v1",
+    "input_tokens": 512,
+    "output_tokens": 256,
+    "repetitions": 3,
+    "prompt_set": "frozen-synthetic-ids",
+    "ignore_eos": true
+  },
+  "cache_state": "cache-uncontrolled",
+  "samples": [
+    {
+      "prompt_id": "std-512-256-r0",
+      "ttft_ms": 641.137292,
+      "committed_tokens": 256,
+      "generated_tokens": 256,
+      "visible_chunks": 256,
+      "total_ms": 3259.322709,
+      "gap_p95_ms": 10.833125,
+      "gap_max_ms": 12.446667,
+      "footprint_peak_bytes": 209700448,
+      "logical_read_bytes": 0,
+      "throughput_decode_tps": 97.41733127160924,
+      "worker_total_ms": 2766.703916,
+      "worker_decode_ms": 2617.604041,
+      "notes": []
+    },
+    {
+      "prompt_id": "std-512-256-r1",
+      "ttft_ms": 299.563625,
+      "committed_tokens": 256,
+      "generated_tokens": 256,
+      "visible_chunks": 256,
+      "total_ms": 3473.6940409999997,
+      "gap_p95_ms": 13.470083,
+      "gap_max_ms": 14.353207999999999,
+      "footprint_peak_bytes": 209749600,
+      "logical_read_bytes": 0,
+      "throughput_decode_tps": 80.37330405433676,
+      "worker_total_ms": 3318.1655,
+      "worker_decode_ms": 3172.69525,
+      "notes": []
+    },
+    {
+      "prompt_id": "std-512-256-r2",
+      "ttft_ms": 298.867958,
+      "committed_tokens": 256,
+      "generated_tokens": 256,
+      "visible_chunks": 256,
+      "total_ms": 3492.220875,
+      "gap_p95_ms": 13.656125,
+      "gap_max_ms": 14.49325,
+      "footprint_peak_bytes": 209340000,
+      "logical_read_bytes": 0,
+      "throughput_decode_tps": 79.87840939846232,
+      "worker_total_ms": 3335.0167920000004,
+      "worker_decode_ms": 3192.352,
+      "notes": []
+    }
+  ],
+  "summary": {
+    "ttft_median_ms": 299.563625,
+    "ttft_p95_ms": 641.137292,
+    "throughput_median_tps": 73.6967611362523,
+    "throughput_decode_median_tps": 80.37330405433676,
+    "gap_p95_ms": 13.656125,
+    "completion_rate": 1.0,
+    "footprint_peak_bytes": 209749600
+  },
+  "performance_class": "interactive",
+  "confidence": "estimated",
+  "slow_mode_accepted": false,
+  "caveats": [
+    "suite standard-v1 frozen: frozen workload definition; prompts are synthetic token-id sets derived deterministically from prompt ids, so no private user prompts are collected; standard measurement shape: 512 input / 256 output tokens with exact recorded prompt ids and cache conditions; cache labels are explicit: cold-declared, warm, prefix-hit, or cache-uncontrolled; a first run is not automatically a cold-storage run; reference inputs are compared only through the four-way identity in PRD section 20.1 (R0/R1/T0/T1); draft tokens are never reported as final throughput",
+    "all throughput figures count model tokens from the worker's Done frame: throughput_median_tps is end-to-end (generated tokens / total request time, including TTFT) and throughput_decode_median_tps is (generated - 1) over the worker's first-to-last sampled-token span; ttft_ms, visible_chunks, and the gap percentiles describe the visible stream (user experience), not token production",
+    "experimental backend llama.cpp: uncertified kernels; real weights executed, performance and quality unmeasured",
+    "logical read traffic is measured weight bytes read via positioned reads; not physical SSD counters",
+    "footprint sampled from proc_pid_rusage at ~50ms cadence",
+    "cold-start and warm-cache are separate labels; this run's cache state is declared explicitly",
+    "cache state was not controlled or established; treated as uncontrolled",
+    "ignore-EOS workload: the model's end-of-sequence token did not end generation, so every engine generated the full output count; decode throughput is comparable, output text past EOS is not meaningful"
+  ]
+}

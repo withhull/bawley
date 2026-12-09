@@ -66,7 +66,8 @@ per row, is [docs/certification-matrix.md](docs/certification-matrix.md).
 | Gemma 3 1B (f16 KV, ignore-EOS) | **1.067 median (0.977–1.197)** — split-K decode attention: 74.2 tok/s steady, up from 65.0; ≥ 0.9 even against llama.cpp's fastest round | **96% (301 vs 289 ms, paired 1.04×)** — prefill chunks of 512 tokens: 324 → 301 ms; **both Phase 1 bars met in this run** |
 | Gemma 3 1B **Q4_0** (with Q4_1 tensors) | **0.932 (0.931/0.932/0.938) — the bar met with margin in every clean fast-mode pair**: 94.2–95.7 steady vs llama's 101.2–102.2. The arc: vectorized gemv loads 86.4 → 91.7, then the shape-adaptive redesign (one-row-per-simdgroup below 2048 rows, multi-row above) → 95.3 (+3.9%); the head is measured at the DRAM ceiling (closed) and the norm stack at its floor | **92% (312 vs 287 ms, paired 1.09×)** — prefill bar met on the first Q4 artifact |
 | Qwen3.5-0.8B **Q4_K_M** (K-quants: Q4_K + Q6_K + Q5_K + F32 GDN projections) | **1.020 (1.028/1.020/1.008) — parity-plus, reproduced across three quiet runs**: 112.71/113.03/111.81 vs 109.62/110.79/110.94. The arc: first-cut 0.866 → three invented/derived forms quiet-reverted → **the verbatim port of the reference lane decomposition** (+17.2% decode, then held) | **104% (267.7 vs 279 ms, paired 0.96 — ahead in every pair)**: the grouped prefill profile relocated the gap to the unsloth F32 GDN projections on the scalar path (171.8 ms = 37.8% of prefill GPU, absent from the Q8_0 control); F32 admitted to the MMA fast path — the class collapses to 6.4 ms and the quiet TTFT moved 384 → 268 ms. **Both Phase 1 bars met; the fifth of five pins** |
-| Qwen3.5-2B **Q4_K_M** (dominant Q6_K; no MTP block) | **1.017 (1.014/1.018/1.017) — parity-plus, ahead in every pair**: 58.44/58.81/57.75 vs 57.62/57.74/56.78. The arc: 0.886 standing → the profile relocated the gap to the unported Q5_K gemv (34.3 GB/s vs our ported Q4_K's 46.5 on the identical shape) → the verbatim port of the reference's Q5_K mul_mv (their `N_R0_Q5_K = 1` form) → **+14.7% decode** | **~100% (paired 1.00; 622/621/657 vs 621/619/668 ms)**: the artifact's F32 GDN projections rode the MMA path from its first run — the scalar class that cost the 0.8B 37.8% of prefill never existed here |
+| Qwen3.5-2B **Q4_K_M** (dominant Q6_K; no MTP block) | **1.017 (1.014/1.018/1.017) — parity-plus, ahead in every pair**: 58.44/58.81/57.75 vs 57.62/57.74/56.78 (2026-12-09 clean-tree idle re-check `34029a3`: 56.02 vs llama slow-band 50.05, paired 1.123). The arc: 0.886 standing → Q5_K gemv port (`N_R0_Q5_K = 1`) → **+14.7% decode** | **~100% (paired 1.00; 622/621/657 vs 621/619/668 ms; 2026-12-09 idle re-check paired 1.02)** |
+| Llama 3.2 1B **Q4_K_M** (`llama` family; `head_dim=64`, `group=4`, `rope_freqs`) | **0.830 (0.830/0.834/0.830)**: 72.63 steady vs llama.cpp 87.44 tok/s (`20261209T152818Z`, AC power, 0 swap, `34029a3`). First real-artifact `llama` baseline — `verify --reference` PASS (`top-1 100%`, max \|Δ\| 0.621 under registered 1.5 Q4_K policy, equal text); decode gap reflects unspecialized `head_dim=64` attention | **75% (543 vs 407 ms, paired 1.33×)**: `prefill_batch` adapts to 256 (`32` heads × `2048` ctx fits ≤ 64 MiB score budget); first baseline recorded before any `head_dim=64` kernel work |
 
 The Phase 1 bar is ≥ 90% of llama.cpp for decode and prefill. Both bars
 are met on every measured pin: the five Phase 1 pins — the 0.8B
@@ -169,10 +170,18 @@ met. The remaining ~4% is the at-512 GEMM kernel deficit (FFN down
   identical to `Resident` on `Qwen3-1.7B-Q8_0` (`11/28` resident in `1.05 GiB`
   GPU ledger @ `1.5GiB` budget) and `Qwen3.5-2B-Q4_K_M` (`0/24` resident in
   `603.9 MiB` GPU ledger @ `1.0GiB` budget).
-- **Agent & IDE APIs** (ADR-014 item 8): Anthropic `POST /v1/messages` (JSON
-  + SSE, `x-api-key`, `tool_use`/`tool_result`), declared-template tool
+- **Agent, IDE & Ollama Ecosystem APIs** (ADR-014 item 8): OpenAI
+  `POST /v1/chat/completions` + `POST /v1/completions` + `GET /v1/models`,
+  Anthropic `POST /v1/messages` (JSON + SSE, `x-api-key`, `tool_use`/
+  `tool_result`), Ollama-compatible `GET /`, `/api/version`, `/api/tags`,
+  `/api/ps`, `POST /api/show`, `POST /api/generate`, and `POST /api/chat`
+  (NDJSON + JSON, tools, JSON-Schema `format`), plus declared-template tool
   calling (`qwen3-chatml`, `qwen35-chatml`; explicit refusal on non-tool
-  templates), and token-level logit-masked JSON / JSON-Schema enforcement.
+  templates) and token-level logit-masked JSON / JSON-Schema enforcement.
+  Opt-in loopback-only `chine serve --no-auth` lets Ollama/Open WebUI/Continue
+  clients connect without token config while default `chine serve` enforces
+  `control/api-token` (0600). End-to-end harness script:
+  `scripts/verify-harnesses.sh`.
 - **Cold first request** (worker start, full-payload identity check, GPU
   upload, first prefill): 1.13–1.26 s vs llama.cpp's 0.75–1.40 s in the
   same harness (0.8B).
@@ -183,21 +192,28 @@ met. The remaining ~4% is the at-512 GEMM kernel deficit (FFN down
 ## Quickstart
 
 ```bash
-scripts/build.sh          # cargo build + native ABI stub check
-scripts/test.sh           # fmt + clippy -D warnings + full test suite
-scripts/demo.sh           # end-to-end on a generated fixture
-scripts/package-macos.sh  # standalone Apple Silicon tarball + SHA256SUMS
-scripts/fetch-llama.sh    # pinned llama.cpp reference + tm shim into .deps/
+scripts/build.sh             # cargo build + native ABI stub check
+scripts/test.sh              # fmt + clippy -D warnings + full test suite
+scripts/demo.sh              # end-to-end on a generated fixture
+scripts/verify-harnesses.sh  # live CLI + Ollama + OpenAI + Anthropic check
+scripts/package-macos.sh     # standalone Apple Silicon tarball + SHA256SUMS
+scripts/fetch-llama.sh       # pinned llama.cpp reference + tm shim into .deps/
 ```
 
 ```bash
 chine doctor                                    # device profile, honest labels
-chine pull Qwen/Qwen3-1.7B-GGUF:Q8_0            # hash-verified pull & import
+chine pull --list                               # built-in verified catalog tags
+chine pull qwen3.5:2b                           # SHA-256 verified pull & import
+chine list                                      # list installed models (alias: ls)
+chine chat qwen3.5:2b                           # interactive multi-turn terminal chat
 chine run ./model.gguf --prompt "..."           # direct .gguf run (Metal default)
 chine run my-model --prompt "..." --kv-precision q8_0 --context 16384
 chine run my-model --prompt "..." --speculative        # MTP greedy, opt-in
 chine run my-model --prompt "..." --speculative-lookup # universal n-gram greedy, opt-in
-chine serve --decode-slots 4 --memory-budget 4GiB      # OpenAI + Anthropic API on 127.0.0.1:8378
+chine serve --decode-slots 4 --memory-budget 4GiB      # OpenAI + Anthropic + Ollama API (127.0.0.1:8378)
+chine serve --port 11434 --no-auth              # drop-in loopback Ollama port for local tools
+chine ps                                        # show loaded models on local server
+chine rm qwen3.5:2b                             # remove model from local store
 chine verify my-model --reference               # ChineCore vs llama.cpp logits
 chine bench my-model --engine chinecore         # labeled benchmark record
 scripts/bench-baseline.sh model.gguf            # ABBA: ChineCore vs llama.cpp
@@ -235,14 +251,15 @@ ADR-006).
 | --- | --- |
 | `doctor`: device profile from the system; unavailable signals are labeled, never guessed | ✅ |
 | `inspect`: GGUF v2/v3 and Safetensors, validated with checked arithmetic before any allocation | ✅ |
-| `pull` / `import` / `pack`: hash-verified Hugging Face/URL pull, resumable chunked-digest imports, atomic publish, lossless packer | ✅ |
+| `pull` / `list` / `rm` / `ps` / `chat`: catalog & HF SHA-256 pull, local model inventory/removal, running-model inspection, interactive multi-turn terminal chat REPL | ✅ |
+| `import` / `pack`: resumable chunked-digest imports, atomic publish, lossless packer | ✅ |
 | `plan`: `R + U + H ≤ B` admission, KV math (`f32`/`f16`/`q8_0`), mode selection, partial-residency sizing, typed infeasibility | ✅ |
-| `run` / `serve`: direct `.gguf` run, isolated worker, OpenAI `/v1/chat/completions` + Anthropic `/v1/messages`, tool calling, JSON-Schema enforcement, streaming, cancellation, bearer/`x-api-key` auth | ✅ |
+| `run` / `serve`: direct `.gguf` run, isolated worker, OpenAI (`/v1/chat/completions`, `/v1/completions`), Anthropic (`/v1/messages`), Ollama (`/api/tags`, `/api/ps`, `/api/show`, `/api/generate`, `/api/chat`), tool calling, JSON-Schema enforcement, streaming, cancellation, bearer/`x-api-key` auth (opt-in loopback `--no-auth`) | ✅ |
 | `verify`: resident vs streamed, and ChineCore vs llama.cpp on identical token IDs with registered tolerances | ✅ |
 | `bench`: standard-v1 records with cache-state labels and caveats | ✅ |
 | Governor: Normal / Constrained / Paused / Draining / Failed, driven by real memory-pressure and thermal signals (evicts LRU prefix cache on trim) | ✅ |
-| Qwen3.5 hybrid, dense Qwen3, Gemma 3 text on Metal (unified engine): resident + `StreamedDense` partial residency, `f32`/`f16`/`q8_0` KV, batched prefill, prefix LRU, lookup/MTP greedy speculation, concurrent decode batching | ✅ experimental; real-artifact verified on M3 8 GB |
-| Llama / Mistral / DeepSeek-Llama (`llama`) & Qwen3-MoE (`qwen3moe`) on Metal (unified engine) | ✅ experimental (fixture + CPU-oracle verified; real-artifact pins pending ⛔ G2) |
+| Qwen3.5 hybrid, dense Qwen3, Gemma 3 text, Llama 3.2 (`llama`) on Metal (unified engine): resident + `StreamedDense` partial residency, `f32`/`f16`/`q8_0` KV, batched prefill, prefix LRU, lookup/MTP greedy speculation, concurrent decode batching | ✅ experimental; real-artifact verified on M3 8 GB |
+| Qwen3-MoE (`qwen3moe`) on Metal (unified engine) | ✅ experimental (fixture + CPU-oracle verified; real 30B+ MoE artifact pin pending ⛔ G2) |
 | Dense Qwen3 on CPU: scalar f32 oracle and NEON Q8_0/F16 kernels, bounded weight streaming | ✅ experimental |
 | Packaging: `scripts/package-macos.sh` (system-only linkage verified) + `packaging/chine.rb` Homebrew formula | ✅ local unsigned build; Developer ID signing & notarization ⛔ G5 |
 | Formats executed | CPU: F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q4_K, Q5_K, Q6_K. Metal: F32, F16, Q8_0, Q4_0, Q4_1, Q4_K, Q5_K, Q6_K. Other K-quants (Q2/Q3/Q8_K) and IQ formats are refused with a typed error |
