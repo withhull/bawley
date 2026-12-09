@@ -164,6 +164,38 @@ impl SyntheticConfig {
         }
     }
 
+    /// Tiny Qwen3.5 / Qwen3.6 hybrid MoE (`qwen35moe`): 4 served layers
+    /// (3 Gated DeltaNet + 1 gated full attention) with 8 routed experts
+    /// (top-2 active, Q4_0) plus sigmoid-gated shared expert, and 1 MTP block.
+    pub fn tiny_qwen35moe() -> Self {
+        Self {
+            arch: "qwen35moe".into(),
+            name: "chine-fixture-qwen35moe-tiny".into(),
+            layers: 4,
+            hidden: 96,
+            heads: 4,
+            kv_heads: 2,
+            head_dim: 32,
+            ffn: 64,
+            vocab: 512,
+            context: 4096,
+            expert_count: Some(8),
+            expert_used: Some(2),
+            quantize_experts: true,
+            hybrid: Some(HybridFixture {
+                full_attention_interval: 4,
+                nextn_layers: 1,
+                ssm_group_count: 2,
+                ssm_state_size: 8,
+                ssm_inner_size: 16,
+                ssm_conv_kernel: 4,
+                ssm_time_step_rank: 2,
+                recurrent_layers_array: None,
+                omit_interval_key: false,
+            }),
+        }
+    }
+
     /// Tiny qwen35 hybrid: four served layers (one full attention) plus
     /// one MTP block, mirroring the pinned 3:1 layout at fixture scale.
     pub fn tiny_qwen35() -> Self {
@@ -365,18 +397,46 @@ fn build(cfg: &SyntheticConfig) -> Result<Vec<u8>> {
                 tensors.push(tensor(&p("ssm_norm.weight"), &[head_v], 0)?);
                 tensors.push(tensor(&p("ssm_out.weight"), &[inner, h], 1)?);
             }
-            tensors.push(tensor(&p("ffn_gate.weight"), &[h, cfg.ffn as u64], 1)?);
-            tensors.push(tensor(&p("ffn_up.weight"), &[h, cfg.ffn as u64], 1)?);
-            tensors.push(tensor(&p("ffn_down.weight"), &[cfg.ffn as u64, h], 1)?);
+            if is_moe {
+                let e = cfg.expert_count.unwrap_or(8) as u64;
+                let f = cfg.ffn as u64;
+                let expert_ty = if cfg.quantize_experts { 2 } else { 1 };
+                tensors.push(tensor(&p("ffn_gate_inp.weight"), &[h, e], 0)?);
+                tensors.push(tensor(&p("ffn_gate_exps.weight"), &[h, f, e], expert_ty)?);
+                tensors.push(tensor(&p("ffn_up_exps.weight"), &[h, f, e], expert_ty)?);
+                tensors.push(tensor(&p("ffn_down_exps.weight"), &[f, h, e], expert_ty)?);
+                tensors.push(tensor(&p("ffn_gate_inp_shexp.weight"), &[h], 0)?);
+                tensors.push(tensor(&p("ffn_gate_shexp.weight"), &[h, f], 1)?);
+                tensors.push(tensor(&p("ffn_up_shexp.weight"), &[h, f], 1)?);
+                tensors.push(tensor(&p("ffn_down_shexp.weight"), &[f, h], 1)?);
+            } else {
+                tensors.push(tensor(&p("ffn_gate.weight"), &[h, cfg.ffn as u64], 1)?);
+                tensors.push(tensor(&p("ffn_up.weight"), &[h, cfg.ffn as u64], 1)?);
+                tensors.push(tensor(&p("ffn_down.weight"), &[cfg.ffn as u64, h], 1)?);
+            }
             tensors.push(tensor(&p("post_attention_norm.weight"), &[h], 0)?);
         }
         for l in 0..hy.nextn_layers {
             let p = |s: &str| format!("blk.{}.{s}", cfg.layers + l);
             tensors.push(tensor(&p("attn_norm.weight"), &[h], 0)?);
             push_attention_block(&mut tensors, &p, h, q_out, kv_out, cfg.head_dim as u64)?;
-            tensors.push(tensor(&p("ffn_gate.weight"), &[h, cfg.ffn as u64], 1)?);
-            tensors.push(tensor(&p("ffn_up.weight"), &[h, cfg.ffn as u64], 1)?);
-            tensors.push(tensor(&p("ffn_down.weight"), &[cfg.ffn as u64, h], 1)?);
+            if is_moe {
+                let e = cfg.expert_count.unwrap_or(8) as u64;
+                let f = cfg.ffn as u64;
+                let expert_ty = if cfg.quantize_experts { 2 } else { 1 };
+                tensors.push(tensor(&p("ffn_gate_inp.weight"), &[h, e], 0)?);
+                tensors.push(tensor(&p("ffn_gate_exps.weight"), &[h, f, e], expert_ty)?);
+                tensors.push(tensor(&p("ffn_up_exps.weight"), &[h, f, e], expert_ty)?);
+                tensors.push(tensor(&p("ffn_down_exps.weight"), &[f, h, e], expert_ty)?);
+                tensors.push(tensor(&p("ffn_gate_inp_shexp.weight"), &[h], 0)?);
+                tensors.push(tensor(&p("ffn_gate_shexp.weight"), &[h, f], 1)?);
+                tensors.push(tensor(&p("ffn_up_shexp.weight"), &[h, f], 1)?);
+                tensors.push(tensor(&p("ffn_down_shexp.weight"), &[f, h], 1)?);
+            } else {
+                tensors.push(tensor(&p("ffn_gate.weight"), &[h, cfg.ffn as u64], 1)?);
+                tensors.push(tensor(&p("ffn_up.weight"), &[h, cfg.ffn as u64], 1)?);
+                tensors.push(tensor(&p("ffn_down.weight"), &[cfg.ffn as u64, h], 1)?);
+            }
             tensors.push(tensor(&p("post_attention_norm.weight"), &[h], 0)?);
             tensors.push(tensor(&p("nextn.eh_proj.weight"), &[h * 2, h], 1)?);
             tensors.push(tensor(&p("nextn.enorm.weight"), &[h], 0)?);
@@ -553,6 +613,16 @@ fn build(cfg: &SyntheticConfig) -> Result<Vec<u8>> {
     if let (Some(ec), Some(eu)) = (cfg.expert_count, cfg.expert_used) {
         kvs.push((format!("{arch}.expert_count"), KV::U32(ec)));
         kvs.push((format!("{arch}.expert_used_count"), KV::U32(eu)));
+        if cfg.arch == "qwen35moe" {
+            kvs.push((
+                format!("{arch}.expert_feed_forward_length"),
+                KV::U32(cfg.ffn),
+            ));
+            kvs.push((
+                format!("{arch}.expert_shared_feed_forward_length"),
+                KV::U32(cfg.ffn),
+            ));
+        }
     }
     kvs.push(("tokenizer.ggml.model".into(), KV::Str("gpt2".to_string())));
 

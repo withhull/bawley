@@ -89,6 +89,17 @@ pub struct SharedExpertSpec {
     pub gate_inp: Option<Tensor>,
 }
 
+/// Routed MoE gate+up projections: either separate `ffn_gate_exps` +
+/// `ffn_up_exps` tensors (`[hidden, width, experts]`) or one merged
+/// `ffn_gate_up_exps` tensor (`[hidden, 2 * width, experts]` where each
+/// expert's first `width` rows are gate and second `width` rows are up,
+/// matching llama.cpp `build_moe_ffn`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum MoeGateUpSpec {
+    Split { gate: Tensor, up: Tensor },
+    Merged(Tensor),
+}
+
 /// The feed-forward block of a layer.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FfnSpec {
@@ -112,8 +123,7 @@ pub enum FfnSpec {
     /// and optional shared expert.
     Moe {
         router: Tensor,
-        gate_exps: Tensor,
-        up_exps: Tensor,
+        gate_up: MoeGateUpSpec,
         down_exps: Tensor,
         expert_count: usize,
         expert_used: usize,

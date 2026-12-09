@@ -18,7 +18,7 @@ use chine_metal::{
 };
 
 use super::graph::{
-    AttentionSpec, FfnSpec, GatedDeltaNetSpec, GluActivation, MixerSpec, ModelGraph,
+    AttentionSpec, FfnSpec, GatedDeltaNetSpec, GluActivation, MixerSpec, ModelGraph, MoeGateUpSpec,
     SharedExpertSpec, Tensor,
 };
 use super::WeightSource;
@@ -242,15 +242,21 @@ impl PoolSizes {
                 }
                 FfnSpec::Moe {
                     router,
-                    gate_exps,
-                    up_exps,
+                    gate_up,
                     down_exps,
                     shared,
                     ..
                 } => {
                     s.moe_router = s.moe_router.max(sz(*router)?);
-                    s.moe_gate_exps = s.moe_gate_exps.max(sz(*gate_exps)?);
-                    s.moe_up_exps = s.moe_up_exps.max(sz(*up_exps)?);
+                    match gate_up {
+                        MoeGateUpSpec::Split { gate, up } => {
+                            s.moe_gate_exps = s.moe_gate_exps.max(sz(*gate)?);
+                            s.moe_up_exps = s.moe_up_exps.max(sz(*up)?);
+                        }
+                        MoeGateUpSpec::Merged(gate_up_t) => {
+                            s.moe_gate_exps = s.moe_gate_exps.max(sz(*gate_up_t)?);
+                        }
+                    }
                     s.moe_down_exps = s.moe_down_exps.max(sz(*down_exps)?);
                     if let Some(sh) = shared {
                         s.moe_sh_gate = s.moe_sh_gate.max(sz(sh.gate)?);
@@ -605,6 +611,7 @@ fn f32_buffer_bytes(elems: usize) -> u64 {
 #[derive(Default)]
 struct Plan {
     weights: u64,
+    expert_cache: u64,
     state: u64,
     scratch: u64,
 }
@@ -1292,14 +1299,433 @@ impl SharedExpertBlock {
     }
 }
 
+/// Descriptor of one routed expert matrix stored in the verified artifact
+/// (`StreamedMoe` mode): expert `e` occupies
+/// `[e * stride_bytes + sub_offset .. e * stride_bytes + sub_offset + slice_bytes]`.
+/// For split `ffn_gate_exps` / `ffn_up_exps` / `ffn_down_exps`, `sub_offset = 0`
+/// and `stride_bytes == slice_bytes`. For merged `ffn_gate_up_exps`, `stride_bytes`
+/// is the full `[in_dim, 2 * width]` slice, `slice_bytes = stride_bytes / 2`,
+/// gate sits at `sub_offset = 0`, and up sits at `sub_offset = slice_bytes`.
+#[derive(Clone, Copy)]
+struct ExpertSliceDesc {
+    tensor: Tensor,
+    type_id: u32,
+    in_dim: u64,
+    out_dim: u64,
+    slices: usize,
+    stride_bytes: u64,
+    sub_offset: u64,
+    slice_bytes: u64,
+}
+
+impl ExpertSliceDesc {
+    fn from_split(src: &dyn WeightSource, t: Tensor, expected_slices: usize) -> Result<Self> {
+        let (total, type_id, in_dim, out_dim, slices) =
+            StackedMatrix::validate_meta(src, t, expected_slices)?;
+        let slice_bytes = total / slices as u64;
+        Ok(Self {
+            tensor: t,
+            type_id,
+            in_dim,
+            out_dim,
+            slices,
+            stride_bytes: slice_bytes,
+            sub_offset: 0,
+            slice_bytes,
+        })
+    }
+
+    fn from_merged(
+        src: &dyn WeightSource,
+        t: Tensor,
+        expected_slices: usize,
+    ) -> Result<(Self, Self)> {
+        let (total, type_id, in_dim, out_dim, slices) =
+            StackedMatrix::validate_meta(src, t, expected_slices)?;
+        let stride_bytes = total / slices as u64;
+        if !out_dim.is_multiple_of(2) || !stride_bytes.is_multiple_of(2) {
+            return Err(ChineError::new(
+                ErrorCode::InvalidArtifact,
+                format!(
+                    "merged expert tensor {} (out_dim={out_dim}, slice_bytes={stride_bytes}) must be evenly divisible into gate and up halves",
+                    t.index
+                ),
+            ));
+        }
+        let half_out = out_dim / 2;
+        let half_bytes = stride_bytes / 2;
+        let gate = Self {
+            tensor: t,
+            type_id,
+            in_dim,
+            out_dim: half_out,
+            slices,
+            stride_bytes,
+            sub_offset: 0,
+            slice_bytes: half_bytes,
+        };
+        let up = Self {
+            tensor: t,
+            type_id,
+            in_dim,
+            out_dim: half_out,
+            slices,
+            stride_bytes,
+            sub_offset: half_bytes,
+            slice_bytes: half_bytes,
+        };
+        Ok((gate, up))
+    }
+
+    fn from_spec(
+        src: &dyn WeightSource,
+        gate_up: &MoeGateUpSpec,
+        down_exps: Tensor,
+        expected_slices: usize,
+    ) -> Result<(Self, Self, Self)> {
+        let (gate, up) = match gate_up {
+            MoeGateUpSpec::Split { gate, up } => (
+                Self::from_split(src, *gate, expected_slices)?,
+                Self::from_split(src, *up, expected_slices)?,
+            ),
+            MoeGateUpSpec::Merged(merged) => Self::from_merged(src, *merged, expected_slices)?,
+        };
+        let down = Self::from_split(src, down_exps, expected_slices)?;
+        Ok((gate, up, down))
+    }
+
+    fn expert_offset(&self, expert: usize) -> u64 {
+        debug_assert!(expert < self.slices);
+        (expert as u64) * self.stride_bytes + self.sub_offset
+    }
+}
+
+/// Exact preflight sizing of the bounded GPU LRU hot-expert cache for
+/// `ExecutionMode::StreamedMoe`: every slot holds one routed expert's
+/// `(gate, up, down)` matrices sized to the largest MoE layer in the graph.
+#[derive(Debug, Clone, Copy)]
+struct ExpertCachePlan {
+    max_gate: u64,
+    max_up: u64,
+    max_down: u64,
+    num_slots: usize,
+    pool_bytes: u64,
+}
+
+impl ExpertCachePlan {
+    fn of(graph: &ModelGraph, src: &dyn WeightSource, budget_bytes: u64) -> Result<Self> {
+        let mut max_gate = 0u64;
+        let mut max_up = 0u64;
+        let mut max_down = 0u64;
+        let mut total_experts = 0usize;
+        for layer in &graph.layers {
+            if let FfnSpec::Moe {
+                gate_up,
+                down_exps,
+                expert_count,
+                ..
+            } = &layer.ffn
+            {
+                let (g, u, d) =
+                    ExpertSliceDesc::from_spec(src, gate_up, *down_exps, *expert_count)?;
+                max_gate = max_gate.max(g.slice_bytes);
+                max_up = max_up.max(u.slice_bytes);
+                max_down = max_down.max(d.slice_bytes);
+                total_experts = total_experts.saturating_add(*expert_count);
+            }
+        }
+        if total_experts == 0 {
+            return Err(ChineError::new(
+                ErrorCode::InvalidPlan,
+                "expert_cache_bytes was requested on a graph with no MoE layers",
+            ));
+        }
+        let slot_bytes = max_gate
+            .checked_add(max_up)
+            .and_then(|v| v.checked_add(max_down))
+            .ok_or_else(|| {
+                ChineError::new(
+                    ErrorCode::InvalidArtifact,
+                    "MoE expert slot byte size overflows u64",
+                )
+            })?;
+        if slot_bytes == 0 || budget_bytes < slot_bytes {
+            return Err(ChineError::new(
+                ErrorCode::InvalidPlan,
+                format!(
+                    "StreamedMoe expert cache budget ({budget_bytes} B) cannot hold even one routed expert slot ({slot_bytes} B)"
+                ),
+            )
+            .with_action("Raise --memory-budget so the expert cache fits at least one routed expert."));
+        }
+        let max_fit = usize::try_from(budget_bytes / slot_bytes).unwrap_or(usize::MAX);
+        let num_slots = max_fit.min(total_experts).max(1);
+        let pool_bytes = (num_slots as u64).checked_mul(slot_bytes).ok_or_else(|| {
+            ChineError::new(
+                ErrorCode::InvalidPlan,
+                "MoE expert cache pool byte size overflows u64",
+            )
+        })?;
+        Ok(Self {
+            max_gate,
+            max_up,
+            max_down,
+            num_slots,
+            pool_bytes,
+        })
+    }
+}
+
+struct ExpertSlot {
+    gate: MetalBuffer,
+    up: MetalBuffer,
+    down: MetalBuffer,
+}
+
+struct ExpertCacheState {
+    tags: Vec<Option<(usize, usize)>>,
+    last_touch: Vec<u64>,
+    index: std::collections::HashMap<(usize, usize), usize>,
+    clock: u64,
+    hits: u64,
+    misses: u64,
+    stage: Vec<u8>,
+}
+
+/// Bounded GPU LRU hot-expert cache for `ExecutionMode::StreamedMoe`:
+/// allocates `num_slots` `(gate, up, down)` GPU buffers once at load
+/// (`ledger == plan` exact to the byte) and fences via `gpu.sync_point`
+/// before overwriting any evicted slot so in-flight GPU work is never
+/// clobbered.
+struct ExpertCachePool {
+    slots: Vec<ExpertSlot>,
+    pool_bytes: u64,
+    state: std::cell::RefCell<ExpertCacheState>,
+}
+
+impl ExpertCachePool {
+    fn alloc(gpu: &Qwen35Gpu, plan: &ExpertCachePlan) -> Result<Self> {
+        let mut slots = Vec::with_capacity(plan.num_slots);
+        for _ in 0..plan.num_slots {
+            slots.push(ExpertSlot {
+                gate: gpu.buffer_uninit(plan.max_gate as usize)?,
+                up: gpu.buffer_uninit(plan.max_up as usize)?,
+                down: gpu.buffer_uninit(plan.max_down as usize)?,
+            });
+        }
+        Ok(Self {
+            slots,
+            pool_bytes: plan.pool_bytes,
+            state: std::cell::RefCell::new(ExpertCacheState {
+                tags: vec![None; plan.num_slots],
+                last_touch: vec![0; plan.num_slots],
+                index: std::collections::HashMap::with_capacity(plan.num_slots),
+                clock: 0,
+                hits: 0,
+                misses: 0,
+                stage: Vec::new(),
+            }),
+        })
+    }
+
+    fn upload_slice(
+        src: &dyn WeightSource,
+        desc: ExpertSliceDesc,
+        expert: usize,
+        dst: &MetalBuffer,
+        stage: &mut Vec<u8>,
+    ) -> Result<()> {
+        let total = desc.slice_bytes as usize;
+        let base_off = desc.expert_offset(expert);
+        let chunk_cap = STAGING_CHUNK_BYTES.min(total).max(1);
+        if stage.len() < chunk_cap {
+            stage.resize(chunk_cap, 0);
+        }
+        let mut off = 0usize;
+        while off < total {
+            let n = chunk_cap.min(total - off);
+            src.read_tensor_into(desc.tensor.index, base_off + off as u64, &mut stage[..n])?;
+            dst.upload(off, &stage[..n])?;
+            off += n;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn get_or_load(
+        &self,
+        gpu: &Qwen35Gpu,
+        src: &dyn WeightSource,
+        layer_idx: usize,
+        expert_idx: usize,
+        gate: ExpertSliceDesc,
+        up: ExpertSliceDesc,
+        down: ExpertSliceDesc,
+    ) -> Result<usize> {
+        let key = (layer_idx, expert_idx);
+        {
+            let mut st = self.state.borrow_mut();
+            if let Some(&slot) = st.index.get(&key) {
+                st.clock += 1;
+                st.last_touch[slot] = st.clock;
+                st.hits += 1;
+                return Ok(slot);
+            }
+        }
+        // Miss: select an empty slot or the least-recently-used slot, fence
+        // all in-flight GPU work before overwriting the victim's buffers, and
+        // stream the requested expert's 3 weight matrices from the verified
+        // WeightSource.
+        let slot = {
+            let st = self.state.borrow();
+            st.tags.iter().position(Option::is_none).unwrap_or_else(|| {
+                st.last_touch
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, &t)| t)
+                    .map(|(i, _)| i)
+                    .unwrap_or(0)
+            })
+        };
+        gpu.sync_point(|| {
+            let mut st = self.state.borrow_mut();
+            let dst = &self.slots[slot];
+            Self::upload_slice(src, gate, expert_idx, &dst.gate, &mut st.stage)?;
+            Self::upload_slice(src, up, expert_idx, &dst.up, &mut st.stage)?;
+            Self::upload_slice(src, down, expert_idx, &dst.down, &mut st.stage)?;
+            if let Some(old) = st.tags[slot].take() {
+                st.index.remove(&old);
+            }
+            st.tags[slot] = Some(key);
+            st.index.insert(key, slot);
+            st.clock += 1;
+            st.last_touch[slot] = st.clock;
+            st.misses += 1;
+            Ok(())
+        })?;
+        Ok(slot)
+    }
+
+    fn stats(&self) -> (usize, u64, u64, u64) {
+        let st = self.state.borrow();
+        (self.slots.len(), self.pool_bytes, st.hits, st.misses)
+    }
+
+    fn clear(&self, gpu: &Qwen35Gpu) -> Result<usize> {
+        gpu.sync_point(|| {
+            let mut st = self.state.borrow_mut();
+            let n = st.index.len();
+            st.index.clear();
+            for t in &mut st.tags {
+                *t = None;
+            }
+            for u in &mut st.last_touch {
+                *u = 0;
+            }
+            Ok(n)
+        })
+    }
+}
+
+enum ResidentGateUp {
+    Split {
+        gate: StackedMatrix,
+        up: StackedMatrix,
+    },
+    Merged {
+        gate_up: StackedMatrix,
+        half_out: u64,
+        half_bytes: u64,
+    },
+}
+
+impl ResidentGateUp {
+    fn gemv_gate(
+        &self,
+        gpu: &Qwen35Gpu,
+        slice: usize,
+        x: &MetalBuffer,
+        x_off_bytes: u64,
+        y: &MetalBuffer,
+        y_off_bytes: u64,
+    ) -> Result<()> {
+        match self {
+            Self::Split { gate, .. } => gate.gemv_slice(gpu, slice, x, x_off_bytes, y, y_off_bytes),
+            Self::Merged {
+                gate_up, half_out, ..
+            } => {
+                debug_assert!(slice < gate_up.slices);
+                let w_off = (slice as u64) * gate_up.slice_bytes;
+                gpu.context().gemv_off(
+                    gate_up.type_id,
+                    &gate_up.buf,
+                    w_off,
+                    x,
+                    x_off_bytes,
+                    y,
+                    y_off_bytes,
+                    *half_out as u32,
+                    gate_up.in_dim as u32,
+                )
+            }
+        }
+    }
+
+    fn gemv_up(
+        &self,
+        gpu: &Qwen35Gpu,
+        slice: usize,
+        x: &MetalBuffer,
+        x_off_bytes: u64,
+        y: &MetalBuffer,
+        y_off_bytes: u64,
+    ) -> Result<()> {
+        match self {
+            Self::Split { up, .. } => up.gemv_slice(gpu, slice, x, x_off_bytes, y, y_off_bytes),
+            Self::Merged {
+                gate_up,
+                half_out,
+                half_bytes,
+            } => {
+                debug_assert!(slice < gate_up.slices);
+                let w_off = (slice as u64) * gate_up.slice_bytes + *half_bytes;
+                gpu.context().gemv_off(
+                    gate_up.type_id,
+                    &gate_up.buf,
+                    w_off,
+                    x,
+                    x_off_bytes,
+                    y,
+                    y_off_bytes,
+                    *half_out as u32,
+                    gate_up.in_dim as u32,
+                )
+            }
+        }
+    }
+}
+
+enum ExpertStorage {
+    Resident {
+        gate_up: ResidentGateUp,
+        down: StackedMatrix,
+    },
+    Streamed {
+        layer_idx: usize,
+        gate: ExpertSliceDesc,
+        up: ExpertSliceDesc,
+        down: ExpertSliceDesc,
+    },
+}
+
 /// Sparse Mixture-of-Experts SwiGLU block (ADR-014 item 6): executes all
 /// `expert_used` routed experts with zero dropped experts and exact softmax
-/// weights, reusing the verified Metal GEMV pipelines at exact expert offsets.
+/// weights, reusing the verified Metal GEMV pipelines at exact expert offsets
+/// (either GPU-resident or streamed through the bounded GPU LRU
+/// [`ExpertCachePool`] in `StreamedMoe` mode).
 struct MoeFfnBlock {
     router: Matrix,
-    gate_exps: StackedMatrix,
-    up_exps: StackedMatrix,
-    down_exps: StackedMatrix,
+    experts: ExpertStorage,
     shared: Option<SharedExpertBlock>,
     out_norm: Option<MetalBuffer>,
     eps: f32,
@@ -1315,18 +1741,19 @@ struct MoeFfnBlock {
 }
 
 impl MoeFfnBlock {
+    #[allow(clippy::too_many_arguments)]
     fn plan(
         spec: &FfnSpec,
         out_norm: Option<Tensor>,
         hidden: usize,
         src: &dyn WeightSource,
         resident: bool,
+        stream_experts: bool,
         p: &mut Plan,
     ) -> Result<()> {
         let FfnSpec::Moe {
             router,
-            gate_exps,
-            up_exps,
+            gate_up,
             down_exps,
             expert_count,
             width,
@@ -1340,10 +1767,19 @@ impl MoeFfnBlock {
             ));
         };
         if resident {
-            p.weights += Matrix::plan(src, *router)?
-                + StackedMatrix::plan(src, *gate_exps)?
-                + StackedMatrix::plan(src, *up_exps)?
-                + StackedMatrix::plan(src, *down_exps)?;
+            p.weights += Matrix::plan(src, *router)?;
+            if !stream_experts {
+                match gate_up {
+                    MoeGateUpSpec::Split { gate, up } => {
+                        p.weights +=
+                            StackedMatrix::plan(src, *gate)? + StackedMatrix::plan(src, *up)?;
+                    }
+                    MoeGateUpSpec::Merged(merged) => {
+                        p.weights += StackedMatrix::plan(src, *merged)?;
+                    }
+                }
+                p.weights += StackedMatrix::plan(src, *down_exps)?;
+            }
         }
         if let Some(sh) = shared {
             SharedExpertBlock::plan(sh, src, resident, p)?;
@@ -1367,12 +1803,13 @@ impl MoeFfnBlock {
         out_norm: Option<Tensor>,
         hidden: usize,
         eps: f32,
+        layer_idx: usize,
+        stream_experts: bool,
         pool: Option<(&LayerMatrixPool, &mut Vec<StreamedUpload>)>,
     ) -> Result<Self> {
         let FfnSpec::Moe {
             router,
-            gate_exps,
-            up_exps,
+            gate_up,
             down_exps,
             expert_count,
             expert_used,
@@ -1392,45 +1829,110 @@ impl MoeFfnBlock {
         } else {
             None
         };
-        let (router_m, gate_m, up_m, down_m, shared_blk) = match pool {
-            None => (
+        let load_merged = |m: StackedMatrix| -> Result<ResidentGateUp> {
+            if !m.out_dim.is_multiple_of(2) || !m.slice_bytes.is_multiple_of(2) {
+                return Err(ChineError::new(
+                    ErrorCode::InvalidArtifact,
+                    "merged ffn_gate_up_exps tensor must have even out_dim and slice_bytes",
+                ));
+            }
+            let half_out = m.out_dim / 2;
+            let half_bytes = m.slice_bytes / 2;
+            Ok(ResidentGateUp::Merged {
+                gate_up: m,
+                half_out,
+                half_bytes,
+            })
+        };
+        let (router_m, experts, shared_blk) = if stream_experts {
+            let (g_desc, u_desc, d_desc) =
+                ExpertSliceDesc::from_spec(src, gate_up, *down_exps, *expert_count)?;
+            (
                 Matrix::load(gpu, src, *router)?,
-                StackedMatrix::load(gpu, src, *gate_exps, *expert_count)?,
-                StackedMatrix::load(gpu, src, *up_exps, *expert_count)?,
-                StackedMatrix::load(gpu, src, *down_exps, *expert_count)?,
+                ExpertStorage::Streamed {
+                    layer_idx,
+                    gate: g_desc,
+                    up: u_desc,
+                    down: d_desc,
+                },
                 shared
                     .as_ref()
                     .map(|sh| SharedExpertBlock::load(gpu, src, sh, None))
                     .transpose()?,
-            ),
-            Some((lp, uploads)) => (
-                Matrix::from_pool(src, *router, &lp.moe_router, uploads)?,
-                StackedMatrix::from_pool(
-                    src,
-                    *gate_exps,
-                    *expert_count,
-                    &lp.moe_gate_exps,
-                    uploads,
-                )?,
-                StackedMatrix::from_pool(src, *up_exps, *expert_count, &lp.moe_up_exps, uploads)?,
-                StackedMatrix::from_pool(
-                    src,
-                    *down_exps,
-                    *expert_count,
-                    &lp.moe_down_exps,
-                    uploads,
-                )?,
-                shared
-                    .as_ref()
-                    .map(|sh| SharedExpertBlock::load(gpu, src, sh, Some((lp, uploads))))
-                    .transpose()?,
-            ),
+            )
+        } else {
+            match pool {
+                None => {
+                    let res_gu = match gate_up {
+                        MoeGateUpSpec::Split { gate, up } => ResidentGateUp::Split {
+                            gate: StackedMatrix::load(gpu, src, *gate, *expert_count)?,
+                            up: StackedMatrix::load(gpu, src, *up, *expert_count)?,
+                        },
+                        MoeGateUpSpec::Merged(merged) => {
+                            load_merged(StackedMatrix::load(gpu, src, *merged, *expert_count)?)?
+                        }
+                    };
+                    (
+                        Matrix::load(gpu, src, *router)?,
+                        ExpertStorage::Resident {
+                            gate_up: res_gu,
+                            down: StackedMatrix::load(gpu, src, *down_exps, *expert_count)?,
+                        },
+                        shared
+                            .as_ref()
+                            .map(|sh| SharedExpertBlock::load(gpu, src, sh, None))
+                            .transpose()?,
+                    )
+                }
+                Some((lp, uploads)) => {
+                    let res_gu = match gate_up {
+                        MoeGateUpSpec::Split { gate, up } => ResidentGateUp::Split {
+                            gate: StackedMatrix::from_pool(
+                                src,
+                                *gate,
+                                *expert_count,
+                                &lp.moe_gate_exps,
+                                uploads,
+                            )?,
+                            up: StackedMatrix::from_pool(
+                                src,
+                                *up,
+                                *expert_count,
+                                &lp.moe_up_exps,
+                                uploads,
+                            )?,
+                        },
+                        MoeGateUpSpec::Merged(merged) => load_merged(StackedMatrix::from_pool(
+                            src,
+                            *merged,
+                            *expert_count,
+                            &lp.moe_gate_exps,
+                            uploads,
+                        )?)?,
+                    };
+                    (
+                        Matrix::from_pool(src, *router, &lp.moe_router, uploads)?,
+                        ExpertStorage::Resident {
+                            gate_up: res_gu,
+                            down: StackedMatrix::from_pool(
+                                src,
+                                *down_exps,
+                                *expert_count,
+                                &lp.moe_down_exps,
+                                uploads,
+                            )?,
+                        },
+                        shared
+                            .as_ref()
+                            .map(|sh| SharedExpertBlock::load(gpu, src, sh, Some((lp, uploads))))
+                            .transpose()?,
+                    )
+                }
+            }
         };
         Ok(Self {
             router: router_m,
-            gate_exps: gate_m,
-            up_exps: up_m,
-            down_exps: down_m,
+            experts,
             shared: shared_blk,
             out_norm: out_norm_buf,
             eps,
@@ -1446,12 +1948,82 @@ impl MoeFfnBlock {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn run_expert(
+        &self,
+        gpu: &Qwen35Gpu,
+        expert: usize,
+        h: &MetalBuffer,
+        h_off: u64,
+        expert_cache: Option<(&ExpertCachePool, &dyn WeightSource)>,
+    ) -> Result<()> {
+        let ctx = gpu.context();
+        match &self.experts {
+            ExpertStorage::Resident { gate_up, down } => {
+                gate_up.gemv_gate(gpu, expert, h, h_off, &self.g, 0)?;
+                gate_up.gemv_up(gpu, expert, h, h_off, &self.u, 0)?;
+                ctx.silu_mul(&self.g, &self.u, &self.g, self.width as u32)?;
+                down.gemv_slice(gpu, expert, &self.g, 0, &self.out, 0)
+            }
+            ExpertStorage::Streamed {
+                layer_idx,
+                gate,
+                up,
+                down,
+            } => {
+                let (pool, src) = expert_cache.ok_or_else(|| {
+                    ChineError::new(
+                        ErrorCode::Internal,
+                        "streamed MoE block executed without an ExpertCachePool",
+                    )
+                })?;
+                let slot_idx = pool.get_or_load(gpu, src, *layer_idx, expert, *gate, *up, *down)?;
+                let slot = &pool.slots[slot_idx];
+                ctx.gemv_off(
+                    gate.type_id,
+                    &slot.gate,
+                    0,
+                    h,
+                    h_off,
+                    &self.g,
+                    0,
+                    gate.out_dim as u32,
+                    gate.in_dim as u32,
+                )?;
+                ctx.gemv_off(
+                    up.type_id,
+                    &slot.up,
+                    0,
+                    h,
+                    h_off,
+                    &self.u,
+                    0,
+                    up.out_dim as u32,
+                    up.in_dim as u32,
+                )?;
+                ctx.silu_mul(&self.g, &self.u, &self.g, self.width as u32)?;
+                ctx.gemv_off(
+                    down.type_id,
+                    &slot.down,
+                    0,
+                    &self.g,
+                    0,
+                    &self.out,
+                    0,
+                    down.out_dim as u32,
+                    down.in_dim as u32,
+                )
+            }
+        }
+    }
+
     fn decode(
         &self,
         gpu: &Qwen35Gpu,
         h: &MetalBuffer,
         x: &MetalBuffer,
         hidden: usize,
+        expert_cache: Option<(&ExpertCachePool, &dyn WeightSource)>,
     ) -> Result<()> {
         let ctx = gpu.context();
         self.router.gemv(gpu, h, &self.router_logits)?;
@@ -1471,11 +2043,7 @@ impl MoeFfnBlock {
             x
         };
         for &(expert, weight) in &selected {
-            self.gate_exps.gemv_slice(gpu, expert, h, 0, &self.g, 0)?;
-            self.up_exps.gemv_slice(gpu, expert, h, 0, &self.u, 0)?;
-            ctx.silu_mul(&self.g, &self.u, &self.g, self.width as u32)?;
-            self.down_exps
-                .gemv_slice(gpu, expert, &self.g, 0, &self.out, 0)?;
+            self.run_expert(gpu, expert, h, 0, expert_cache)?;
             ctx.f32_axpy(&self.out, target, weight, hidden as u32)?;
         }
         if let Some(sh) = &self.shared {
@@ -1495,6 +2063,7 @@ impl MoeFfnBlock {
         n: usize,
         hidden: usize,
         exact: bool,
+        expert_cache: Option<(&ExpertCachePool, &dyn WeightSource)>,
     ) -> Result<()> {
         let ctx = gpu.context();
         let router_buf = s.moe_router.as_ref().ok_or_else(|| {
@@ -1527,13 +2096,7 @@ impl MoeFfnBlock {
                 (&s.x, row_off)
             };
             for &(expert, weight) in selected {
-                self.gate_exps
-                    .gemv_slice(gpu, expert, &s.h2, row_off, &self.g, 0)?;
-                self.up_exps
-                    .gemv_slice(gpu, expert, &s.h2, row_off, &self.u, 0)?;
-                ctx.silu_mul(&self.g, &self.u, &self.g, self.width as u32)?;
-                self.down_exps
-                    .gemv_slice(gpu, expert, &self.g, 0, &self.out, 0)?;
+                self.run_expert(gpu, expert, &s.h2, row_off, expert_cache)?;
                 ctx.f32_axpy_off(&self.out, 0, target, target_off, weight, hidden as u32)?;
             }
             if let Some(sh) = &self.shared {
@@ -1554,19 +2117,23 @@ enum Ffn {
 }
 
 impl Ffn {
+    #[allow(clippy::too_many_arguments)]
     fn plan(
         spec: &FfnSpec,
         out_norm: Option<Tensor>,
         hidden: usize,
         src: &dyn WeightSource,
         resident: bool,
+        stream_experts: bool,
         p: &mut Plan,
     ) -> Result<()> {
         match spec {
             FfnSpec::SwiGlu { .. } | FfnSpec::GeGlu { .. } => {
                 SwiGluBlock::plan(spec, out_norm, hidden, src, resident, p)
             }
-            FfnSpec::Moe { .. } => MoeFfnBlock::plan(spec, out_norm, hidden, src, resident, p),
+            FfnSpec::Moe { .. } => {
+                MoeFfnBlock::plan(spec, out_norm, hidden, src, resident, stream_experts, p)
+            }
         }
     }
 
@@ -1578,6 +2145,8 @@ impl Ffn {
         out_norm: Option<Tensor>,
         hidden: usize,
         eps: f32,
+        layer_idx: usize,
+        stream_experts: bool,
         pool: Option<(&LayerMatrixPool, &mut Vec<StreamedUpload>)>,
     ) -> Result<Self> {
         match spec {
@@ -1585,7 +2154,15 @@ impl Ffn {
                 gpu, src, spec, out_norm, hidden, eps, pool,
             )?)),
             FfnSpec::Moe { .. } => Ok(Self::Moe(Box::new(MoeFfnBlock::load(
-                gpu, src, spec, out_norm, hidden, eps, pool,
+                gpu,
+                src,
+                spec,
+                out_norm,
+                hidden,
+                eps,
+                layer_idx,
+                stream_experts,
+                pool,
             )?))),
         }
     }
@@ -1596,10 +2173,11 @@ impl Ffn {
         h: &MetalBuffer,
         x: &MetalBuffer,
         hidden: usize,
+        expert_cache: Option<(&ExpertCachePool, &dyn WeightSource)>,
     ) -> Result<()> {
         match self {
             Self::SwiGlu(b) => b.decode(gpu, h, x, hidden),
-            Self::Moe(b) => b.decode(gpu, h, x, hidden),
+            Self::Moe(b) => b.decode(gpu, h, x, hidden, expert_cache),
         }
     }
 
@@ -1610,10 +2188,11 @@ impl Ffn {
         n: usize,
         hidden: usize,
         exact: bool,
+        expert_cache: Option<(&ExpertCachePool, &dyn WeightSource)>,
     ) -> Result<()> {
         match self {
             Self::SwiGlu(b) => b.prefill(gpu, s, n, hidden, exact),
-            Self::Moe(b) => b.prefill(gpu, s, n, hidden, exact),
+            Self::Moe(b) => b.prefill(gpu, s, n, hidden, exact, expert_cache),
         }
     }
 }
@@ -3109,7 +3688,15 @@ impl Layer {
                 AttentionBlock::plan(a, src, capacity, opts.kv, opts.decode_slots, resident, p)?
             }
         }
-        Ffn::plan(&spec.ffn, spec.ffn_out_norm, graph.hidden, src, resident, p)
+        Ffn::plan(
+            &spec.ffn,
+            spec.ffn_out_norm,
+            graph.hidden,
+            src,
+            resident,
+            opts.expert_cache_bytes.is_some(),
+            p,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3120,6 +3707,7 @@ impl Layer {
         graph: &ModelGraph,
         capacity: usize,
         opts: EngineOptions,
+        layer_idx: usize,
         pool: Option<&LayerMatrixPool>,
     ) -> Result<Self> {
         let mut streamed_uploads = Vec::new();
@@ -3150,6 +3738,8 @@ impl Layer {
             spec.ffn_out_norm,
             graph.hidden,
             graph.eps,
+            layer_idx,
+            opts.expert_cache_bytes.is_some(),
             pool.map(|lp| (lp, &mut streamed_uploads)),
         )?;
         Ok(Self {
@@ -3241,6 +3831,7 @@ impl Layer {
         pos: u32,
         hidden: usize,
         eps: f32,
+        expert_cache: Option<(&ExpertCachePool, &dyn WeightSource)>,
     ) -> Result<()> {
         let ctx = gpu.context();
         ctx.rmsnorm(x, &self.pre_norm, &self.h, 1, hidden as u32, eps)?;
@@ -3263,7 +3854,7 @@ impl Layer {
         }
         ctx.f32_axpy(&self.proj, x, 1.0, hidden as u32)?;
         ctx.rmsnorm(x, &self.post_norm, &self.h2, 1, hidden as u32, eps)?;
-        self.ffn.decode(gpu, &self.h2, x, hidden)
+        self.ffn.decode(gpu, &self.h2, x, hidden, expert_cache)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3277,6 +3868,7 @@ impl Layer {
         hidden: usize,
         eps: f32,
         mode: ChunkMode,
+        expert_cache: Option<(&ExpertCachePool, &dyn WeightSource)>,
     ) -> Result<()> {
         let ctx = gpu.context();
         let nn = n as u32;
@@ -3292,7 +3884,8 @@ impl Layer {
             ctx.f32_axpy(&s.proj, &s.x, 1.0, (n * hidden) as u32)?;
         }
         ctx.rmsnorm(&s.x, &self.post_norm, &s.h2, nn, hidden as u32, eps)?;
-        self.ffn.prefill(gpu, s, n, hidden, mode.exact)
+        self.ffn
+            .prefill(gpu, s, n, hidden, mode.exact, expert_cache)
     }
 
     /// One batched decode step over `n` members (ADR-014 item 1): the
@@ -3312,6 +3905,7 @@ impl Layer {
         hidden: usize,
         eps: f32,
         exact: bool,
+        expert_cache: Option<(&ExpertCachePool, &dyn WeightSource)>,
     ) -> Result<()> {
         let ctx = gpu.context();
         let nn = slots.len() as u32;
@@ -3326,7 +3920,8 @@ impl Layer {
             ctx.f32_axpy(&s.proj, &s.x, 1.0, (slots.len() * hidden) as u32)?;
         }
         ctx.rmsnorm(&s.x, &self.post_norm, &s.h2, nn, hidden as u32, eps)?;
-        self.ffn.prefill(gpu, s, slots.len(), hidden, exact)
+        self.ffn
+            .prefill(gpu, s, slots.len(), hidden, exact, expert_cache)
     }
 }
 
@@ -3439,7 +4034,16 @@ impl MtpHead {
             hnorm: vector(gpu, src, spec.hnorm)?,
             final_norm: vector(gpu, src, spec.final_norm)?,
             eh_proj: Matrix::load(gpu, src, spec.eh_proj)?,
-            layer: Layer::load(gpu, src, &spec.layer, graph, capacity, opts, None)?,
+            layer: Layer::load(
+                gpu,
+                src,
+                &spec.layer,
+                graph,
+                capacity,
+                opts,
+                graph.layers.len(),
+                None,
+            )?,
             e: zeros(gpu, e)?,
             hin: zeros(gpu, hin)?,
             cat: zeros(gpu, cat)?,
@@ -3485,8 +4089,17 @@ impl MtpHead {
             ctx.copy_f32(&self.hin, r * hh, &self.cat, 2 * r * hh + h_off, hh)?;
         }
         self.eh_proj.gemm(gpu, &self.cat, &s.x, mm, false)?;
-        self.layer
-            .prefill(gpu, s, m, pos0, 0, hidden, eps, ChunkMode::prefill(true))
+        self.layer.prefill(
+            gpu,
+            s,
+            m,
+            pos0,
+            0,
+            hidden,
+            eps,
+            ChunkMode::prefill(true),
+            None,
+        )
     }
 }
 
@@ -3572,9 +4185,17 @@ pub struct EngineOptions {
     /// `decode_slots > 1`.
     pub resident_layers: Option<usize>,
     /// Optional cap on `prefill_batch` (`None` = `PREFILL_BATCH = 512`), used
-    /// when a `StreamedDense` plan reserves a smaller workspace budget so the
-    /// shared prefill scratch stays inside `reserved.workspaces`.
+    /// when a `StreamedDense` or `StreamedMoe` plan reserves a smaller
+    /// workspace budget so the shared prefill scratch stays inside
+    /// `reserved.workspaces`.
     pub max_prefill_batch: Option<usize>,
+    /// Expert-level GPU streaming (`ExecutionMode::StreamedMoe`): when `Some(budget)`,
+    /// all non-expert weights stay permanently GPU-resident while routed MoE
+    /// expert slices stream on demand through a bounded GPU LRU [`ExpertCachePool`]
+    /// sized to fit inside `budget` bytes (exact `ledger == plan`). Mutually
+    /// exclusive with partial layer streaming (`resident_layers < layers.len()`),
+    /// speculation, and `decode_slots > 1`.
+    pub expert_cache_bytes: Option<u64>,
 }
 
 impl EngineOptions {
@@ -3601,6 +4222,7 @@ impl Default for EngineOptions {
             lookup_drafts: 0,
             resident_layers: None,
             max_prefill_batch: None,
+            expert_cache_bytes: None,
         }
     }
 }
@@ -3657,6 +4279,12 @@ pub fn alloc_plan_with(
         .unwrap_or(graph.layers.len())
         .min(graph.layers.len());
     if res_layers < graph.layers.len() {
+        if opts.expert_cache_bytes.is_some() {
+            return Err(ChineError::new(
+                ErrorCode::InvalidPlan,
+                "cannot combine layer-level streaming (StreamedDense) with expert-level streaming (StreamedMoe)",
+            ));
+        }
         if opts.mtp || opts.lookup_drafts > 0 {
             return Err(ChineError::new(
                 ErrorCode::InvalidPlan,
@@ -3672,7 +4300,27 @@ pub fn alloc_plan_with(
             .with_action("Serve with a single slot on streamed plans, or raise --memory-budget."));
         }
     }
+    if opts.expert_cache_bytes.is_some() {
+        if opts.mtp || opts.lookup_drafts > 0 {
+            return Err(ChineError::new(
+                ErrorCode::InvalidPlan,
+                "speculative decoding requires resident weights in this build; it cannot run on StreamedMoe",
+            )
+            .with_action("Serve without --speculative / --speculative-lookup on StreamedMoe plans, or raise --memory-budget."));
+        }
+        if opts.decode_slots > 1 {
+            return Err(ChineError::new(
+                ErrorCode::InvalidPlan,
+                "concurrent decode batching requires resident weights in this build; it cannot run on StreamedMoe",
+            )
+            .with_action("Serve with a single slot on StreamedMoe plans, or raise --memory-budget."));
+        }
+    }
     let mut p = Plan::default();
+    if let Some(budget) = opts.expert_cache_bytes {
+        let eplan = ExpertCachePlan::of(graph, src, budget)?;
+        p.expert_cache = eplan.pool_bytes;
+    }
     for (idx, layer) in graph.layers.iter().enumerate() {
         Layer::plan(layer, graph, src, capacity, opts, idx < res_layers, &mut p)?;
     }
@@ -3708,6 +4356,7 @@ pub fn alloc_plan_with(
     }
     Ok(GpuAllocPlan {
         weights: p.weights,
+        expert_cache: p.expert_cache,
         state: p.state,
         scratch: p.scratch,
     })
@@ -3780,13 +4429,16 @@ pub struct EngineModel {
     lookup_drafts: usize,
     /// True if any layer is a Gated DeltaNet block needing rollback on reject.
     has_gdn: bool,
-    /// Verified artifact source held only when `resident_layers < layers.len()`
-    /// to stream tail-layer weight matrices into the shared [`LayerMatrixPool`].
+    /// Verified artifact source held when `resident_layers < layers.len()`
+    /// (StreamedDense) or `expert_cache.is_some()` (StreamedMoe).
     stream_source: Option<Box<dyn WeightSource + Send>>,
     /// Reused bounded host staging buffer for on-demand streamed layer uploads.
     stream_stage: std::cell::RefCell<Vec<u8>>,
     /// Leading layer count kept permanently resident on the GPU.
     resident_layers: usize,
+    /// Bounded GPU LRU hot-expert cache (`Some` in `StreamedMoe` mode;
+    /// `None` in `Resident` / `StreamedDense` modes).
+    expert_cache: Option<ExpertCachePool>,
     /// Bounded host-RAM multi-conversation LRU prefix cache (ADR-014 item 2):
     /// preserves alternating conversations at zero extra GPU ledger bytes.
     prefix_lru: std::cell::RefCell<PrefixLruCache>,
@@ -4019,19 +4671,19 @@ impl EngineModel {
             .resident_layers
             .unwrap_or(graph.layers.len())
             .min(graph.layers.len());
-        if res_layers < graph.layers.len() {
+        if res_layers < graph.layers.len() || opts.expert_cache_bytes.is_some() {
             return Err(ChineError::new(
                 ErrorCode::InvalidPlan,
-                "partial GPU residency requires load_with_streamed with an owned verified WeightSource",
+                "streamed GPU residency requires load_with_streamed with an owned verified WeightSource",
             ));
         }
         Self::load_inner(gpu, graph, src, capacity, admitted_gpu_bytes, opts)
     }
 
-    /// [`Self::load_with`] supporting partial GPU residency / layer streaming
-    /// (ADR-014 item 7): when `opts.resident_layers` is `Some(k)` with
-    /// `k < graph.layers.len()`, `source` is retained to supply verified
-    /// artifact reads for streamed tail layers `k..N`.
+    /// [`Self::load_with`] supporting partial GPU residency (`StreamedDense`,
+    /// ADR-014 item 7) and expert-level streaming (`StreamedMoe`): retains
+    /// `source` to supply verified artifact reads for streamed layers or
+    /// streamed MoE experts.
     pub fn load_with_streamed(
         gpu: Qwen35Gpu,
         graph: ModelGraph,
@@ -4048,7 +4700,7 @@ impl EngineModel {
             admitted_gpu_bytes,
             opts,
         )?;
-        if model.resident_layers < model.layers.len() {
+        if model.resident_layers < model.layers.len() || model.expert_cache.is_some() {
             model.stream_source = Some(source);
         }
         Ok(model)
@@ -4075,14 +4727,21 @@ impl EngineModel {
             return Err(ChineError::new(
                 ErrorCode::InvalidPlan,
                 format!(
-                    "GPU admission of {admitted_gpu_bytes} B does not cover the exact plan of {total} B (weights {} + state {} + scratch {}); nothing was allocated",
-                    plan.weights, plan.state, plan.scratch
+                    "GPU admission of {admitted_gpu_bytes} B does not cover the exact plan of {total} B (weights {} + expert_cache {} + state {} + scratch {}); nothing was allocated",
+                    plan.weights, plan.expert_cache, plan.state, plan.scratch
                 ),
             )
             .with_action(
                 "Raise the GPU admission (memory budget or plan reservations) so it covers the preflighted model allocation.",
             ));
         }
+        let expert_cache = match opts.expert_cache_bytes {
+            Some(budget) => Some(ExpertCachePool::alloc(
+                &gpu,
+                &ExpertCachePlan::of(&graph, src, budget)?,
+            )?),
+            None => None,
+        };
         let pool = if res_layers < graph.layers.len() {
             Some(LayerMatrixPool::alloc(
                 &gpu,
@@ -4101,7 +4760,7 @@ impl EngineModel {
                 } else {
                     pool.as_ref()
                 };
-                Layer::load(&gpu, src, spec, &graph, capacity, opts, layer_pool)
+                Layer::load(&gpu, src, spec, &graph, capacity, opts, idx, layer_pool)
             })
             .collect::<Result<Vec<_>>>()?;
         let embedding = Matrix::load(&gpu, src, graph.embedding)?;
@@ -4185,6 +4844,7 @@ impl EngineModel {
             stream_source: None,
             stream_stage: Default::default(),
             resident_layers: res_layers,
+            expert_cache,
             prefix_lru: std::cell::RefCell::new(if opts.prefix_cache {
                 PrefixLruCache::new(DEFAULT_PREFIX_LRU_BYTES, DEFAULT_PREFIX_LRU_SLOTS)
             } else {
@@ -4201,6 +4861,34 @@ impl EngineModel {
     /// (equals `graph().layers.len()` for fully resident loads).
     pub fn resident_layers(&self) -> usize {
         self.resident_layers
+    }
+
+    /// Bounded GPU LRU hot-expert cache statistics `(num_slots, pool_bytes, hits, misses)`
+    /// in `StreamedMoe` mode, or `None` when experts are GPU-resident.
+    pub fn expert_cache_stats(&self) -> Option<(usize, u64, u64, u64)> {
+        self.expert_cache.as_ref().map(ExpertCachePool::stats)
+    }
+
+    /// Invalidate cached routed-expert tags behind a GPU fence (leaves GPU
+    /// pool buffers allocated so `ledger == plan` remains invariant).
+    pub fn clear_expert_cache(&self) -> Result<usize> {
+        match &self.expert_cache {
+            Some(pool) => pool.clear(&self.gpu),
+            None => Ok(0),
+        }
+    }
+
+    fn expert_ctx(&self) -> Result<Option<(&ExpertCachePool, &dyn WeightSource)>> {
+        let Some(pool) = self.expert_cache.as_ref() else {
+            return Ok(None);
+        };
+        let src = self.stream_source.as_deref().ok_or_else(|| {
+            ChineError::new(
+                ErrorCode::Internal,
+                "StreamedMoe executed without a verified WeightSource",
+            )
+        })?;
+        Ok(Some((pool, src)))
     }
 
     /// Materialize a streamed tail layer's matrices into the bounded
@@ -4661,9 +5349,20 @@ impl EngineModel {
                     exact: true,
                     capture: self.has_gdn,
                 };
+                let expert_ctx = self.expert_ctx()?;
                 for layer in &self.layers {
                     self.prepare_layer(layer)?;
-                    layer.prefill(&self.gpu, s, nn as usize, p as u32, 0, hidden, eps, mode)?;
+                    layer.prefill(
+                        &self.gpu,
+                        s,
+                        nn as usize,
+                        p as u32,
+                        0,
+                        hidden,
+                        eps,
+                        mode,
+                        expert_ctx,
+                    )?;
                 }
                 ctx.rmsnorm(&s.x, &self.final_norm, &s.h, nn, hh, eps)?;
                 self.head().gemm(&self.gpu, &s.h, verify_logits, nn, true)?;
@@ -4887,9 +5586,20 @@ impl EngineModel {
                     exact: true,
                     capture: true,
                 };
+                let expert_ctx = self.expert_ctx()?;
                 for layer in &self.layers {
                     self.prepare_layer(layer)?;
-                    layer.prefill(&self.gpu, s, nn as usize, p as u32, 0, hidden, eps, mode)?;
+                    layer.prefill(
+                        &self.gpu,
+                        s,
+                        nn as usize,
+                        p as u32,
+                        0,
+                        hidden,
+                        eps,
+                        mode,
+                        expert_ctx,
+                    )?;
                 }
                 ctx.rmsnorm(&s.x, &self.final_norm, &s.h, nn, hh, eps)?;
                 self.head().gemm(&self.gpu, &s.h, &mtp.logits, nn, true)?;
@@ -5145,9 +5855,10 @@ impl EngineModel {
                     )?,
                 }
                 self.scale_embeddings(&self.x, hidden as u32)?;
+                let expert_ctx = self.expert_ctx()?;
                 for layer in &self.layers {
                     self.prepare_layer(layer)?;
-                    layer.decode(&self.gpu, &self.x, pos as u32, hidden, eps)?;
+                    layer.decode(&self.gpu, &self.x, pos as u32, hidden, eps, expert_ctx)?;
                 }
                 self.gpu.context().rmsnorm(
                     &self.x,
@@ -5237,9 +5948,10 @@ impl EngineModel {
                 self.embedding.row_into(&self.gpu, token, &self.x, 0)?;
                 self.scale_embeddings(&self.x, hidden as u32)?;
                 on_stage(Stage::Embedding, &self.x)?;
+                let expert_ctx = self.expert_ctx()?;
                 for (l, layer) in self.layers.iter().enumerate() {
                     self.prepare_layer(layer)?;
-                    layer.decode(&self.gpu, &self.x, pos as u32, hidden, eps)?;
+                    layer.decode(&self.gpu, &self.x, pos as u32, hidden, eps, expert_ctx)?;
                     on_stage(Stage::Layer(l), &self.x)?;
                 }
                 self.gpu.context().rmsnorm(
@@ -5436,6 +6148,7 @@ impl EngineModel {
                         .row_into(&self.gpu, *token, &s.x, (i * hidden) as u32)?;
                 }
                 self.scale_embeddings(&s.x, (n * hidden) as u32)?;
+                let expert_ctx = self.expert_ctx()?;
                 for layer in &self.layers {
                     self.prepare_layer(layer)?;
                     layer.decode_batch(
@@ -5446,6 +6159,7 @@ impl EngineModel {
                         hidden,
                         eps,
                         batch_exact,
+                        expert_ctx,
                     )?;
                 }
                 let ctx = self.gpu.context();
@@ -5546,9 +6260,12 @@ impl EngineModel {
                         .row_into(&self.gpu, *token, &s.x, (i * hidden) as u32)?;
                 }
                 self.scale_embeddings(&s.x, (n * hidden) as u32)?;
+                let expert_ctx = self.expert_ctx()?;
                 for layer in &self.layers {
                     self.prepare_layer(layer)?;
-                    layer.prefill(&self.gpu, s, n, pos as u32, slot, hidden, eps, mode)?;
+                    layer.prefill(
+                        &self.gpu, s, n, pos as u32, slot, hidden, eps, mode, expert_ctx,
+                    )?;
                 }
                 let ctx = self.gpu.context();
                 let hh = hidden as u32;
@@ -5711,9 +6428,12 @@ impl EngineModel {
                             .row_into(&self.gpu, *token, &s.x, (i * hidden) as u32)?;
                     }
                     self.scale_embeddings(&s.x, (n * hidden) as u32)?;
+                    let expert_ctx = self.expert_ctx()?;
                     for layer in &self.layers {
                         self.prepare_layer(layer)?;
-                        layer.prefill(&self.gpu, s, n, pos as u32, 0, hidden, eps, mode)?;
+                        layer.prefill(
+                            &self.gpu, s, n, pos as u32, 0, hidden, eps, mode, expert_ctx,
+                        )?;
                     }
                     if is_last {
                         let ctx = self.gpu.context();
@@ -9742,8 +10462,11 @@ mod lookup_tests {
         };
         let FfnSpec::Moe {
             router,
-            gate_exps,
-            up_exps,
+            gate_up:
+                MoeGateUpSpec::Split {
+                    gate: gate_exps,
+                    up: up_exps,
+                },
             down_exps,
             expert_count,
             expert_used,
@@ -9752,7 +10475,7 @@ mod lookup_tests {
             ..
         } = &graph.layers[0].ffn
         else {
-            panic!("expected MoE FFN");
+            panic!("expected split MoE FFN");
         };
         let hidden = graph.hidden;
         let moe_block = MoeFfnBlock::load(
@@ -9762,6 +10485,8 @@ mod lookup_tests {
             None,
             hidden,
             graph.eps,
+            0,
+            false,
             None,
         )
         .unwrap();
@@ -9780,7 +10505,7 @@ mod lookup_tests {
             )
             .unwrap();
         moe_block
-            .decode(&gpu_oracle, &h_buf, &x_buf, hidden)
+            .decode(&gpu_oracle, &h_buf, &x_buf, hidden, None)
             .unwrap();
         gpu_oracle.context().fence().unwrap();
         let mut gpu_raw = vec![0u8; hidden * 4];
@@ -10891,5 +11616,275 @@ mod lookup_tests {
             s_diff < 1e-4,
             "qwen2 StreamedDense vs CPU oracle max_diff={s_diff}"
         );
+    }
+
+    #[test]
+    fn streamed_moe_with_lru_expert_cache_matches_resident_across_budgets_and_kv() {
+        let Ok(_) = Qwen35Gpu::open() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("qwen3moe_streamed.gguf");
+        let cfg = chine_manifest::testing::SyntheticConfig::tiny_qwen3moe();
+        chine_manifest::testing::write_synthetic(&path, &cfg).unwrap();
+        let insp =
+            chine_manifest::gguf::inspect(&path, &chine_manifest::gguf::Limits::default()).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let graph = super::super::adapters::qwen3moe(&insp).unwrap();
+        let src = super::super::GgufWeights::with_inspection(&file, &insp).unwrap();
+
+        let capacity = 32usize;
+        let prompt = vec![3u32, 7, 11, 19, 23];
+        let decode_tokens = vec![29u32, 31, 37];
+
+        // Compute exact 1-slot byte size so we can test 1-slot (extreme eviction on every
+        // routed expert), 4-slot LRU, and 16-slot (full working set cached) budgets.
+        let one_slot_plan = ExpertCachePlan::of(&graph, &src, u64::MAX).unwrap();
+        let slot_bytes = one_slot_plan.max_gate + one_slot_plan.max_up + one_slot_plan.max_down;
+        assert!(slot_bytes > 0);
+        // Budget smaller than 1 slot must be refused cleanly with InvalidPlan.
+        let too_small = EngineOptions {
+            expert_cache_bytes: Some(slot_bytes - 1),
+            ..Default::default()
+        };
+        assert_eq!(
+            alloc_plan_with(&graph, &src, capacity, too_small)
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidPlan
+        );
+
+        for kv in [KvCache::F16, KvCache::Q8_0] {
+            // Resident baseline.
+            let res_opts = EngineOptions {
+                kv,
+                ..Default::default()
+            };
+            let res_plan = alloc_plan_with(&graph, &src, capacity, res_opts).unwrap();
+            assert_eq!(res_plan.expert_cache, 0);
+            let res_model = EngineModel::load_with(
+                Qwen35Gpu::open().unwrap(),
+                graph.clone(),
+                &src,
+                capacity,
+                res_plan.total(),
+                res_opts,
+            )
+            .unwrap();
+            assert_eq!(res_model.allocated_bytes(), res_plan.total());
+            let mut res_prefill_logits = Vec::new();
+            res_model
+                .prefill_chunk(&prompt, true, &mut res_prefill_logits)
+                .unwrap();
+            let mut res_decode_logits = Vec::new();
+            for &tok in &decode_tokens {
+                res_model
+                    .forward_token(tok, &mut res_decode_logits)
+                    .unwrap();
+            }
+            let res_emb = res_model.embed_tokens(&prompt, true).unwrap();
+
+            for wanted_slots in [1usize, 4, 16] {
+                let s_opts = EngineOptions {
+                    kv,
+                    expert_cache_bytes: Some(slot_bytes * wanted_slots as u64),
+                    max_prefill_batch: Some(16),
+                    ..Default::default()
+                };
+                let s_plan = alloc_plan_with(&graph, &src, capacity, s_opts).unwrap();
+                assert!(
+                    s_plan.weights < res_plan.weights,
+                    "StreamedMoe must move routed experts out of resident weights"
+                );
+                assert_eq!(s_plan.expert_cache, slot_bytes * wanted_slots as u64);
+
+                let f_stream = std::fs::File::open(&path).unwrap();
+                let owned_src =
+                    Box::new(super::super::GgufWeights::with_inspection(&f_stream, &insp).unwrap());
+                let s_model = EngineModel::load_with_streamed(
+                    Qwen35Gpu::open().unwrap(),
+                    graph.clone(),
+                    owned_src,
+                    capacity,
+                    s_plan.total(),
+                    s_opts,
+                )
+                .unwrap();
+                assert_eq!(
+                    s_model.allocated_bytes(),
+                    s_plan.total(),
+                    "StreamedMoe ledger == plan exact to the byte"
+                );
+
+                let mut s_prefill_logits = Vec::new();
+                s_model
+                    .prefill_chunk(&prompt, true, &mut s_prefill_logits)
+                    .unwrap();
+                let p_diff = s_prefill_logits
+                    .iter()
+                    .zip(&res_prefill_logits)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    p_diff < 1e-5,
+                    "StreamedMoe {kv:?} slots={wanted_slots}: prefill vs Resident max_diff={p_diff}"
+                );
+
+                let mut s_decode_logits = Vec::new();
+                for &tok in &decode_tokens {
+                    s_model.forward_token(tok, &mut s_decode_logits).unwrap();
+                }
+                let d_diff = s_decode_logits
+                    .iter()
+                    .zip(&res_decode_logits)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    d_diff < 1e-5,
+                    "StreamedMoe {kv:?} slots={wanted_slots}: decode vs Resident max_diff={d_diff}"
+                );
+
+                let (slots, pool_bytes, hits, misses) = s_model.expert_cache_stats().unwrap();
+                assert_eq!(slots, wanted_slots);
+                assert_eq!(pool_bytes, slot_bytes * wanted_slots as u64);
+                assert!(misses > 0);
+                if wanted_slots == 16 {
+                    // Full working set fits in cache: re-running same sequence must produce 0 new misses.
+                    s_model.reset().unwrap();
+                    let mut again = Vec::new();
+                    s_model.prefill_chunk(&prompt, true, &mut again).unwrap();
+                    let (_, _, hits2, misses2) = s_model.expert_cache_stats().unwrap();
+                    assert!(hits2 > hits, "expected cache hits on repeated pass");
+                    assert_eq!(misses2, misses, "full-capacity expert cache must not miss");
+                }
+                let s_emb = s_model.embed_tokens(&prompt, true).unwrap();
+                let e_diff = s_emb
+                    .iter()
+                    .zip(&res_emb)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    e_diff < 1e-5,
+                    "StreamedMoe {kv:?} slots={wanted_slots}: embed vs Resident max_diff={e_diff}"
+                );
+                let cleared = s_model.clear_expert_cache().unwrap();
+                assert!(cleared > 0);
+                assert_eq!(s_model.allocated_bytes(), s_plan.total());
+            }
+        }
+    }
+
+    #[test]
+    fn qwen35moe_hybrid_gdn_plus_moe_resident_and_streamed_moe_match_and_run_all_kv() {
+        let Ok(_) = Qwen35Gpu::open() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("qwen35moe.gguf");
+        let cfg = chine_manifest::testing::SyntheticConfig::tiny_qwen35moe();
+        chine_manifest::testing::write_synthetic(&path, &cfg).unwrap();
+        let insp =
+            chine_manifest::gguf::inspect(&path, &chine_manifest::gguf::Limits::default()).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let graph = super::super::adapters::qwen35moe(&insp).unwrap();
+        assert_eq!(graph.architecture, "qwen35moe");
+        assert_eq!(graph.layers.len(), 4);
+        assert!(matches!(graph.layers[0].mixer, MixerSpec::GatedDeltaNet(_)));
+        assert!(matches!(graph.layers[1].mixer, MixerSpec::GatedDeltaNet(_)));
+        assert!(matches!(graph.layers[2].mixer, MixerSpec::GatedDeltaNet(_)));
+        assert!(matches!(graph.layers[3].mixer, MixerSpec::Attention(_)));
+        assert!(graph.mtp.is_some());
+        assert!(matches!(
+            graph.layers[0].ffn,
+            FfnSpec::Moe {
+                expert_count: 8,
+                expert_used: 2,
+                shared: Some(SharedExpertSpec {
+                    gate_inp: Some(_),
+                    ..
+                }),
+                ..
+            }
+        ));
+
+        let src = super::super::GgufWeights::with_inspection(&file, &insp).unwrap();
+        let capacity = 32usize;
+        let prompt = vec![4u32, 9, 14, 21, 27];
+        let one_slot = ExpertCachePlan::of(&graph, &src, u64::MAX).unwrap();
+        let slot_bytes = one_slot.max_gate + one_slot.max_up + one_slot.max_down;
+
+        for kv in [KvCache::F16, KvCache::Q8_0] {
+            let res_opts = EngineOptions {
+                kv,
+                prefix_cache: true,
+                ..Default::default()
+            };
+            let res_plan = alloc_plan_with(&graph, &src, capacity, res_opts).unwrap();
+            let res_model = EngineModel::load_with(
+                Qwen35Gpu::open().unwrap(),
+                graph.clone(),
+                &src,
+                capacity,
+                res_plan.total(),
+                res_opts,
+            )
+            .unwrap();
+            assert_eq!(res_model.allocated_bytes(), res_plan.total());
+
+            // Sequential vs chunked prefill must match on Resident hybrid MoE.
+            let mut seq_logits = Vec::new();
+            for &tok in &prompt {
+                res_model.forward_token(tok, &mut seq_logits).unwrap();
+            }
+            res_model.reset().unwrap();
+            let mut chunk_logits = Vec::new();
+            res_model
+                .prefill_chunk(&prompt, true, &mut chunk_logits)
+                .unwrap();
+            let sc_diff = seq_logits
+                .iter()
+                .zip(&chunk_logits)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                sc_diff < 1e-3,
+                "qwen35moe {kv:?}: chunked prefill vs sequential decode max_diff={sc_diff}"
+            );
+
+            // StreamedMoe (1-slot extreme eviction + 8-slot LRU) must match Resident < 1e-5.
+            for wanted_slots in [1usize, 8] {
+                let s_opts = EngineOptions {
+                    kv,
+                    expert_cache_bytes: Some(slot_bytes * wanted_slots as u64),
+                    max_prefill_batch: Some(16),
+                    ..Default::default()
+                };
+                let s_plan = alloc_plan_with(&graph, &src, capacity, s_opts).unwrap();
+                let f_stream = std::fs::File::open(&path).unwrap();
+                let owned_src =
+                    Box::new(super::super::GgufWeights::with_inspection(&f_stream, &insp).unwrap());
+                let s_model = EngineModel::load_with_streamed(
+                    Qwen35Gpu::open().unwrap(),
+                    graph.clone(),
+                    owned_src,
+                    capacity,
+                    s_plan.total(),
+                    s_opts,
+                )
+                .unwrap();
+                assert_eq!(s_model.allocated_bytes(), s_plan.total());
+                let mut s_logits = Vec::new();
+                s_model.prefill_chunk(&prompt, true, &mut s_logits).unwrap();
+                let diff = s_logits
+                    .iter()
+                    .zip(&chunk_logits)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    diff < 1e-5,
+                    "qwen35moe StreamedMoe {kv:?} slots={wanted_slots} vs Resident max_diff={diff}"
+                );
+            }
+        }
     }
 }

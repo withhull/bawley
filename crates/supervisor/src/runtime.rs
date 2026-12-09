@@ -518,7 +518,8 @@ fn reuse_fits_retained(
         .reservation_breakdown
         .weights
         .bytes()
-        .saturating_add(plan.budget.reservation_breakdown.io_buffers.bytes());
+        .saturating_add(plan.budget.reservation_breakdown.io_buffers.bytes())
+        .saturating_add(plan.budget.reservation_breakdown.expert_cache.bytes());
     let workspace_allowance = plan.budget.reservation_breakdown.workspaces.bytes();
     let state_allowance = plan.budget.reservation_breakdown.kv_state.bytes();
     retained_weight_bytes <= weight_allowance

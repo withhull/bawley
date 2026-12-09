@@ -1,0 +1,80 @@
+{
+  "schema_version": 2,
+  "id": "qwen35moe",
+  "display_name": "Qwen3.5 / Qwen3.6 hybrid Gated-DeltaNet + MoE (GGUF)",
+  "family": "qwen3.5",
+  "architecture": "qwen35moe",
+  "traits": {
+    "dense": false,
+    "moe": true,
+    "hybrid_linear_attention": true,
+    "ternary_quantized": false
+  },
+  "status": "implemented",
+  "certification": {
+    "state": "unmeasured",
+    "notes": [
+      "Derived verbatim from llama.cpp src/models/qwen35moe.cpp (covers Qwen3.5-35B-A3B, Qwen3.6-35B-A3B, Qwen3.5-122B-A10B, and Qwen3.5-397B-A17B).",
+      "3:1 hybrid Gated DeltaNet + gated full attention paired with exact top-K sparse MoE (split or merged gate+up experts) and sigmoid-gated shared expert; zero dropped experts.",
+      "Executes on the unified Metal engine in Resident or StreamedMoe mode (bounded GPU LRU hot-expert cache)."
+    ]
+  },
+  "required_kernels": ["K01", "K02", "K03", "K05", "K06", "K07", "K08"],
+  "required_transforms": [],
+  "metadata_requirements": [
+    { "key": "general.architecture", "kind": "string", "required": true },
+    { "key": "qwen35moe.block_count", "kind": "u32", "required": true },
+    { "key": "qwen35moe.context_length", "kind": "u32", "required": true },
+    { "key": "qwen35moe.embedding_length", "kind": "u32", "required": true },
+    { "key": "qwen35moe.attention.head_count", "kind": "u32", "required": true },
+    { "key": "qwen35moe.attention.head_count_kv", "kind": "u32", "required": true },
+    { "key": "qwen35moe.attention.key_length", "kind": "u32", "required": true },
+    { "key": "qwen35moe.attention.value_length", "kind": "u32", "required": true },
+    { "key": "qwen35moe.attention.layer_norm_rms_epsilon", "kind": "f32", "required": true },
+    { "key": "qwen35moe.rope.freq_base", "kind": "f32", "required": true },
+    { "key": "qwen35moe.rope.dimension_count", "kind": "u32", "required": true },
+    { "key": "qwen35moe.rope.dimension_sections", "kind": "array", "required": false },
+    { "key": "qwen35moe.full_attention_interval", "kind": "u32", "required": false },
+    { "key": "qwen35moe.attention.recurrent_layers", "kind": "array", "required": false },
+    { "key": "qwen35moe.nextn_predict_layers", "kind": "u32", "required": false },
+    { "key": "qwen35moe.ssm.conv_kernel", "kind": "u32", "required": true },
+    { "key": "qwen35moe.ssm.state_size", "kind": "u32", "required": true },
+    { "key": "qwen35moe.ssm.group_count", "kind": "u32", "required": true },
+    { "key": "qwen35moe.ssm.time_step_rank", "kind": "u32", "required": true },
+    { "key": "qwen35moe.ssm.inner_size", "kind": "u32", "required": true },
+    { "key": "qwen35moe.expert_count", "kind": "u32", "required": true },
+    { "key": "qwen35moe.expert_used_count", "kind": "u32", "required": true },
+    { "key": "qwen35moe.expert_feed_forward_length", "kind": "u32", "required": false },
+    { "key": "qwen35moe.expert_shared_feed_forward_length", "kind": "u32", "required": false },
+    { "key": "tokenizer.ggml.tokens", "kind": "array", "required": true },
+    { "key": "tokenizer.ggml.eos_token_id", "kind": "u32", "required": false }
+  ],
+  "kv": {
+    "layers_key": "qwen35moe.block_count",
+    "head_count_key": "qwen35moe.attention.head_count",
+    "kv_head_count_key": "qwen35moe.attention.head_count_kv",
+    "embedding_key": "qwen35moe.embedding_length",
+    "key_length_key": "qwen35moe.attention.key_length",
+    "value_length_key": "qwen35moe.attention.value_length",
+    "attention": {
+      "interval_key": "qwen35moe.full_attention_interval",
+      "excluded_tail_key": "qwen35moe.nextn_predict_layers",
+      "layers_key": "qwen35moe.attention.recurrent_layers"
+    },
+    "recurrent": {
+      "groups_key": "qwen35moe.ssm.group_count",
+      "state_size_key": "qwen35moe.ssm.state_size",
+      "inner_size_key": "qwen35moe.ssm.inner_size",
+      "conv_kernel_key": "qwen35moe.ssm.conv_kernel",
+      "element_bytes": 4
+    }
+  },
+  "expert_meta": {
+    "count_key": "qwen35moe.expert_count",
+    "used_key": "qwen35moe.expert_used_count"
+  },
+  "notes": [
+    "Serves both Qwen3.5 MoE (Qwen3.5-35B-A3B, 122B-A10B, 397B-A17B) and Qwen3.6 MoE (Qwen3.6-35B-A3B), which share the GGUF architecture id qwen35moe.",
+    "Non-expert weights stay GPU-resident in StreamedMoe mode while routed experts stream through a bounded GPU LRU cache."
+  ]
+}

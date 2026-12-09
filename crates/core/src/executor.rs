@@ -254,6 +254,7 @@ impl InferenceBackend for ChineCore {
                 "qwen2".to_string(),
                 "qwen3".to_string(),
                 "qwen35".to_string(),
+                "qwen35moe".to_string(),
                 "gemma3".to_string(),
                 "llama".to_string(),
                 "qwen3moe".to_string(),
@@ -265,7 +266,7 @@ impl InferenceBackend for ChineCore {
             notes: vec![
                 "Stage 0: dense Qwen3 GGUF, scalar f32 reference kernels, bounded weight streaming (ADR-005)"
                     .to_string(),
-                "Metal (--kernels metal): unified engine serves dense qwen3/llama, hybrid qwen35, sliding-window gemma3, and sparse qwen3moe (exact top-K, zero dropped experts)"
+                "Metal (--kernels metal): unified engine serves dense qwen2/qwen3/llama, hybrid qwen35, sliding-window gemma3, and sparse qwen3moe/qwen35moe (Resident or StreamedMoe with bounded GPU LRU expert cache; exact top-K, zero dropped experts)"
                     .to_string(),
                 "Ternary profiles remain separately gated; routing is never substituted"
                     .to_string(),
@@ -573,6 +574,22 @@ impl InferenceBackend for ChineCore {
         }
         if insp.arch_id().as_deref() == Some("qwen3moe") {
             return self.load_qwen3moe_engine(
+                plan,
+                artifact,
+                &opts,
+                metal_mode,
+                &insp,
+                &artifact_file,
+                EngineLoadContext {
+                    payload,
+                    content_verified,
+                    counters,
+                    load_start,
+                },
+            );
+        }
+        if insp.arch_id().as_deref() == Some("qwen35moe") {
+            return self.load_qwen35moe_engine(
                 plan,
                 artifact,
                 &opts,
@@ -2114,16 +2131,16 @@ fn engine_lookup_drafts_override() -> Result<Option<usize>> {
 fn check_engine_options(plan: &ExecutionPlan, opts: &ChineCoreOptions) -> Result<()> {
     if !matches!(
         plan.mode,
-        ExecutionMode::Resident | ExecutionMode::StreamedDense
+        ExecutionMode::Resident | ExecutionMode::StreamedDense | ExecutionMode::StreamedMoe
     ) {
         return Err(ChineError::new(
             ErrorCode::InvalidPlan,
             format!(
-                "the Metal engine supports Resident and StreamedDense plans, but the plan mode is {}",
+                "the Metal engine supports Resident, StreamedDense, and StreamedMoe plans, but the plan mode is {}",
                 plan.mode.as_str()
             ),
         )
-        .with_action("Raise --memory-budget or lower --context so the plan admits Resident or StreamedDense."));
+        .with_action("Raise --memory-budget or lower --context so the plan admits Resident, StreamedDense, or StreamedMoe."));
     }
     if opts.prefill_batch.is_some() {
         return Err(ChineError::new(
@@ -2484,6 +2501,61 @@ impl ChineCore {
         )
     }
 
+    /// Load a verified Qwen3.5 / Qwen3.6 hybrid MoE (`qwen35moe`) artifact onto
+    /// the unified Metal engine (Resident or StreamedMoe with bounded GPU LRU
+    /// expert cache; exact top-K routing, zero dropped experts).
+    #[allow(clippy::too_many_arguments)]
+    fn load_qwen35moe_engine(
+        &mut self,
+        plan: &ExecutionPlan,
+        artifact: &ArtifactRef,
+        opts: &ChineCoreOptions,
+        metal_mode: bool,
+        insp: &chine_manifest::gguf::GgufInspection,
+        artifact_file: &std::fs::File,
+        ctx: EngineLoadContext,
+    ) -> Result<String> {
+        if !metal_mode {
+            return Err(ChineError::new(
+                ErrorCode::UnsupportedArchitecture,
+                "qwen35moe runs on the unified engine's Metal path only; there is no CPU path for it",
+            )
+            .with_action("Select --kernels metal."));
+        }
+        check_engine_options(plan, opts)?;
+        let kv = match opts.kv_precision.as_deref() {
+            None | Some("f16") => KvCache::F16,
+            Some("f32") => KvCache::F32,
+            Some("q8_0") => KvCache::Q8_0,
+            Some(other) => {
+                return Err(ChineError::new(
+                    ErrorCode::InvalidRequest,
+                    format!("unknown kv_precision {other:?}; use \"f32\", \"f16\", or \"q8_0\""),
+                ))
+            }
+        };
+        let graph = crate::engine::adapters::qwen35moe(insp)?;
+        let source = crate::engine::GgufWeights::with_inspection(artifact_file, insp)?;
+        let decode_slots = opts.decode_slots.unwrap_or(1);
+        let prefix_cache = opts.prefix_cache.unwrap_or(decode_slots <= 1);
+        let kernel_id = format!("ADR014:qwen35moe+{}:metal", dominant_weight_quant(insp));
+        self.load_engine(
+            plan,
+            artifact,
+            insp,
+            graph,
+            Box::new(source),
+            kv,
+            prefix_cache,
+            opts.speculative.unwrap_or(false),
+            opts.speculative_lookup.unwrap_or(false),
+            decode_slots,
+            engine_gemm_f16_operands(opts)?,
+            &kernel_id,
+            ctx,
+        )
+    }
+
     /// The load shared by every engine-served family: per-class plan
     /// checks before any GPU allocation, the exact preflighted upload, and
     /// the ledger == plan check after it.
@@ -2512,7 +2584,8 @@ impl ChineCore {
         })?;
         let arch = graph.architecture.clone();
         let reserved = &plan.budget.reservation_breakdown;
-        let streamed_mode = plan.mode == ExecutionMode::StreamedDense;
+        let streamed_dense = plan.mode == ExecutionMode::StreamedDense;
+        let streamed_moe = plan.mode == ExecutionMode::StreamedMoe;
         let base_opts = EngineOptions {
             kv,
             prefix_cache,
@@ -2523,8 +2596,9 @@ impl ChineCore {
             decode_slots: decode_slots.max(1) as usize,
             resident_layers: None,
             max_prefill_batch: None,
+            expert_cache_bytes: None,
         };
-        let weight_allowance = if streamed_mode {
+        let weight_allowance = if streamed_dense || streamed_moe {
             reserved
                 .weights
                 .bytes()
@@ -2532,7 +2606,44 @@ impl ChineCore {
         } else {
             reserved.weights.bytes()
         };
-        let (engine_opts, alloc) = if streamed_mode {
+        let (engine_opts, alloc) = if streamed_moe {
+            if speculative || speculative_lookup {
+                return Err(ChineError::new(
+                    ErrorCode::InvalidPlan,
+                    "speculative decoding requires a Resident Metal plan; it cannot run on StreamedMoe",
+                )
+                .with_action("Remove --speculative / --speculative-lookup or raise --memory-budget."));
+            }
+            if decode_slots > 1 {
+                return Err(ChineError::new(
+                    ErrorCode::InvalidPlan,
+                    "concurrent decode batching requires a Resident Metal plan; it cannot run on StreamedMoe",
+                )
+                .with_action("Use a single decode slot on StreamedMoe plans or raise --memory-budget."));
+            }
+            let expert_budget = reserved.expert_cache.bytes();
+            let mut max_batch = 16usize;
+            for cand_batch in [512usize, 256, 128, 64, 32, 16] {
+                let probe = EngineOptions {
+                    expert_cache_bytes: Some(expert_budget),
+                    max_prefill_batch: Some(cand_batch),
+                    ..base_opts
+                };
+                let probe_alloc =
+                    engine_metal::alloc_plan_with(&graph, source.as_ref(), capacity, probe)?;
+                if probe_alloc.scratch <= reserved.workspaces.bytes() {
+                    max_batch = cand_batch;
+                    break;
+                }
+            }
+            let opts = EngineOptions {
+                expert_cache_bytes: Some(expert_budget),
+                max_prefill_batch: Some(max_batch),
+                ..base_opts
+            };
+            let alloc = engine_metal::alloc_plan_with(&graph, source.as_ref(), capacity, opts)?;
+            (opts, alloc)
+        } else if streamed_dense {
             if speculative || speculative_lookup {
                 return Err(ChineError::new(
                     ErrorCode::InvalidPlan,
@@ -2622,6 +2733,11 @@ impl ChineCore {
         let kernel_id = kernel_id.as_str();
         for (class, need, have) in [
             ("weights", alloc.weights, weight_allowance),
+            (
+                "expert_cache",
+                alloc.expert_cache,
+                reserved.expert_cache.bytes(),
+            ),
             ("kv_state", alloc.state, reserved.kv_state.bytes()),
             ("workspaces", alloc.scratch, reserved.workspaces.bytes()),
         ] {
@@ -2663,7 +2779,7 @@ impl ChineCore {
             KvCache::Q8_0 => "kv q8_0 packed",
         };
         let mut note = format!(
-            "chinecore (experimental, uncertified): unified engine (ADR-011), graph {} with {} layers, vocab {}, kernels metal [oracle-f32], {kv_note}, batched prefill x{}; real weights from {} ({} payload), GPU ledger {} = weights {} + state {} + scratch {}",
+            "chinecore (experimental, uncertified): unified engine (ADR-011), graph {} with {} layers, vocab {}, kernels metal [oracle-f32], {kv_note}, batched prefill x{}; real weights from {} ({} payload), GPU ledger {} = weights {} + expert_cache {} + state {} + scratch {}",
             model.graph().architecture,
             model.graph().layers.len(),
             model.graph().vocab,
@@ -2672,6 +2788,7 @@ impl ChineCore {
             Bytes(ctx.payload),
             Bytes(alloc.total()),
             Bytes(alloc.weights),
+            Bytes(alloc.expert_cache),
             Bytes(alloc.state),
             Bytes(alloc.scratch)
         );
@@ -2683,6 +2800,12 @@ impl ChineCore {
                 "not verified (no digest recorded or verification disabled by option)"
             }
         ));
+        if let Some((slots, pool_bytes, _, _)) = model.expert_cache_stats() {
+            note.push_str(&format!(
+                "; StreamedMoe GPU LRU expert cache: {slots} expert slots ({}) with non-expert weights GPU-resident",
+                Bytes(pool_bytes)
+            ));
+        }
         if model.resident_layers() < model.graph().layers.len() {
             let res_k = model.resident_layers();
             let total_l = model.graph().layers.len();
@@ -2786,7 +2909,12 @@ impl ChineCore {
                 0 => None,
                 bytes => Some(bytes),
             },
-            retained_weight_bytes: Some(hybrid.alloc.weights),
+            retained_weight_bytes: Some(
+                hybrid
+                    .alloc
+                    .weights
+                    .saturating_add(hybrid.alloc.expert_cache),
+            ),
             retained_workspace_bytes: Some(hybrid.alloc.scratch),
             retained_state_bytes: Some(hybrid.alloc.state),
             trims_applied: Some(hybrid.counters.trims_applied.load(Ordering::Relaxed)),
@@ -2794,10 +2922,23 @@ impl ChineCore {
             prefill_batch: Some(hybrid.model.prefill_batch() as u32),
             kernel_impl: Some(ResolvedKernels::Metal.as_str().to_string()),
             numerical_profile: Some(hybrid.numerical_profile.to_string()),
-            profile: Some(serde_json::json!({
-                "prefix_cache": hybrid.prefix_cache,
-                "last_prefix_hit_tokens": hybrid.last_prefix_hit.load(Ordering::Relaxed),
-            })),
+            profile: Some(
+                if let Some((slots, bytes, hits, misses)) = hybrid.model.expert_cache_stats() {
+                    serde_json::json!({
+                        "prefix_cache": hybrid.prefix_cache,
+                        "last_prefix_hit_tokens": hybrid.last_prefix_hit.load(Ordering::Relaxed),
+                        "expert_cache_slots": slots,
+                        "expert_cache_bytes": bytes,
+                        "expert_cache_hits": hits,
+                        "expert_cache_misses": misses,
+                    })
+                } else {
+                    serde_json::json!({
+                        "prefix_cache": hybrid.prefix_cache,
+                        "last_prefix_hit_tokens": hybrid.last_prefix_hit.load(Ordering::Relaxed),
+                    })
+                },
+            ),
             ..BackendStats::default()
         }
     }
@@ -3966,5 +4107,119 @@ mod tests {
             matches!(obj["n"].as_i64(), Some(1 | 2)),
             "enum enforced: {out}"
         );
+    }
+
+    #[test]
+    fn streamed_moe_executor_loads_and_matches_resident_for_qwen3moe_and_qwen35moe() {
+        if !chine_metal::probe().available {
+            return;
+        }
+        use chine_manifest::records::{ReservationBreakdown, ReserveClass};
+        use chine_manifest::units::MIB;
+
+        for (arch, cfg) in [
+            ("qwen3moe", SyntheticConfig::tiny_qwen3moe()),
+            ("qwen35moe", SyntheticConfig::tiny_qwen35moe()),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(format!("{arch}.gguf"));
+            write_synthetic(&path, &cfg).unwrap();
+            let insp =
+                chine_manifest::gguf::inspect(&path, &chine_manifest::gguf::Limits::default())
+                    .unwrap();
+            let artifact = ArtifactRef {
+                path: path.display().to_string(),
+                file_bytes: insp.file_len,
+                metadata_hash: insp.metadata_hash().unwrap().as_str().to_string(),
+                tensor_index_hash: insp.tensor_index_hash().unwrap().as_str().to_string(),
+                tokenizer_hash: insp
+                    .tokenizer_hash()
+                    .unwrap()
+                    .map(|h| h.as_str().to_string()),
+                arch_id: Some(arch.into()),
+                content_hash: None,
+            };
+            let stats = insp.tensor_stats();
+            let moe_bytes = stats.by_class.get("moe_expert").copied().unwrap_or(0);
+            let non_expert = stats.total_bytes - moe_bytes;
+            assert!(
+                moe_bytes > 0,
+                "{arch} fixture must contain moe_expert bytes"
+            );
+
+            let make_plan = |mode: ExecutionMode| {
+                let mut plan = Plan::new_skeleton(
+                    Id::new("a".repeat(64)).unwrap(),
+                    Id::new("b".repeat(64)).unwrap(),
+                    arch.into(),
+                );
+                plan.mode = mode;
+                plan.context = PlanContext::new(32, 16);
+                let mut bd = ReservationBreakdown::default();
+                if mode == ExecutionMode::StreamedMoe {
+                    bd.add(ReserveClass::Weights, Bytes(non_expert));
+                    // Reserve half of expert bytes so LRU cache holds a strict subset of experts.
+                    bd.add(
+                        ReserveClass::ExpertCache,
+                        Bytes((moe_bytes / 2).max(65_536)),
+                    );
+                    bd.add(ReserveClass::IoBuffers, Bytes(8 * MIB));
+                    bd.add(ReserveClass::Workspaces, Bytes(32 * MIB));
+                } else {
+                    bd.add(ReserveClass::Weights, Bytes(stats.total_bytes + 8 * MIB));
+                    bd.add(ReserveClass::Workspaces, Bytes(192 * MIB));
+                }
+                bd.add(ReserveClass::KvState, Bytes(32 * MIB));
+                plan.budget.reservation_breakdown = bd;
+                plan.budget.reservation = plan.budget.reservation_breakdown.total();
+                plan.budget.requested_budget = Bytes(plan.budget.reservation.bytes() + 64 * MIB);
+                plan.plan_id = plan.compute_id().unwrap();
+                plan
+            };
+
+            let load_opts = serde_json::json!({
+                "kernels": "metal",
+                "kv_precision": "f16",
+                "prefix_cache": false
+            });
+            let mut res_core = ChineCore::new();
+            let res_note = res_core
+                .load(
+                    &make_plan(ExecutionMode::Resident),
+                    &artifact,
+                    Some(&load_opts),
+                )
+                .unwrap();
+            assert!(res_note.contains(arch));
+            let (res_outcome, res_text) = run_generate(&mut res_core, vec![3, 7, 11, 19], 6);
+            assert_eq!(res_outcome.generated, 6);
+
+            let mut sm_core = ChineCore::new();
+            let sm_note = sm_core
+                .load(
+                    &make_plan(ExecutionMode::StreamedMoe),
+                    &artifact,
+                    Some(&load_opts),
+                )
+                .unwrap();
+            assert!(
+                sm_note.contains("StreamedMoe GPU LRU expert cache"),
+                "unexpected note: {sm_note}"
+            );
+            let (sm_outcome, sm_text) = run_generate(&mut sm_core, vec![3, 7, 11, 19], 6);
+            assert_eq!(sm_outcome.generated, 6);
+            assert_eq!(
+                sm_text, res_text,
+                "{arch}: StreamedMoe generated text must match Resident exactly"
+            );
+            let st = sm_core.stats();
+            let prof = st.profile.expect("engine profile stats");
+            assert!(prof["expert_cache_slots"].as_u64().unwrap_or(0) >= 1);
+            assert!(prof["expert_cache_misses"].as_u64().unwrap_or(0) >= 1);
+            assert!(
+                st.gpu_allocated_bytes.unwrap() < res_core.stats().gpu_allocated_bytes.unwrap(),
+                "{arch}: StreamedMoe GPU allocation must stay strictly below Resident"
+            );
+        }
     }
 }

@@ -1209,6 +1209,7 @@ pub const STAGING_CHUNK_BYTES: usize = 4 << 20;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GpuAllocPlan {
     pub weights: u64,
+    pub expert_cache: u64,
     pub state: u64,
     pub scratch: u64,
 }
@@ -1216,6 +1217,7 @@ pub struct GpuAllocPlan {
 impl GpuAllocPlan {
     pub fn total(&self) -> u64 {
         self.weights
+            .saturating_add(self.expert_cache)
             .saturating_add(self.state)
             .saturating_add(self.scratch)
     }
