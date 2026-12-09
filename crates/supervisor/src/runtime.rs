@@ -3688,11 +3688,7 @@ mod tests {
             chine_core::engine::metal::EngineOptions {
                 kv: chine_core::engine::metal::KvCache::F32,
                 prefix_cache: true,
-                mtp: false,
-                mtp_drafts: 1,
-                gemm_f16_operands: true,
-                decode_slots: 1,
-                lookup_drafts: 0,
+                ..Default::default()
             },
         )
         .unwrap();

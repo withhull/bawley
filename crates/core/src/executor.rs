@@ -2058,22 +2058,25 @@ fn engine_lookup_drafts_override() -> Result<Option<usize>> {
     Ok(Some(drafts))
 }
 
-fn check_resident_engine_options(plan: &ExecutionPlan, opts: &ChineCoreOptions) -> Result<()> {
-    if plan.mode != ExecutionMode::Resident {
+fn check_engine_options(plan: &ExecutionPlan, opts: &ChineCoreOptions) -> Result<()> {
+    if !matches!(
+        plan.mode,
+        ExecutionMode::Resident | ExecutionMode::StreamedDense
+    ) {
         return Err(ChineError::new(
             ErrorCode::InvalidPlan,
             format!(
-                "the Metal path is resident-only, but the plan mode is {}; GPU streaming is not implemented (the CPU kernels stream)",
+                "the Metal engine supports Resident and StreamedDense plans, but the plan mode is {}",
                 plan.mode.as_str()
             ),
         )
-        .with_action("Raise --memory-budget so the plan is resident, lower --context, or use the CPU kernels."));
+        .with_action("Raise --memory-budget or lower --context so the plan admits Resident or StreamedDense."));
     }
     if opts.prefill_batch.is_some() {
         return Err(ChineError::new(
             ErrorCode::InvalidRequest,
             format!(
-                "the unified engine prefills in fixed chunks of {} tokens; prefill_batch must not be set",
+                "the unified engine chooses its prefill chunk size from the plan (up to {} tokens); prefill_batch must not be set",
                 engine_metal::PREFILL_BATCH
             ),
         ));
@@ -2081,7 +2084,7 @@ fn check_resident_engine_options(plan: &ExecutionPlan, opts: &ChineCoreOptions) 
     if opts.weight_cache_bytes.is_some() || opts.block_bytes.is_some() {
         return Err(ChineError::new(
             ErrorCode::InvalidRequest,
-            "weight-cache and block options apply to CPU weight streaming; the Metal path keeps weights resident",
+            "weight-cache and block options apply to CPU weight streaming; the Metal path sizes residency from the admitted plan",
         ));
     }
     Ok(())
@@ -2116,34 +2119,13 @@ impl ChineCore {
             return Err(ChineError::new(
                 ErrorCode::UnsupportedArchitecture,
                 format!(
-                    "qwen35 executes on the resident Metal path only in this build (resolved kernels: {}); the CPU forward is the test oracle, not a served path",
+                    "qwen35 executes on the Metal path only in this build (resolved kernels: {}); the CPU forward is the test oracle, not a served path",
                     kernels.as_str()
                 ),
             )
             .with_action("Select --kernels metal."));
         }
-        if plan.mode != ExecutionMode::Resident {
-            return Err(ChineError::new(
-                ErrorCode::InvalidPlan,
-                format!(
-                    "the qwen35 Metal path is resident-only, but the plan mode is {}; streaming is not implemented for this architecture",
-                    plan.mode.as_str()
-                ),
-            )
-            .with_action("Raise --memory-budget so the plan is resident, or lower --context."));
-        }
-        if opts.prefill_batch.is_some() {
-            return Err(ChineError::new(
-                ErrorCode::InvalidRequest,
-                "qwen35 prefills in fixed chunks of 16 tokens in this build; prefill_batch must not be set",
-            ));
-        }
-        if opts.weight_cache_bytes.is_some() || opts.block_bytes.is_some() {
-            return Err(ChineError::new(
-                ErrorCode::InvalidRequest,
-                "weight-cache and block options apply to CPU weight streaming; the qwen35 Metal path keeps weights resident",
-            ));
-        }
+        check_engine_options(plan, opts)?;
         let kv = match opts.kv_precision.as_deref() {
             None | Some("f16") => KvCache::F16,
             Some("q8_0") => KvCache::Q8_0,
@@ -2174,7 +2156,7 @@ impl ChineCore {
             artifact,
             insp,
             graph,
-            &source,
+            Box::new(source),
             kv,
             prefix_cache,
             opts.speculative.unwrap_or(false),
@@ -2201,7 +2183,7 @@ impl ChineCore {
         artifact_file: &std::fs::File,
         ctx: EngineLoadContext,
     ) -> Result<String> {
-        check_resident_engine_options(plan, opts)?;
+        check_engine_options(plan, opts)?;
         let mut names = model::TensorNames::for_layers(cfg.layers);
         names.resolve(insp)?;
         let graph = crate::engine::adapters::qwen3(cfg, &names, insp)?;
@@ -2224,7 +2206,7 @@ impl ChineCore {
             artifact,
             insp,
             graph,
-            &source,
+            Box::new(source),
             kv,
             prefix_cache,
             opts.speculative.unwrap_or(false),
@@ -2252,11 +2234,11 @@ impl ChineCore {
         if !metal_mode {
             return Err(ChineError::new(
                 ErrorCode::UnsupportedArchitecture,
-                "gemma3 runs on the unified engine's resident Metal path only; there is no CPU path for it",
+                "gemma3 runs on the unified engine's Metal path only; there is no CPU path for it",
             )
             .with_action("Select --kernels metal."));
         }
-        check_resident_engine_options(plan, opts)?;
+        check_engine_options(plan, opts)?;
         let kv = match opts.kv_precision.as_deref() {
             None | Some("f16") => KvCache::F16,
             Some("f32") => KvCache::F32,
@@ -2277,7 +2259,7 @@ impl ChineCore {
             artifact,
             insp,
             graph,
-            &source,
+            Box::new(source),
             kv,
             prefix_cache,
             opts.speculative.unwrap_or(false),
@@ -2305,11 +2287,11 @@ impl ChineCore {
         if !metal_mode {
             return Err(ChineError::new(
                 ErrorCode::UnsupportedArchitecture,
-                "llama runs on the unified engine's resident Metal path only; there is no CPU path for it",
+                "llama runs on the unified engine's Metal path only; there is no CPU path for it",
             )
             .with_action("Select --kernels metal."));
         }
-        check_resident_engine_options(plan, opts)?;
+        check_engine_options(plan, opts)?;
         let kv = match opts.kv_precision.as_deref() {
             None | Some("f16") => KvCache::F16,
             Some("f32") => KvCache::F32,
@@ -2331,7 +2313,7 @@ impl ChineCore {
             artifact,
             insp,
             graph,
-            &source,
+            Box::new(source),
             kv,
             prefix_cache,
             opts.speculative.unwrap_or(false),
@@ -2363,7 +2345,7 @@ impl ChineCore {
             )
             .with_action("Select --kernels metal."));
         }
-        check_resident_engine_options(plan, opts)?;
+        check_engine_options(plan, opts)?;
         let kv = match opts.kv_precision.as_deref() {
             None | Some("f16") => KvCache::F16,
             Some("f32") => KvCache::F32,
@@ -2385,7 +2367,7 @@ impl ChineCore {
             artifact,
             insp,
             graph,
-            &source,
+            Box::new(source),
             kv,
             prefix_cache,
             opts.speculative.unwrap_or(false),
@@ -2407,7 +2389,7 @@ impl ChineCore {
         artifact: &ArtifactRef,
         insp: &chine_manifest::gguf::GgufInspection,
         graph: crate::engine::ModelGraph,
-        source: &dyn crate::engine::WeightSource,
+        source: Box<dyn crate::engine::WeightSource + Send>,
         kv: KvCache,
         prefix_cache: bool,
         speculative: bool,
@@ -2425,6 +2407,7 @@ impl ChineCore {
         })?;
         let arch = graph.architecture.clone();
         let reserved = &plan.budget.reservation_breakdown;
+        let streamed_mode = plan.mode == ExecutionMode::StreamedDense;
         let base_opts = EngineOptions {
             kv,
             prefix_cache,
@@ -2433,14 +2416,71 @@ impl ChineCore {
             lookup_drafts: 0,
             gemm_f16_operands,
             decode_slots: decode_slots.max(1) as usize,
+            resident_layers: None,
+            max_prefill_batch: None,
         };
-        let (engine_opts, alloc) = if speculative_lookup {
+        let weight_allowance = if streamed_mode {
+            reserved
+                .weights
+                .bytes()
+                .saturating_add(reserved.io_buffers.bytes())
+        } else {
+            reserved.weights.bytes()
+        };
+        let (engine_opts, alloc) = if streamed_mode {
+            if speculative || speculative_lookup {
+                return Err(ChineError::new(
+                    ErrorCode::InvalidPlan,
+                    "speculative decoding requires a Resident Metal plan; it cannot run on StreamedDense",
+                )
+                .with_action("Remove --speculative / --speculative-lookup or raise --memory-budget."));
+            }
+            if decode_slots > 1 {
+                return Err(ChineError::new(
+                    ErrorCode::InvalidPlan,
+                    "concurrent decode batching requires a Resident Metal plan; it cannot run on StreamedDense",
+                )
+                .with_action("Use a single decode slot on streamed plans or raise --memory-budget."));
+            }
+            // Pick the largest prefill chunk size fitting reserved.workspaces
+            // (streamed plans reserve a smaller workspace tier than resident).
+            let mut max_batch = 16usize;
+            for cand_batch in [512usize, 256, 128, 64, 32, 16] {
+                let probe = EngineOptions {
+                    resident_layers: Some(0),
+                    max_prefill_batch: Some(cand_batch),
+                    ..base_opts
+                };
+                let probe_alloc =
+                    engine_metal::alloc_plan_with(&graph, source.as_ref(), capacity, probe)?;
+                if probe_alloc.scratch <= reserved.workspaces.bytes() {
+                    max_batch = cand_batch;
+                    break;
+                }
+            }
+            // Maximize leading resident layers within the admitted GPU
+            // weights + io_buffers allowance (ADR-014 item 7).
+            let mut chosen = None;
+            for res_k in (0..=graph.layers.len()).rev() {
+                let opts = EngineOptions {
+                    resident_layers: Some(res_k),
+                    max_prefill_batch: Some(max_batch),
+                    ..base_opts
+                };
+                let alloc = engine_metal::alloc_plan_with(&graph, source.as_ref(), capacity, opts)?;
+                if alloc.weights <= weight_allowance || res_k == 0 {
+                    chosen = Some((opts, alloc));
+                    break;
+                }
+            }
+            chosen.expect("0..=layers.len() is non-empty")
+        } else if speculative_lookup {
             if let Some(explicit) = engine_lookup_drafts_override()? {
                 let opts = EngineOptions {
                     lookup_drafts: explicit,
                     ..base_opts
                 };
-                let alloc = engine_metal::alloc_plan_with(&graph, source, capacity, opts)?;
+                let alloc = engine_metal::alloc_plan_with(&graph, source.as_ref(), capacity, opts)?;
                 (opts, alloc)
             } else {
                 // Tier-adaptive sizing: pick the largest draft count in
@@ -2453,7 +2493,8 @@ impl ChineCore {
                         lookup_drafts: cand,
                         ..base_opts
                     };
-                    let alloc = engine_metal::alloc_plan_with(&graph, source, capacity, opts)?;
+                    let alloc =
+                        engine_metal::alloc_plan_with(&graph, source.as_ref(), capacity, opts)?;
                     if alloc.scratch <= reserved.workspaces.bytes() || cand == 1 {
                         chosen = Some((opts, alloc));
                         break;
@@ -2462,7 +2503,8 @@ impl ChineCore {
                 chosen.expect("1..=LOOKUP_DRAFTS is non-empty")
             }
         } else {
-            let alloc = engine_metal::alloc_plan_with(&graph, source, capacity, base_opts)?;
+            let alloc =
+                engine_metal::alloc_plan_with(&graph, source.as_ref(), capacity, base_opts)?;
             (base_opts, alloc)
         };
         let lookup_drafts = engine_opts.lookup_drafts;
@@ -2474,7 +2516,7 @@ impl ChineCore {
         );
         let kernel_id = kernel_id.as_str();
         for (class, need, have) in [
-            ("weights", alloc.weights, reserved.weights.bytes()),
+            ("weights", alloc.weights, weight_allowance),
             ("kv_state", alloc.state, reserved.kv_state.bytes()),
             ("workspaces", alloc.scratch, reserved.workspaces.bytes()),
         ] {
@@ -2491,7 +2533,7 @@ impl ChineCore {
                 .with_action("Rebuild the plan for this executor; understated reservations are never loaded."));
             }
         }
-        let model = EngineModel::load_with(
+        let model = EngineModel::load_with_streamed(
             Qwen35Gpu::open()?,
             graph,
             source,
@@ -2536,6 +2578,14 @@ impl ChineCore {
                 "not verified (no digest recorded or verification disabled by option)"
             }
         ));
+        if model.resident_layers() < model.graph().layers.len() {
+            let res_k = model.resident_layers();
+            let total_l = model.graph().layers.len();
+            note.push_str(&format!(
+                "; partial GPU residency (ADR-014 item 7): {res_k}/{total_l} layers resident, {} streamed via bounded GPU pool",
+                total_l - res_k
+            ));
+        }
         if speculative {
             note.push_str(
                 "; speculative greedy decoding with the artifact's MTP head (drafts verified with the decode arithmetic; output token-identical to plain greedy decoding)",

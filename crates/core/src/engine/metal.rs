@@ -9,6 +9,8 @@
 //! session reset, the exact preflight plan (ledger == plan) and
 //! per-operator profiling.
 
+use std::sync::Arc;
+
 use chine_manifest::error::{ChineError, ErrorCode, Result};
 use chine_metal::{
     MetalBuffer, MetalContext, ARGMAX_NONE, ARGMAX_PARTIAL_BYTES, ATTENTION_SK_SLICES,
@@ -176,9 +178,179 @@ fn vector_len(src: &dyn WeightSource, t: Tensor) -> Result<usize> {
     Ok((in_dim * out_dim.max(1)) as usize)
 }
 
-/// A device matrix uploaded raw (F16 halves or Q8_0 blocks).
+/// One weight matrix upload performed on demand for a streamed layer
+/// (ADR-014 item 7): reads raw bytes from the verified `WeightSource` into
+/// the shared bounded [`LayerMatrixPool`] buffer.
+struct StreamedUpload {
+    tensor: Tensor,
+    buf: Arc<MetalBuffer>,
+    bytes: usize,
+}
+
+/// Bounded reusable GPU matrix staging pool shared across all streamed tail
+/// layers (`resident_layers..total_layers`). Sized to the maximum per-slot
+/// tensor bytes across streamed layers; allocated once at load and priced
+/// identically in `alloc_plan_with` so `ledger == plan` stays exact.
+#[derive(Default)]
+struct PoolSizes {
+    attn_q: usize,
+    attn_k: usize,
+    attn_v: usize,
+    attn_o: usize,
+    gdn_qkv: usize,
+    gdn_z: usize,
+    gdn_alpha: usize,
+    gdn_beta: usize,
+    gdn_out: usize,
+    ffn_gate: usize,
+    ffn_up: usize,
+    ffn_down: usize,
+    moe_router: usize,
+    moe_gate_exps: usize,
+    moe_up_exps: usize,
+    moe_down_exps: usize,
+    moe_sh_gate: usize,
+    moe_sh_up: usize,
+    moe_sh_down: usize,
+}
+
+impl PoolSizes {
+    fn of(graph: &ModelGraph, src: &dyn WeightSource, resident_layers: usize) -> Result<Self> {
+        let mut s = Self::default();
+        let sz = |t: Tensor| -> Result<usize> { Ok(src.tensor_bytes(t.index)? as usize) };
+        for layer in graph.layers.iter().skip(resident_layers) {
+            match &layer.mixer {
+                MixerSpec::Attention(a) => {
+                    s.attn_q = s.attn_q.max(sz(a.q)?);
+                    s.attn_k = s.attn_k.max(sz(a.k)?);
+                    s.attn_v = s.attn_v.max(sz(a.v)?);
+                    s.attn_o = s.attn_o.max(sz(a.o)?);
+                }
+                MixerSpec::GatedDeltaNet(g) => {
+                    s.gdn_qkv = s.gdn_qkv.max(sz(g.qkv)?);
+                    s.gdn_z = s.gdn_z.max(sz(g.z)?);
+                    s.gdn_alpha = s.gdn_alpha.max(sz(g.alpha)?);
+                    s.gdn_beta = s.gdn_beta.max(sz(g.beta)?);
+                    s.gdn_out = s.gdn_out.max(sz(g.out)?);
+                }
+            }
+            match &layer.ffn {
+                FfnSpec::SwiGlu { gate, up, down, .. } | FfnSpec::GeGlu { gate, up, down, .. } => {
+                    s.ffn_gate = s.ffn_gate.max(sz(*gate)?);
+                    s.ffn_up = s.ffn_up.max(sz(*up)?);
+                    s.ffn_down = s.ffn_down.max(sz(*down)?);
+                }
+                FfnSpec::Moe {
+                    router,
+                    gate_exps,
+                    up_exps,
+                    down_exps,
+                    shared,
+                    ..
+                } => {
+                    s.moe_router = s.moe_router.max(sz(*router)?);
+                    s.moe_gate_exps = s.moe_gate_exps.max(sz(*gate_exps)?);
+                    s.moe_up_exps = s.moe_up_exps.max(sz(*up_exps)?);
+                    s.moe_down_exps = s.moe_down_exps.max(sz(*down_exps)?);
+                    if let Some(sh) = shared {
+                        s.moe_sh_gate = s.moe_sh_gate.max(sz(sh.gate)?);
+                        s.moe_sh_up = s.moe_sh_up.max(sz(sh.up)?);
+                        s.moe_sh_down = s.moe_sh_down.max(sz(sh.down)?);
+                    }
+                }
+            }
+        }
+        Ok(s)
+    }
+
+    fn total_bytes(&self) -> u64 {
+        [
+            self.attn_q,
+            self.attn_k,
+            self.attn_v,
+            self.attn_o,
+            self.gdn_qkv,
+            self.gdn_z,
+            self.gdn_alpha,
+            self.gdn_beta,
+            self.gdn_out,
+            self.ffn_gate,
+            self.ffn_up,
+            self.ffn_down,
+            self.moe_router,
+            self.moe_gate_exps,
+            self.moe_up_exps,
+            self.moe_down_exps,
+            self.moe_sh_gate,
+            self.moe_sh_up,
+            self.moe_sh_down,
+        ]
+        .into_iter()
+        .map(|n| n as u64)
+        .sum()
+    }
+}
+
+struct LayerMatrixPool {
+    attn_q: Option<Arc<MetalBuffer>>,
+    attn_k: Option<Arc<MetalBuffer>>,
+    attn_v: Option<Arc<MetalBuffer>>,
+    attn_o: Option<Arc<MetalBuffer>>,
+    gdn_qkv: Option<Arc<MetalBuffer>>,
+    gdn_z: Option<Arc<MetalBuffer>>,
+    gdn_alpha: Option<Arc<MetalBuffer>>,
+    gdn_beta: Option<Arc<MetalBuffer>>,
+    gdn_out: Option<Arc<MetalBuffer>>,
+    ffn_gate: Option<Arc<MetalBuffer>>,
+    ffn_up: Option<Arc<MetalBuffer>>,
+    ffn_down: Option<Arc<MetalBuffer>>,
+    moe_router: Option<Arc<MetalBuffer>>,
+    moe_gate_exps: Option<Arc<MetalBuffer>>,
+    moe_up_exps: Option<Arc<MetalBuffer>>,
+    moe_down_exps: Option<Arc<MetalBuffer>>,
+    moe_sh_gate: Option<Arc<MetalBuffer>>,
+    moe_sh_up: Option<Arc<MetalBuffer>>,
+    moe_sh_down: Option<Arc<MetalBuffer>>,
+}
+
+impl LayerMatrixPool {
+    fn alloc(gpu: &Qwen35Gpu, sizes: &PoolSizes) -> Result<Self> {
+        let mk = |n: usize| -> Result<Option<Arc<MetalBuffer>>> {
+            if n == 0 {
+                Ok(None)
+            } else {
+                Ok(Some(Arc::new(gpu.buffer_uninit(n)?)))
+            }
+        };
+        Ok(Self {
+            attn_q: mk(sizes.attn_q)?,
+            attn_k: mk(sizes.attn_k)?,
+            attn_v: mk(sizes.attn_v)?,
+            attn_o: mk(sizes.attn_o)?,
+            gdn_qkv: mk(sizes.gdn_qkv)?,
+            gdn_z: mk(sizes.gdn_z)?,
+            gdn_alpha: mk(sizes.gdn_alpha)?,
+            gdn_beta: mk(sizes.gdn_beta)?,
+            gdn_out: mk(sizes.gdn_out)?,
+            ffn_gate: mk(sizes.ffn_gate)?,
+            ffn_up: mk(sizes.ffn_up)?,
+            ffn_down: mk(sizes.ffn_down)?,
+            moe_router: mk(sizes.moe_router)?,
+            moe_gate_exps: mk(sizes.moe_gate_exps)?,
+            moe_up_exps: mk(sizes.moe_up_exps)?,
+            moe_down_exps: mk(sizes.moe_down_exps)?,
+            moe_sh_gate: mk(sizes.moe_sh_gate)?,
+            moe_sh_up: mk(sizes.moe_sh_up)?,
+            moe_sh_down: mk(sizes.moe_sh_down)?,
+        })
+    }
+}
+
+/// A device matrix uploaded raw (F16 halves or quantized blocks).
+/// Uses `Arc<MetalBuffer>` so resident layers own a dedicated buffer while
+/// streamed layers share the bounded [`LayerMatrixPool`] with zero duplication.
 struct Matrix {
-    buf: MetalBuffer,
+    buf: Arc<MetalBuffer>,
     type_id: u32,
     in_dim: u64,
     out_dim: u64,
@@ -189,7 +361,7 @@ impl Matrix {
         src.tensor_bytes(t.index)
     }
 
-    fn load(gpu: &Qwen35Gpu, src: &dyn WeightSource, t: Tensor) -> Result<Self> {
+    fn validate_meta(src: &dyn WeightSource, t: Tensor) -> Result<(usize, u32, u64, u64)> {
         let total = src.tensor_bytes(t.index)? as usize;
         let type_id = src.tensor_type_id(t.index)?;
         let (in_dim, out_dim) = src.tensor_dims(t.index)?;
@@ -199,15 +371,7 @@ impl Matrix {
                 format!("tensor {} is 1-D; vectors use the f32 path", t.index),
             ));
         }
-        if type_id != 0
-            && type_id != 1
-            && type_id != 8
-            && type_id != 2
-            && type_id != 3
-            && type_id != 12
-            && type_id != 13
-            && type_id != 14
-        {
+        if !matches!(type_id, 0 | 1 | 2 | 3 | 8 | 12 | 13 | 14) {
             return Err(ChineError::new(
                 ErrorCode::UnsupportedQuantization,
                 format!(
@@ -216,6 +380,11 @@ impl Matrix {
                 ),
             ));
         }
+        Ok((total, type_id, in_dim, out_dim))
+    }
+
+    fn load(gpu: &Qwen35Gpu, src: &dyn WeightSource, t: Tensor) -> Result<Self> {
+        let (total, type_id, in_dim, out_dim) = Self::validate_meta(src, t)?;
         // Fully overwritten: no zero pass; bounded host staging.
         let buf = gpu.buffer_uninit(total)?;
         let mut stage = vec![0u8; STAGING_CHUNK_BYTES.min(total).max(1)];
@@ -227,7 +396,43 @@ impl Matrix {
             off += n;
         }
         Ok(Self {
-            buf,
+            buf: Arc::new(buf),
+            type_id,
+            in_dim,
+            out_dim,
+        })
+    }
+
+    fn from_pool(
+        src: &dyn WeightSource,
+        t: Tensor,
+        slot: &Option<Arc<MetalBuffer>>,
+        uploads: &mut Vec<StreamedUpload>,
+    ) -> Result<Self> {
+        let (total, type_id, in_dim, out_dim) = Self::validate_meta(src, t)?;
+        let buf = slot.as_ref().ok_or_else(|| {
+            ChineError::new(
+                ErrorCode::Internal,
+                format!("streamed matrix pool missing slot for tensor {}", t.index),
+            )
+        })?;
+        if buf.len() < total {
+            return Err(ChineError::new(
+                ErrorCode::Internal,
+                format!(
+                    "streamed matrix pool slot ({} B) smaller than tensor {} ({total} B)",
+                    buf.len(),
+                    t.index
+                ),
+            ));
+        }
+        uploads.push(StreamedUpload {
+            tensor: t,
+            buf: Arc::clone(buf),
+            bytes: total,
+        });
+        Ok(Self {
+            buf: Arc::clone(buf),
             type_id,
             in_dim,
             out_dim,
@@ -486,18 +691,23 @@ impl PrefillWidths {
 
     /// Largest power-of-2 divisor of [`PREFILL_BATCH`] (`16..=512`) whose
     /// attention score buffer fits inside 64 MiB (keeps `PREFILL_BATCH = 512`
-    /// at ctx <= 2048 while enabling 16K–64K contexts inside 192 MiB workspaces).
-    fn prefill_batch(&self) -> usize {
+    /// at ctx <= 2048 while enabling 16K–64K contexts inside 192 MiB workspaces),
+    /// optionally capped by `max_batch` for tighter streamed workspaces.
+    fn prefill_batch_capped(&self, max_batch: Option<usize>) -> usize {
         const SCORE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+        let cap = max_batch.unwrap_or(PREFILL_BATCH).clamp(16, PREFILL_BATCH);
         let mut n = PREFILL_BATCH;
+        while n > cap {
+            n /= 2;
+        }
         while n > 16 && n.saturating_mul(self.ascr).saturating_mul(4) > SCORE_BUDGET_BYTES {
             n /= 2;
         }
         n
     }
 
-    fn sizes(&self) -> [usize; 22] {
-        let n = self.prefill_batch();
+    fn sizes(&self, max_batch: Option<usize>) -> [usize; 22] {
+        let n = self.prefill_batch_capped(max_batch);
         [
             n * self.hidden, // x
             n * self.hidden, // h
@@ -556,22 +766,30 @@ struct PrefillScratch {
 }
 
 impl PrefillScratch {
-    fn plan(graph: &ModelGraph, capacity: usize, p: &mut Plan) {
+    fn plan(graph: &ModelGraph, capacity: usize, max_batch: Option<usize>, p: &mut Plan) {
         let w = PrefillWidths::of(graph, capacity);
-        for elems in w.sizes() {
+        for elems in w.sizes(max_batch) {
             p.scratch_f32(elems);
         }
         if w.moe_experts > 0 {
-            p.scratch_f32(w.prefill_batch() * w.moe_experts);
+            p.scratch_f32(w.prefill_batch_capped(max_batch) * w.moe_experts);
         }
     }
 
-    fn load(gpu: &Qwen35Gpu, graph: &ModelGraph, capacity: usize) -> Result<Self> {
+    fn load(
+        gpu: &Qwen35Gpu,
+        graph: &ModelGraph,
+        capacity: usize,
+        max_batch: Option<usize>,
+    ) -> Result<Self> {
         let w = PrefillWidths::of(graph, capacity);
         let [x, h, h2, a, b, c, d, e, proj, d2, g, u, gconv, gq, gk, gv, gbeta, ggate, gout, aq, ag, ascr] =
-            w.sizes();
+            w.sizes(max_batch);
         let moe_router = if w.moe_experts > 0 {
-            Some(zeros(gpu, w.prefill_batch() * w.moe_experts)?)
+            Some(zeros(
+                gpu,
+                w.prefill_batch_capped(max_batch) * w.moe_experts,
+            )?)
         } else {
             None
         };
@@ -626,6 +844,7 @@ impl SwiGluBlock {
         out_norm: Option<Tensor>,
         hidden: usize,
         src: &dyn WeightSource,
+        resident: bool,
         p: &mut Plan,
     ) -> Result<()> {
         let Some((gate, up, down, width, _)) = spec.dense_parts() else {
@@ -634,7 +853,10 @@ impl SwiGluBlock {
                 "SwiGluBlock::plan called on non-dense FFN",
             ));
         };
-        p.weights += Matrix::plan(src, gate)? + Matrix::plan(src, up)? + Matrix::plan(src, down)?;
+        if resident {
+            p.weights +=
+                Matrix::plan(src, gate)? + Matrix::plan(src, up)? + Matrix::plan(src, down)?;
+        }
         if let Some(n) = out_norm {
             p.weights_f32(vector_len(src, n)?);
         }
@@ -644,6 +866,7 @@ impl SwiGluBlock {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn load(
         gpu: &Qwen35Gpu,
         src: &dyn WeightSource,
@@ -651,6 +874,7 @@ impl SwiGluBlock {
         out_norm: Option<Tensor>,
         hidden: usize,
         eps: f32,
+        pool: Option<(&LayerMatrixPool, &mut Vec<StreamedUpload>)>,
     ) -> Result<Self> {
         let Some((gate, up, down, width, act)) = spec.dense_parts() else {
             return Err(ChineError::new(
@@ -658,10 +882,22 @@ impl SwiGluBlock {
                 "SwiGluBlock::load called on non-dense FFN",
             ));
         };
+        let (gate_m, up_m, down_m) = match pool {
+            None => (
+                Matrix::load(gpu, src, gate)?,
+                Matrix::load(gpu, src, up)?,
+                Matrix::load(gpu, src, down)?,
+            ),
+            Some((lp, uploads)) => (
+                Matrix::from_pool(src, gate, &lp.ffn_gate, uploads)?,
+                Matrix::from_pool(src, up, &lp.ffn_up, uploads)?,
+                Matrix::from_pool(src, down, &lp.ffn_down, uploads)?,
+            ),
+        };
         Ok(Self {
-            gate: Matrix::load(gpu, src, gate)?,
-            up: Matrix::load(gpu, src, up)?,
-            down: Matrix::load(gpu, src, down)?,
+            gate: gate_m,
+            up: up_m,
+            down: down_m,
             act,
             out_norm: out_norm.map(|n| vector(gpu, src, n)).transpose()?,
             eps,
@@ -732,7 +968,7 @@ impl SwiGluBlock {
 /// 3-D stacked expert weight tensor `[in_dim, out_dim, slices]` uploaded raw
 /// into one GPU buffer; expert `e` occupies `[e * slice_bytes .. (e+1) * slice_bytes]`.
 struct StackedMatrix {
-    buf: MetalBuffer,
+    buf: Arc<MetalBuffer>,
     type_id: u32,
     in_dim: u64,
     out_dim: u64,
@@ -745,12 +981,11 @@ impl StackedMatrix {
         src.tensor_bytes(t.index)
     }
 
-    fn load(
-        gpu: &Qwen35Gpu,
+    fn validate_meta(
         src: &dyn WeightSource,
         t: Tensor,
         expected_slices: usize,
-    ) -> Result<Self> {
+    ) -> Result<(u64, u32, u64, u64, usize)> {
         let total = src.tensor_bytes(t.index)?;
         let type_id = src.tensor_type_id(t.index)?;
         let (in_dim, out_dim) = src.tensor_dims(t.index)?;
@@ -782,6 +1017,17 @@ impl StackedMatrix {
                 ),
             ));
         }
+        Ok((total, type_id, in_dim, out_dim, slices))
+    }
+
+    fn load(
+        gpu: &Qwen35Gpu,
+        src: &dyn WeightSource,
+        t: Tensor,
+        expected_slices: usize,
+    ) -> Result<Self> {
+        let (total, type_id, in_dim, out_dim, slices) =
+            Self::validate_meta(src, t, expected_slices)?;
         let buf = gpu.buffer_uninit(total as usize)?;
         let mut stage = vec![0u8; STAGING_CHUNK_BYTES.min(total as usize).max(1)];
         let mut off = 0usize;
@@ -792,7 +1038,47 @@ impl StackedMatrix {
             off += n;
         }
         Ok(Self {
-            buf,
+            buf: Arc::new(buf),
+            type_id,
+            in_dim,
+            out_dim,
+            slices,
+            slice_bytes: total / slices as u64,
+        })
+    }
+
+    fn from_pool(
+        src: &dyn WeightSource,
+        t: Tensor,
+        expected_slices: usize,
+        slot: &Option<Arc<MetalBuffer>>,
+        uploads: &mut Vec<StreamedUpload>,
+    ) -> Result<Self> {
+        let (total, type_id, in_dim, out_dim, slices) =
+            Self::validate_meta(src, t, expected_slices)?;
+        let buf = slot.as_ref().ok_or_else(|| {
+            ChineError::new(
+                ErrorCode::Internal,
+                format!("streamed MoE pool missing slot for tensor {}", t.index),
+            )
+        })?;
+        if (buf.len() as u64) < total {
+            return Err(ChineError::new(
+                ErrorCode::Internal,
+                format!(
+                    "streamed MoE pool slot ({} B) smaller than tensor {} ({total} B)",
+                    buf.len(),
+                    t.index
+                ),
+            ));
+        }
+        uploads.push(StreamedUpload {
+            tensor: t,
+            buf: Arc::clone(buf),
+            bytes: total as usize,
+        });
+        Ok(Self {
+            buf: Arc::clone(buf),
             type_id,
             in_dim,
             out_dim,
@@ -889,10 +1175,17 @@ struct SharedExpertBlock {
 }
 
 impl SharedExpertBlock {
-    fn plan(spec: &SharedExpertSpec, src: &dyn WeightSource, p: &mut Plan) -> Result<()> {
-        p.weights += Matrix::plan(src, spec.gate)?
-            + Matrix::plan(src, spec.up)?
-            + Matrix::plan(src, spec.down)?;
+    fn plan(
+        spec: &SharedExpertSpec,
+        src: &dyn WeightSource,
+        resident: bool,
+        p: &mut Plan,
+    ) -> Result<()> {
+        if resident {
+            p.weights += Matrix::plan(src, spec.gate)?
+                + Matrix::plan(src, spec.up)?
+                + Matrix::plan(src, spec.down)?;
+        }
         if let Some(gi) = spec.gate_inp {
             p.weights_f32(vector_len(src, gi)?);
             p.scratch_f32(1);
@@ -902,17 +1195,34 @@ impl SharedExpertBlock {
         Ok(())
     }
 
-    fn load(gpu: &Qwen35Gpu, src: &dyn WeightSource, spec: &SharedExpertSpec) -> Result<Self> {
+    fn load(
+        gpu: &Qwen35Gpu,
+        src: &dyn WeightSource,
+        spec: &SharedExpertSpec,
+        pool: Option<(&LayerMatrixPool, &mut Vec<StreamedUpload>)>,
+    ) -> Result<Self> {
         let gate_inp = spec.gate_inp.map(|t| vector(gpu, src, t)).transpose()?;
         let gate_scalar = if gate_inp.is_some() {
             Some(zeros(gpu, 1)?)
         } else {
             None
         };
+        let (gate, up, down) = match pool {
+            None => (
+                Matrix::load(gpu, src, spec.gate)?,
+                Matrix::load(gpu, src, spec.up)?,
+                Matrix::load(gpu, src, spec.down)?,
+            ),
+            Some((lp, uploads)) => (
+                Matrix::from_pool(src, spec.gate, &lp.moe_sh_gate, uploads)?,
+                Matrix::from_pool(src, spec.up, &lp.moe_sh_up, uploads)?,
+                Matrix::from_pool(src, spec.down, &lp.moe_sh_down, uploads)?,
+            ),
+        };
         Ok(Self {
-            gate: Matrix::load(gpu, src, spec.gate)?,
-            up: Matrix::load(gpu, src, spec.up)?,
-            down: Matrix::load(gpu, src, spec.down)?,
+            gate,
+            up,
+            down,
             gate_inp,
             gate_scalar,
             g: zeros(gpu, spec.width)?,
@@ -1010,6 +1320,7 @@ impl MoeFfnBlock {
         out_norm: Option<Tensor>,
         hidden: usize,
         src: &dyn WeightSource,
+        resident: bool,
         p: &mut Plan,
     ) -> Result<()> {
         let FfnSpec::Moe {
@@ -1028,12 +1339,14 @@ impl MoeFfnBlock {
                 "MoeFfnBlock::plan called on non-MoE FFN",
             ));
         };
-        p.weights += Matrix::plan(src, *router)?
-            + StackedMatrix::plan(src, *gate_exps)?
-            + StackedMatrix::plan(src, *up_exps)?
-            + StackedMatrix::plan(src, *down_exps)?;
+        if resident {
+            p.weights += Matrix::plan(src, *router)?
+                + StackedMatrix::plan(src, *gate_exps)?
+                + StackedMatrix::plan(src, *up_exps)?
+                + StackedMatrix::plan(src, *down_exps)?;
+        }
         if let Some(sh) = shared {
-            SharedExpertBlock::plan(sh, src, p)?;
+            SharedExpertBlock::plan(sh, src, resident, p)?;
         }
         if let Some(n) = out_norm {
             p.weights_f32(vector_len(src, n)?);
@@ -1046,6 +1359,7 @@ impl MoeFfnBlock {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn load(
         gpu: &Qwen35Gpu,
         src: &dyn WeightSource,
@@ -1053,6 +1367,7 @@ impl MoeFfnBlock {
         out_norm: Option<Tensor>,
         hidden: usize,
         eps: f32,
+        pool: Option<(&LayerMatrixPool, &mut Vec<StreamedUpload>)>,
     ) -> Result<Self> {
         let FfnSpec::Moe {
             router,
@@ -1077,15 +1392,46 @@ impl MoeFfnBlock {
         } else {
             None
         };
+        let (router_m, gate_m, up_m, down_m, shared_blk) = match pool {
+            None => (
+                Matrix::load(gpu, src, *router)?,
+                StackedMatrix::load(gpu, src, *gate_exps, *expert_count)?,
+                StackedMatrix::load(gpu, src, *up_exps, *expert_count)?,
+                StackedMatrix::load(gpu, src, *down_exps, *expert_count)?,
+                shared
+                    .as_ref()
+                    .map(|sh| SharedExpertBlock::load(gpu, src, sh, None))
+                    .transpose()?,
+            ),
+            Some((lp, uploads)) => (
+                Matrix::from_pool(src, *router, &lp.moe_router, uploads)?,
+                StackedMatrix::from_pool(
+                    src,
+                    *gate_exps,
+                    *expert_count,
+                    &lp.moe_gate_exps,
+                    uploads,
+                )?,
+                StackedMatrix::from_pool(src, *up_exps, *expert_count, &lp.moe_up_exps, uploads)?,
+                StackedMatrix::from_pool(
+                    src,
+                    *down_exps,
+                    *expert_count,
+                    &lp.moe_down_exps,
+                    uploads,
+                )?,
+                shared
+                    .as_ref()
+                    .map(|sh| SharedExpertBlock::load(gpu, src, sh, Some((lp, uploads))))
+                    .transpose()?,
+            ),
+        };
         Ok(Self {
-            router: Matrix::load(gpu, src, *router)?,
-            gate_exps: StackedMatrix::load(gpu, src, *gate_exps, *expert_count)?,
-            up_exps: StackedMatrix::load(gpu, src, *up_exps, *expert_count)?,
-            down_exps: StackedMatrix::load(gpu, src, *down_exps, *expert_count)?,
-            shared: shared
-                .as_ref()
-                .map(|sh| SharedExpertBlock::load(gpu, src, sh))
-                .transpose()?,
+            router: router_m,
+            gate_exps: gate_m,
+            up_exps: up_m,
+            down_exps: down_m,
+            shared: shared_blk,
             out_norm: out_norm_buf,
             eps,
             expert_count: *expert_count,
@@ -1213,16 +1559,18 @@ impl Ffn {
         out_norm: Option<Tensor>,
         hidden: usize,
         src: &dyn WeightSource,
+        resident: bool,
         p: &mut Plan,
     ) -> Result<()> {
         match spec {
             FfnSpec::SwiGlu { .. } | FfnSpec::GeGlu { .. } => {
-                SwiGluBlock::plan(spec, out_norm, hidden, src, p)
+                SwiGluBlock::plan(spec, out_norm, hidden, src, resident, p)
             }
-            FfnSpec::Moe { .. } => MoeFfnBlock::plan(spec, out_norm, hidden, src, p),
+            FfnSpec::Moe { .. } => MoeFfnBlock::plan(spec, out_norm, hidden, src, resident, p),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn load(
         gpu: &Qwen35Gpu,
         src: &dyn WeightSource,
@@ -1230,13 +1578,14 @@ impl Ffn {
         out_norm: Option<Tensor>,
         hidden: usize,
         eps: f32,
+        pool: Option<(&LayerMatrixPool, &mut Vec<StreamedUpload>)>,
     ) -> Result<Self> {
         match spec {
             FfnSpec::SwiGlu { .. } | FfnSpec::GeGlu { .. } => Ok(Self::SwiGlu(SwiGluBlock::load(
-                gpu, src, spec, out_norm, hidden, eps,
+                gpu, src, spec, out_norm, hidden, eps, pool,
             )?)),
             FfnSpec::Moe { .. } => Ok(Self::Moe(Box::new(MoeFfnBlock::load(
-                gpu, src, spec, out_norm, hidden, eps,
+                gpu, src, spec, out_norm, hidden, eps, pool,
             )?))),
         }
     }
@@ -1349,11 +1698,14 @@ impl GdnBlock {
         s: &GatedDeltaNetSpec,
         src: &dyn WeightSource,
         opts: EngineOptions,
+        resident: bool,
         p: &mut Plan,
     ) -> Result<()> {
         Self::check_supported(s)?;
-        for m in [s.qkv, s.z, s.alpha, s.beta, s.out] {
-            p.weights += Matrix::plan(src, m)?;
+        if resident {
+            for m in [s.qkv, s.z, s.alpha, s.beta, s.out] {
+                p.weights += Matrix::plan(src, m)?;
+            }
         }
         for v in [s.ssm_a, s.ssm_dt, s.ssm_norm, s.conv1d] {
             p.weights_f32(vector_len(src, v)?);
@@ -1387,6 +1739,7 @@ impl GdnBlock {
         s: &GatedDeltaNetSpec,
         eps: f32,
         opts: EngineOptions,
+        pool: Option<(&LayerMatrixPool, &mut Vec<StreamedUpload>)>,
     ) -> Result<Self> {
         Self::check_supported(s)?;
         let (state, hist) = Self::state_elems(s);
@@ -1414,12 +1767,28 @@ impl GdnBlock {
             .collect::<Result<Vec<_>>>()?;
         let [qkv_out, conv_y, q, k, v, z_out, alpha_out, beta_raw, beta_out, gate, o, gated] =
             Self::scratch_elems(s);
+        let (qkv, z, alpha, beta, out) = match pool {
+            None => (
+                Matrix::load(gpu, src, s.qkv)?,
+                Matrix::load(gpu, src, s.z)?,
+                Matrix::load(gpu, src, s.alpha)?,
+                Matrix::load(gpu, src, s.beta)?,
+                Matrix::load(gpu, src, s.out)?,
+            ),
+            Some((lp, uploads)) => (
+                Matrix::from_pool(src, s.qkv, &lp.gdn_qkv, uploads)?,
+                Matrix::from_pool(src, s.z, &lp.gdn_z, uploads)?,
+                Matrix::from_pool(src, s.alpha, &lp.gdn_alpha, uploads)?,
+                Matrix::from_pool(src, s.beta, &lp.gdn_beta, uploads)?,
+                Matrix::from_pool(src, s.out, &lp.gdn_out, uploads)?,
+            ),
+        };
         Ok(Self {
-            qkv: Matrix::load(gpu, src, s.qkv)?,
-            z: Matrix::load(gpu, src, s.z)?,
-            alpha: Matrix::load(gpu, src, s.alpha)?,
-            beta: Matrix::load(gpu, src, s.beta)?,
-            out: Matrix::load(gpu, src, s.out)?,
+            qkv,
+            z,
+            alpha,
+            beta,
+            out,
             ssm_a: vector(gpu, src, s.ssm_a)?,
             ssm_dt: vector(gpu, src, s.ssm_dt)?,
             ssm_norm: vector(gpu, src, s.ssm_norm)?,
@@ -1973,12 +2342,15 @@ impl AttentionBlock {
         capacity: usize,
         kv: KvCache,
         slots: usize,
+        resident: bool,
         p: &mut Plan,
     ) -> Result<()> {
         let (q_norm, k_norm) = Self::check_supported(s)?;
         Self::check_kv_supported(s, kv)?;
-        for m in [s.q, s.k, s.v, s.o] {
-            p.weights += Matrix::plan(src, m)?;
+        if resident {
+            for m in [s.q, s.k, s.v, s.o] {
+                p.weights += Matrix::plan(src, m)?;
+            }
         }
         if let (Some(q_norm), Some(k_norm)) = (q_norm, k_norm) {
             p.weights_f32(vector_len(src, q_norm)?);
@@ -1999,6 +2371,7 @@ impl AttentionBlock {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn load(
         gpu: &Qwen35Gpu,
         src: &dyn WeightSource,
@@ -2007,6 +2380,7 @@ impl AttentionBlock {
         capacity: usize,
         kv: KvCache,
         slots: usize,
+        pool: Option<(&LayerMatrixPool, &mut Vec<StreamedUpload>)>,
     ) -> Result<Self> {
         let (q_norm, k_norm) = Self::check_supported(s)?;
         Self::check_kv_supported(s, kv)?;
@@ -2048,11 +2422,25 @@ impl AttentionBlock {
                 *v /= *f;
             }
         }
+        let (q_w, k_w, v_w, o_w) = match pool {
+            None => (
+                Matrix::load(gpu, src, s.q)?,
+                Matrix::load(gpu, src, s.k)?,
+                Matrix::load(gpu, src, s.v)?,
+                Matrix::load(gpu, src, s.o)?,
+            ),
+            Some((lp, uploads)) => (
+                Matrix::from_pool(src, s.q, &lp.attn_q, uploads)?,
+                Matrix::from_pool(src, s.k, &lp.attn_k, uploads)?,
+                Matrix::from_pool(src, s.v, &lp.attn_v, uploads)?,
+                Matrix::from_pool(src, s.o, &lp.attn_o, uploads)?,
+            ),
+        };
         Ok(Self {
-            q_w: Matrix::load(gpu, src, s.q)?,
-            k_w: Matrix::load(gpu, src, s.k)?,
-            v_w: Matrix::load(gpu, src, s.v)?,
-            o_w: Matrix::load(gpu, src, s.o)?,
+            q_w,
+            k_w,
+            v_w,
+            o_w,
             q_norm: q_norm.map(|t| vector(gpu, src, t)).transpose()?,
             k_norm: k_norm.map(|t| vector(gpu, src, t)).transpose()?,
             inv_freq: floats(gpu, &inv_freq_vals)?,
@@ -2582,15 +2970,20 @@ struct Layer {
     proj: MetalBuffer,
     mixer: Mixer,
     ffn: Ffn,
+    /// Non-empty only for streamed tail layers (`layer_idx >= resident_layers`);
+    /// empty for resident layers (zero overhead on the resident path).
+    streamed_uploads: Vec<StreamedUpload>,
 }
 
 impl Layer {
+    #[allow(clippy::too_many_arguments)]
     fn plan(
         spec: &super::graph::LayerSpec,
         graph: &ModelGraph,
         src: &dyn WeightSource,
         capacity: usize,
         opts: EngineOptions,
+        resident: bool,
         p: &mut Plan,
     ) -> Result<()> {
         p.weights_f32(vector_len(src, spec.pre_norm)?);
@@ -2602,14 +2995,15 @@ impl Layer {
         p.scratch_f32(graph.hidden); // h2
         p.scratch_f32(graph.hidden); // proj
         match &spec.mixer {
-            MixerSpec::GatedDeltaNet(g) => GdnBlock::plan(g, src, opts, p)?,
+            MixerSpec::GatedDeltaNet(g) => GdnBlock::plan(g, src, opts, resident, p)?,
             MixerSpec::Attention(a) => {
-                AttentionBlock::plan(a, src, capacity, opts.kv, opts.decode_slots, p)?
+                AttentionBlock::plan(a, src, capacity, opts.kv, opts.decode_slots, resident, p)?
             }
         }
-        Ffn::plan(&spec.ffn, spec.ffn_out_norm, graph.hidden, src, p)
+        Ffn::plan(&spec.ffn, spec.ffn_out_norm, graph.hidden, src, resident, p)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn load(
         gpu: &Qwen35Gpu,
         src: &dyn WeightSource,
@@ -2617,7 +3011,38 @@ impl Layer {
         graph: &ModelGraph,
         capacity: usize,
         opts: EngineOptions,
+        pool: Option<&LayerMatrixPool>,
     ) -> Result<Self> {
+        let mut streamed_uploads = Vec::new();
+        let mixer = match &spec.mixer {
+            MixerSpec::GatedDeltaNet(g) => Mixer::Gdn(Box::new(GdnBlock::load(
+                gpu,
+                src,
+                g,
+                graph.eps,
+                opts,
+                pool.map(|lp| (lp, &mut streamed_uploads)),
+            )?)),
+            MixerSpec::Attention(a) => Mixer::Attention(Box::new(AttentionBlock::load(
+                gpu,
+                src,
+                a,
+                graph.eps,
+                capacity,
+                opts.kv,
+                opts.decode_slots,
+                pool.map(|lp| (lp, &mut streamed_uploads)),
+            )?)),
+        };
+        let ffn = Ffn::load(
+            gpu,
+            src,
+            &spec.ffn,
+            spec.ffn_out_norm,
+            graph.hidden,
+            graph.eps,
+            pool.map(|lp| (lp, &mut streamed_uploads)),
+        )?;
         Ok(Self {
             pre_norm: vector(gpu, src, spec.pre_norm)?,
             mixer_out_norm: spec
@@ -2628,28 +3053,9 @@ impl Layer {
             h: zeros(gpu, graph.hidden)?,
             h2: zeros(gpu, graph.hidden)?,
             proj: zeros(gpu, graph.hidden)?,
-            mixer: match &spec.mixer {
-                MixerSpec::GatedDeltaNet(g) => {
-                    Mixer::Gdn(Box::new(GdnBlock::load(gpu, src, g, graph.eps, opts)?))
-                }
-                MixerSpec::Attention(a) => Mixer::Attention(Box::new(AttentionBlock::load(
-                    gpu,
-                    src,
-                    a,
-                    graph.eps,
-                    capacity,
-                    opts.kv,
-                    opts.decode_slots,
-                )?)),
-            },
-            ffn: Ffn::load(
-                gpu,
-                src,
-                &spec.ffn,
-                spec.ffn_out_norm,
-                graph.hidden,
-                graph.eps,
-            )?,
+            mixer,
+            ffn,
+            streamed_uploads,
         })
     }
 
@@ -2859,7 +3265,7 @@ impl MtpHead {
         // planner's served-stack KV, so it is priced as workspace (the
         // head's KV rows included).
         let mut layer = Plan::default();
-        Layer::plan(&spec.layer, graph, src, capacity, opts, &mut layer)?;
+        Layer::plan(&spec.layer, graph, src, capacity, opts, true, &mut layer)?;
         p.weights += layer.weights;
         p.scratch += layer.state + layer.scratch;
         for elems in Self::scratch_elems(graph, opts.mtp_drafts) {
@@ -2885,7 +3291,7 @@ impl MtpHead {
             hnorm: vector(gpu, src, spec.hnorm)?,
             final_norm: vector(gpu, src, spec.final_norm)?,
             eh_proj: Matrix::load(gpu, src, spec.eh_proj)?,
-            layer: Layer::load(gpu, src, &spec.layer, graph, capacity, opts)?,
+            layer: Layer::load(gpu, src, &spec.layer, graph, capacity, opts, None)?,
             e: zeros(gpu, e)?,
             hin: zeros(gpu, hin)?,
             cat: zeros(gpu, cat)?,
@@ -3009,6 +3415,18 @@ pub struct EngineOptions {
     /// snapshots on hybrid graphs. Refused together with `mtp` or
     /// `decode_slots > 1`.
     pub lookup_drafts: usize,
+    /// Partial GPU residency / streaming (ADR-014 item 7): number of leading
+    /// layers kept resident on the GPU (`None` = all layers resident). When
+    /// `Some(k)` with `k < graph.layers.len()`, layers `0..k` keep dedicated
+    /// GPU weight buffers while layers `k..N` stream their weight matrices
+    /// through a single bounded reusable [`LayerMatrixPool`] backed by the
+    /// verified `WeightSource`. Refused together with speculation or
+    /// `decode_slots > 1`.
+    pub resident_layers: Option<usize>,
+    /// Optional cap on `prefill_batch` (`None` = `PREFILL_BATCH = 512`), used
+    /// when a `StreamedDense` plan reserves a smaller workspace budget so the
+    /// shared prefill scratch stays inside `reserved.workspaces`.
+    pub max_prefill_batch: Option<usize>,
 }
 
 impl EngineOptions {
@@ -3033,6 +3451,8 @@ impl Default for EngineOptions {
             gemm_f16_operands: true,
             decode_slots: 1,
             lookup_drafts: 0,
+            resident_layers: None,
+            max_prefill_batch: None,
         }
     }
 }
@@ -3084,9 +3504,32 @@ pub fn alloc_plan_with(
         )
         .with_action("Serve with one of prefix reuse or batch members; the per-slot cache is ADR-014 item 2."));
     }
+    let res_layers = opts
+        .resident_layers
+        .unwrap_or(graph.layers.len())
+        .min(graph.layers.len());
+    if res_layers < graph.layers.len() {
+        if opts.mtp || opts.lookup_drafts > 0 {
+            return Err(ChineError::new(
+                ErrorCode::InvalidPlan,
+                "speculative decoding requires resident weights in this build; it cannot run on a streamed Metal plan",
+            )
+            .with_action("Serve without --speculative / --speculative-lookup on streamed plans, or raise --memory-budget."));
+        }
+        if opts.decode_slots > 1 {
+            return Err(ChineError::new(
+                ErrorCode::InvalidPlan,
+                "concurrent decode batching requires resident weights in this build; it cannot run on a streamed Metal plan",
+            )
+            .with_action("Serve with a single slot on streamed plans, or raise --memory-budget."));
+        }
+    }
     let mut p = Plan::default();
-    for layer in &graph.layers {
-        Layer::plan(layer, graph, src, capacity, opts, &mut p)?;
+    for (idx, layer) in graph.layers.iter().enumerate() {
+        Layer::plan(layer, graph, src, capacity, opts, idx < res_layers, &mut p)?;
+    }
+    if res_layers < graph.layers.len() {
+        p.weights += PoolSizes::of(graph, src, res_layers)?.total_bytes();
     }
     p.weights += Matrix::plan(src, graph.embedding)?;
     if graph.head != graph.embedding {
@@ -3105,7 +3548,7 @@ pub fn alloc_plan_with(
         p.scratch_f32(graph.vocab * opts.decode_slots);
         p.scratch_f32(2 * (opts.decode_slots - 1));
     }
-    PrefillScratch::plan(graph, capacity, &mut p);
+    PrefillScratch::plan(graph, capacity, opts.max_prefill_batch, &mut p);
     if opts.mtp {
         MtpHead::plan(mtp_spec(graph)?, graph, src, capacity, opts, &mut p)?;
     }
@@ -3189,6 +3632,13 @@ pub struct EngineModel {
     lookup_drafts: usize,
     /// True if any layer is a Gated DeltaNet block needing rollback on reject.
     has_gdn: bool,
+    /// Verified artifact source held only when `resident_layers < layers.len()`
+    /// to stream tail-layer weight matrices into the shared [`LayerMatrixPool`].
+    stream_source: Option<Box<dyn WeightSource + Send>>,
+    /// Reused bounded host staging buffer for on-demand streamed layer uploads.
+    stream_stage: std::cell::RefCell<Vec<u8>>,
+    /// Leading layer count kept permanently resident on the GPU.
+    resident_layers: usize,
 }
 
 /// The prefix cache's host-side bookkeeping (ADR-012 step 2 + ADR-014 item 2).
@@ -3241,8 +3691,55 @@ impl EngineModel {
         )
     }
 
-    /// [`Self::load`] with explicit engine options.
+    /// [`Self::load`] with explicit engine options (fully resident).
     pub fn load_with(
+        gpu: Qwen35Gpu,
+        graph: ModelGraph,
+        src: &dyn WeightSource,
+        capacity: usize,
+        admitted_gpu_bytes: u64,
+        opts: EngineOptions,
+    ) -> Result<Self> {
+        let res_layers = opts
+            .resident_layers
+            .unwrap_or(graph.layers.len())
+            .min(graph.layers.len());
+        if res_layers < graph.layers.len() {
+            return Err(ChineError::new(
+                ErrorCode::InvalidPlan,
+                "partial GPU residency requires load_with_streamed with an owned verified WeightSource",
+            ));
+        }
+        Self::load_inner(gpu, graph, src, capacity, admitted_gpu_bytes, opts)
+    }
+
+    /// [`Self::load_with`] supporting partial GPU residency / layer streaming
+    /// (ADR-014 item 7): when `opts.resident_layers` is `Some(k)` with
+    /// `k < graph.layers.len()`, `source` is retained to supply verified
+    /// artifact reads for streamed tail layers `k..N`.
+    pub fn load_with_streamed(
+        gpu: Qwen35Gpu,
+        graph: ModelGraph,
+        source: Box<dyn WeightSource + Send>,
+        capacity: usize,
+        admitted_gpu_bytes: u64,
+        opts: EngineOptions,
+    ) -> Result<Self> {
+        let mut model = Self::load_inner(
+            gpu,
+            graph,
+            source.as_ref(),
+            capacity,
+            admitted_gpu_bytes,
+            opts,
+        )?;
+        if model.resident_layers < model.layers.len() {
+            model.stream_source = Some(source);
+        }
+        Ok(model)
+    }
+
+    fn load_inner(
         mut gpu: Qwen35Gpu,
         graph: ModelGraph,
         src: &dyn WeightSource,
@@ -3253,6 +3750,10 @@ impl EngineModel {
         // The declared GEMM operand profile rides the GPU handle that
         // every block's Matrix::gemm already receives (ADR-010).
         gpu.gemm_f16_operands = opts.gemm_f16_operands;
+        let res_layers = opts
+            .resident_layers
+            .unwrap_or(graph.layers.len())
+            .min(graph.layers.len());
         let plan = alloc_plan_with(&graph, src, capacity, opts)?;
         let total = plan.total();
         if total > admitted_gpu_bytes {
@@ -3267,10 +3768,26 @@ impl EngineModel {
                 "Raise the GPU admission (memory budget or plan reservations) so it covers the preflighted model allocation.",
             ));
         }
+        let pool = if res_layers < graph.layers.len() {
+            Some(LayerMatrixPool::alloc(
+                &gpu,
+                &PoolSizes::of(&graph, src, res_layers)?,
+            )?)
+        } else {
+            None
+        };
         let layers = graph
             .layers
             .iter()
-            .map(|spec| Layer::load(&gpu, src, spec, &graph, capacity, opts))
+            .enumerate()
+            .map(|(idx, spec)| {
+                let layer_pool = if idx < res_layers {
+                    None
+                } else {
+                    pool.as_ref()
+                };
+                Layer::load(&gpu, src, spec, &graph, capacity, opts, layer_pool)
+            })
             .collect::<Result<Vec<_>>>()?;
         let embedding = Matrix::load(&gpu, src, graph.embedding)?;
         let head = if graph.head != graph.embedding {
@@ -3295,8 +3812,9 @@ impl EngineModel {
         } else {
             None
         };
-        let prefill_batch = PrefillWidths::of(&graph, capacity).prefill_batch();
-        let prefill = PrefillScratch::load(&gpu, &graph, capacity)?;
+        let prefill_batch =
+            PrefillWidths::of(&graph, capacity).prefill_batch_capped(opts.max_prefill_batch);
+        let prefill = PrefillScratch::load(&gpu, &graph, capacity, opts.max_prefill_batch)?;
         let mtp = if opts.mtp {
             Some(MtpHead::load(
                 &gpu,
@@ -3349,11 +3867,53 @@ impl EngineModel {
             lookup_verify,
             lookup_drafts: opts.lookup_drafts,
             has_gdn,
+            stream_source: None,
+            stream_stage: Default::default(),
+            resident_layers: res_layers,
         })
     }
 
     pub fn prefill_batch(&self) -> usize {
         self.prefill_batch
+    }
+
+    /// Number of leading layers kept permanently resident on the GPU
+    /// (equals `graph().layers.len()` for fully resident loads).
+    pub fn resident_layers(&self) -> usize {
+        self.resident_layers
+    }
+
+    /// Materialize a streamed tail layer's matrices into the bounded
+    /// [`LayerMatrixPool`] behind a GPU fence so prior layer dispatches
+    /// finish before any pooled buffer is overwritten. Zero-cost no-op for
+    /// resident layers.
+    fn prepare_layer(&self, layer: &Layer) -> Result<()> {
+        if layer.streamed_uploads.is_empty() {
+            return Ok(());
+        }
+        let src = self.stream_source.as_ref().ok_or_else(|| {
+            ChineError::new(
+                ErrorCode::Internal,
+                "streamed layer executed without a verified WeightSource",
+            )
+        })?;
+        self.gpu.sync_point(|| {
+            let mut stage = self.stream_stage.borrow_mut();
+            for u in &layer.streamed_uploads {
+                let chunk_cap = STAGING_CHUNK_BYTES.min(u.bytes).max(1);
+                if stage.len() < chunk_cap {
+                    stage.resize(chunk_cap, 0);
+                }
+                let mut off = 0usize;
+                while off < u.bytes {
+                    let n = chunk_cap.min(u.bytes - off);
+                    src.read_tensor_into(u.tensor.index, off as u64, &mut stage[..n])?;
+                    u.buf.upload(off, &stage[..n])?;
+                    off += n;
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Block until fewer than [`MAX_PREFILL_IN_FLIGHT`] prefill chunks are
@@ -3545,7 +4105,7 @@ impl EngineModel {
             }
         };
 
-        let boundary = (prompt.len() - 1) / PREFILL_BATCH * PREFILL_BATCH;
+        let boundary = (prompt.len() - 1) / self.prefill_batch * self.prefill_batch;
         let mut p = self.prefix.borrow_mut();
         p.planned = if boundary > hit {
             Some(prompt[..boundary].to_vec())
@@ -3681,6 +4241,7 @@ impl EngineModel {
                     capture: self.has_gdn,
                 };
                 for layer in &self.layers {
+                    self.prepare_layer(layer)?;
                     layer.prefill(&self.gpu, s, nn as usize, p as u32, 0, hidden, eps, mode)?;
                 }
                 ctx.rmsnorm(&s.x, &self.final_norm, &s.h, nn, hh, eps)?;
@@ -3906,6 +4467,7 @@ impl EngineModel {
                     capture: true,
                 };
                 for layer in &self.layers {
+                    self.prepare_layer(layer)?;
                     layer.prefill(&self.gpu, s, nn as usize, p as u32, 0, hidden, eps, mode)?;
                 }
                 ctx.rmsnorm(&s.x, &self.final_norm, &s.h, nn, hh, eps)?;
@@ -4163,6 +4725,7 @@ impl EngineModel {
                 }
                 self.scale_embeddings(&self.x, hidden as u32)?;
                 for layer in &self.layers {
+                    self.prepare_layer(layer)?;
                     layer.decode(&self.gpu, &self.x, pos as u32, hidden, eps)?;
                 }
                 self.gpu.context().rmsnorm(
@@ -4254,6 +4817,7 @@ impl EngineModel {
                 self.scale_embeddings(&self.x, hidden as u32)?;
                 on_stage(Stage::Embedding, &self.x)?;
                 for (l, layer) in self.layers.iter().enumerate() {
+                    self.prepare_layer(layer)?;
                     layer.decode(&self.gpu, &self.x, pos as u32, hidden, eps)?;
                     on_stage(Stage::Layer(l), &self.x)?;
                 }
@@ -4452,6 +5016,7 @@ impl EngineModel {
                 }
                 self.scale_embeddings(&s.x, (n * hidden) as u32)?;
                 for layer in &self.layers {
+                    self.prepare_layer(layer)?;
                     layer.decode_batch(
                         &self.gpu,
                         s,
@@ -4561,6 +5126,7 @@ impl EngineModel {
                 }
                 self.scale_embeddings(&s.x, (n * hidden) as u32)?;
                 for layer in &self.layers {
+                    self.prepare_layer(layer)?;
                     layer.prefill(&self.gpu, s, n, pos as u32, slot, hidden, eps, mode)?;
                 }
                 let ctx = self.gpu.context();
@@ -4908,12 +5474,8 @@ mod oracle_tests {
             .unwrap_or(true);
         let engine_opts = EngineOptions {
             kv: KvCache::F16,
-            prefix_cache: false,
-            mtp: false,
-            mtp_drafts: 1,
             gemm_f16_operands,
-            decode_slots: 1,
-            lookup_drafts: 0,
+            ..Default::default()
         };
         let source = crate::qwen35_forward::ArtifactTensorSource::open(&path).unwrap();
         // Dominant weight bytes over the served tensors: the drift
@@ -5871,12 +6433,8 @@ mod chunk_core_tests {
             .unwrap_or(true);
         let engine_opts = EngineOptions {
             kv: KvCache::F16,
-            prefix_cache: false,
-            mtp: false,
-            mtp_drafts: 1,
             gemm_f16_operands,
-            decode_slots: 1,
-            lookup_drafts: 0,
+            ..Default::default()
         };
         let reg_bound = if gemm_f16_operands { 2e-2 } else { 2e-3 };
         let graph = crate::engine::adapters::qwen35(src.config(), src.layout());
@@ -6053,12 +6611,8 @@ mod qwen3_tests {
                 capacity,
                 EngineOptions {
                     kv,
-                    prefix_cache: false,
-                    mtp: false,
-                    mtp_drafts: 1,
                     gemm_f16_operands: false,
-                    decode_slots: 1,
-                    lookup_drafts: 0,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -6076,12 +6630,8 @@ mod qwen3_tests {
                 plan.total(),
                 EngineOptions {
                     kv,
-                    prefix_cache: false,
-                    mtp: false,
-                    mtp_drafts: 1,
                     gemm_f16_operands: false,
-                    decode_slots: 1,
-                    lookup_drafts: 0,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -6163,12 +6713,8 @@ mod qwen3_real_tests {
         // The shipping default: metal-f16-act GEMM operands (ADR-010).
         let engine_opts = EngineOptions {
             kv,
-            prefix_cache: false,
-            mtp: false,
-            mtp_drafts: 1,
             gemm_f16_operands: true,
-            decode_slots: 1,
-            lookup_drafts: 0,
+            ..Default::default()
         };
         let plan = alloc_plan_with(&graph, &source, capacity, engine_opts).unwrap();
         let model = EngineModel::load_with(
@@ -6302,11 +6848,8 @@ mod prefix_cache_tests {
         let on = EngineOptions {
             kv: KvCache::F16,
             prefix_cache: true,
-            mtp: false,
-            mtp_drafts: 1,
             gemm_f16_operands: false,
-            decode_slots: 1,
-            lookup_drafts: 0,
+            ..Default::default()
         };
         let plan = alloc_plan_with(&graph, source, capacity, on).unwrap();
         let off_plan = alloc_plan_with(&graph, source, capacity, EngineOptions::default()).unwrap();
@@ -6430,11 +6973,8 @@ mod prefix_cache_tests {
         let opts = EngineOptions {
             kv: KvCache::F16,
             prefix_cache: true,
-            mtp: false,
-            mtp_drafts: 1,
-            lookup_drafts: 0,
             gemm_f16_operands: false,
-            decode_slots: 1,
+            ..Default::default()
         };
         let plan = alloc_plan_with(&graph, src, capacity, opts).unwrap();
         let model = EngineModel::load_with(
@@ -7417,12 +7957,8 @@ mod batch_real_tests {
         let capacity = 640usize;
         let opts = EngineOptions {
             kv: KvCache::F16,
-            prefix_cache: false,
-            mtp: false,
-            mtp_drafts: 1,
-            gemm_f16_operands: true,
             decode_slots: load_slots,
-            lookup_drafts: 0,
+            ..Default::default()
         };
         let plan = alloc_plan_with(&qwen35_graph(&source), &source, capacity, opts).unwrap();
         let model = EngineModel::load_with(
@@ -7654,12 +8190,8 @@ mod batch_real_tests {
         let capacity = 640usize;
         let opts = EngineOptions {
             kv: KvCache::F16,
-            prefix_cache: false,
-            mtp: false,
-            mtp_drafts: 1,
-            gemm_f16_operands: true,
             decode_slots: members.max(2),
-            lookup_drafts: 0,
+            ..Default::default()
         };
         let plan = alloc_plan_with(&qwen35_graph(&source), &source, capacity, opts).unwrap();
         let model = EngineModel::load_with(
@@ -7930,11 +8462,8 @@ mod lookup_tests {
         let opts = EngineOptions {
             kv: KvCache::F16,
             prefix_cache: true,
-            mtp: false,
-            mtp_drafts: 1,
             lookup_drafts: 3,
-            gemm_f16_operands: true,
-            decode_slots: 1,
+            ..Default::default()
         };
         let plan = alloc_plan_with(&graph, src, capacity, opts).unwrap();
         let model = EngineModel::load_with(
@@ -8280,12 +8809,8 @@ mod lookup_tests {
         let capacity = 512usize;
         let opts = EngineOptions {
             kv: KvCache::F16,
-            prefix_cache: false,
-            mtp: false,
-            mtp_drafts: 1,
             lookup_drafts: LOOKUP_DRAFTS,
-            gemm_f16_operands: true,
-            decode_slots: 1,
+            ..Default::default()
         };
         let (model, plan) = if arch == "qwen35" {
             let src =
@@ -8488,11 +9013,8 @@ mod lookup_tests {
             let opts = EngineOptions {
                 kv,
                 prefix_cache: true,
-                mtp: false,
-                mtp_drafts: 1,
-                lookup_drafts: 0,
-                decode_slots: 1,
                 gemm_f16_operands: false,
+                ..Default::default()
             };
             let plan = alloc_plan_with(&graph, &source, capacity, opts).unwrap();
             let model = EngineModel::load_with(
@@ -8611,6 +9133,7 @@ mod lookup_tests {
             None,
             hidden,
             graph.eps,
+            None,
         )
         .unwrap();
         let h_in: Vec<f32> = (0..hidden)
@@ -8761,5 +9284,232 @@ mod lookup_tests {
                 "qwen3moe {kv:?}: live multi-turn hit"
             );
         }
+    }
+
+    #[test]
+    fn partial_residency_and_streaming_match_resident_across_families() {
+        let Ok(_) = Qwen35Gpu::open() else {
+            if std::env::var("CHINE_REQUIRE_METAL").is_ok() {
+                panic!("CHINE_REQUIRE_METAL=1 set but Metal is unavailable");
+            }
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let prompt = vec![3u32, 7, 11, 19, 25];
+        let decode_tok = 15u32;
+        let capacity = 64usize;
+
+        let check_family =
+            |name: &str,
+             path: &std::path::Path,
+             graph: ModelGraph,
+             insp: &chine_manifest::gguf::GgufInspection| {
+                let n_layers = graph.layers.len();
+                assert!(
+                    n_layers >= 2,
+                    "{name} needs >= 2 layers for partial residency"
+                );
+
+                let open_src = || -> Box<dyn WeightSource + Send> {
+                    let f = std::fs::File::open(path).unwrap();
+                    Box::new(super::super::GgufWeights::with_inspection(&f, insp).unwrap())
+                };
+
+                let res_opts = EngineOptions {
+                    kv: KvCache::F16,
+                    prefix_cache: true,
+                    gemm_f16_operands: false,
+                    ..Default::default()
+                };
+                let res_src = open_src();
+                let res_plan =
+                    alloc_plan_with(&graph, res_src.as_ref(), capacity, res_opts).unwrap();
+                let res_model = EngineModel::load_with(
+                    Qwen35Gpu::open().unwrap(),
+                    graph.clone(),
+                    res_src.as_ref(),
+                    capacity,
+                    res_plan.total(),
+                    res_opts,
+                )
+                .unwrap();
+                assert_eq!(res_model.allocated_bytes(), res_plan.total());
+                assert_eq!(res_model.resident_layers(), n_layers);
+
+                let mut ref_prefill = Vec::new();
+                res_model
+                    .prefill_chunk(&prompt, true, &mut ref_prefill)
+                    .unwrap();
+                let mut ref_decode = Vec::new();
+                res_model
+                    .forward_token(decode_tok, &mut ref_decode)
+                    .unwrap();
+                let ref_greedy = res_model.forward_token_greedy(21).unwrap().unwrap();
+
+                // Verify partial residency (k = n_layers / 2) and full tail streaming (k = 0).
+                for res_k in [n_layers / 2, 0] {
+                    let stream_opts = EngineOptions {
+                        kv: KvCache::F16,
+                        prefix_cache: true,
+                        gemm_f16_operands: false,
+                        resident_layers: Some(res_k),
+                        max_prefill_batch: Some(32),
+                        ..Default::default()
+                    };
+                    let src = open_src();
+                    let stream_plan =
+                        alloc_plan_with(&graph, src.as_ref(), capacity, stream_opts).unwrap();
+                    if n_layers - res_k >= 2 {
+                        assert!(
+                        stream_plan.weights < res_plan.weights,
+                        "{name} k={res_k}: streamed weights ({}) should be strictly below resident ({})",
+                        stream_plan.weights,
+                        res_plan.weights
+                    );
+                    } else {
+                        assert!(
+                        stream_plan.weights <= res_plan.weights,
+                        "{name} k={res_k}: streamed weights ({}) should not exceed resident ({})",
+                        stream_plan.weights,
+                        res_plan.weights
+                    );
+                    }
+                    assert!(
+                    stream_plan.scratch < res_plan.scratch,
+                    "{name} k={res_k}: capped prefill scratch ({}) should be below default ({})",
+                    stream_plan.scratch,
+                    res_plan.scratch
+                );
+
+                    // load_with must refuse partial residency without an owned source.
+                    assert!(
+                        EngineModel::load_with(
+                            Qwen35Gpu::open().unwrap(),
+                            graph.clone(),
+                            src.as_ref(),
+                            capacity,
+                            stream_plan.total(),
+                            stream_opts,
+                        )
+                        .is_err(),
+                        "{name} k={res_k}: load_with must refuse partial residency"
+                    );
+
+                    let model = EngineModel::load_with_streamed(
+                        Qwen35Gpu::open().unwrap(),
+                        graph.clone(),
+                        src,
+                        capacity,
+                        stream_plan.total(),
+                        stream_opts,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        model.allocated_bytes(),
+                        stream_plan.total(),
+                        "{name} k={res_k}: ledger == plan"
+                    );
+                    assert_eq!(model.resident_layers(), res_k);
+                    assert_eq!(model.prefill_batch(), 32);
+
+                    let mut got_prefill = Vec::new();
+                    model
+                        .prefill_chunk(&prompt, true, &mut got_prefill)
+                        .unwrap();
+                    let mut got_decode = Vec::new();
+                    model.forward_token(decode_tok, &mut got_decode).unwrap();
+                    let got_greedy = model.forward_token_greedy(21).unwrap().unwrap();
+
+                    let prefill_diff = ref_prefill
+                        .iter()
+                        .zip(&got_prefill)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    let decode_diff = ref_decode
+                        .iter()
+                        .zip(&got_decode)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        prefill_diff < 1e-5,
+                        "{name} k={res_k}: streamed prefill vs resident max_diff={prefill_diff}"
+                    );
+                    assert!(
+                        decode_diff < 1e-5,
+                        "{name} k={res_k}: streamed decode vs resident max_diff={decode_diff}"
+                    );
+                    assert_eq!(
+                        got_greedy, ref_greedy,
+                        "{name} k={res_k}: greedy token mismatch"
+                    );
+                }
+
+                // Speculation and batching must fail closed on streamed plans.
+                let src = open_src();
+                assert!(alloc_plan_with(
+                    &graph,
+                    src.as_ref(),
+                    capacity,
+                    EngineOptions {
+                        resident_layers: Some(0),
+                        lookup_drafts: 2,
+                        ..Default::default()
+                    },
+                )
+                .is_err());
+                assert!(alloc_plan_with(
+                    &graph,
+                    src.as_ref(),
+                    capacity,
+                    EngineOptions {
+                        resident_layers: Some(0),
+                        decode_slots: 2,
+                        ..Default::default()
+                    },
+                )
+                .is_err());
+            };
+
+        // 1. qwen3 (dense)
+        let p = dir.path().join("q3.gguf");
+        chine_manifest::testing::write_synthetic(&p, &SyntheticConfig::tiny_qwen3()).unwrap();
+        let insp = chine_manifest::gguf::inspect(&p, &Default::default()).unwrap();
+        let reg = chine_manifest::adapter::AdapterRegistry::builtin().unwrap();
+        let (cfg, _) = crate::model::resolve(&insp, &reg).unwrap();
+        let mut names = crate::model::TensorNames::for_layers(cfg.layers);
+        names.resolve(&insp).unwrap();
+        let g = super::super::adapters::qwen3(&cfg, &names, &insp).unwrap();
+        check_family("qwen3", &p, g, &insp);
+
+        // 2. qwen35 (hybrid GDN + Attention)
+        let p = dir.path().join("q35.gguf");
+        chine_manifest::testing::write_synthetic(&p, &SyntheticConfig::tiny_qwen35()).unwrap();
+        let insp = chine_manifest::gguf::inspect(&p, &Default::default()).unwrap();
+        let f = std::fs::File::open(&p).unwrap();
+        let q35_src =
+            crate::qwen35_forward::ArtifactTensorSource::with_inspection(&f, &insp).unwrap();
+        let g = super::super::adapters::qwen35(q35_src.config(), q35_src.layout());
+        check_family("qwen35", &p, g, &insp);
+
+        // 3. gemma3 (windowed + global attention)
+        let p = dir.path().join("g3.gguf");
+        chine_manifest::testing::write_synthetic(&p, &SyntheticConfig::tiny_gemma3()).unwrap();
+        let insp = chine_manifest::gguf::inspect(&p, &Default::default()).unwrap();
+        let g = super::super::adapters::gemma3(&insp).unwrap();
+        check_family("gemma3", &p, g, &insp);
+
+        // 4. llama (interleaved RoPE)
+        let p = dir.path().join("ll.gguf");
+        chine_manifest::testing::write_synthetic(&p, &SyntheticConfig::tiny_llama()).unwrap();
+        let insp = chine_manifest::gguf::inspect(&p, &Default::default()).unwrap();
+        let g = super::super::adapters::llama(&insp).unwrap();
+        check_family("llama", &p, g, &insp);
+
+        // 5. qwen3moe (sparse MoE)
+        let p = dir.path().join("moe.gguf");
+        chine_manifest::testing::write_synthetic(&p, &SyntheticConfig::tiny_qwen3moe()).unwrap();
+        let insp = chine_manifest::gguf::inspect(&p, &Default::default()).unwrap();
+        let g = super::super::adapters::qwen3moe(&insp).unwrap();
+        check_family("qwen3moe", &p, g, &insp);
     }
 }

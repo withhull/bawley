@@ -254,10 +254,12 @@ pub fn build_plan(
     let mut budgets: Vec<(ExecutionMode, PlanBudget)> = Vec::new();
 
     // Resident.
+    let resident_fits;
     {
         let res = reserve_resident(&split, kv_bytes, policy);
         let budget = make_plan_budget(request.requested_budget, overhead, safety_reserve, &res);
         let fits = budget.fits();
+        resident_fits = fits;
         let reason = if fits {
             format!(
                 "resident: weights {} + state {} + workspaces fit within budget {} with reserve",
@@ -338,16 +340,42 @@ pub fn build_plan(
         return Ok(plan);
     }
 
-    // Streamed dense (P1 capacity path).
+    // Streamed dense / GPU partial residency (ADR-014 item 7): keeps the
+    // resident core plus as many leading layers as fit the admitted budget
+    // headroom resident on GPU, streaming only the remaining tail layers
+    // through the bounded I/O staging pool (never exceeding R + U + H <= B).
     {
-        let res = reserve_streamed_dense(&split, kv_bytes, policy);
-        let budget = make_plan_budget(request.requested_budget, overhead, safety_reserve, &res);
+        let mut res = reserve_streamed_dense(&split, kv_bytes, policy);
+        let mut budget = make_plan_budget(request.requested_budget, overhead, safety_reserve, &res);
         let fits = budget.fits();
+        let mut streamed_inputs = estimate_inputs;
         let reason = if fits {
+            let extra_resident = if !resident_fits && !adapter.traits.moe {
+                let headroom = request
+                    .requested_budget
+                    .bytes()
+                    .saturating_sub(budget.admitted_total().bytes());
+                headroom.min(split.streamed_tiles.saturating_sub(1))
+            } else {
+                0
+            };
+            if extra_resident > 0 {
+                res.weights = res.weights.saturating_add(extra_resident);
+                budget = make_plan_budget(request.requested_budget, overhead, safety_reserve, &res);
+                streamed_inputs.split.resident_core = streamed_inputs
+                    .split
+                    .resident_core
+                    .saturating_add(extra_resident);
+                streamed_inputs.split.streamed_tiles = streamed_inputs
+                    .split
+                    .streamed_tiles
+                    .saturating_sub(extra_resident);
+            }
             format!(
-                "streamed dense: resident core {} with tiled streaming of {}",
-                Bytes(split.resident_core),
-                Bytes(split.streamed_tiles)
+                "streamed dense (partial residency): {} resident weights + {} staging, streaming {} from verified GGUF",
+                Bytes(res.weights),
+                Bytes(res.io_buffers),
+                Bytes(streamed_inputs.split.streamed_tiles)
             )
         } else {
             format!(
@@ -357,7 +385,7 @@ pub fn build_plan(
             )
         };
         estimates.push(estimate_streamed_dense(
-            &estimate_inputs,
+            &streamed_inputs,
             fits,
             reason,
             policy,
