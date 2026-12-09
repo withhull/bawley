@@ -201,6 +201,8 @@ pub struct RunRequest {
     /// until it must make room, `Some(Some(d))` unloads it after `d` idle
     /// (zero: right after this request).
     pub keep_alive: Option<Option<Duration>>,
+    /// Structured-output JSON / JSON-Schema constraint (ADR-014 item 8).
+    pub response_format: Option<chine_backend::ResponseFormat>,
 }
 
 impl RunRequest {
@@ -214,6 +216,7 @@ impl RunRequest {
             sampling: chine_backend::SamplingPolicy::default(),
             ignore_eos: false,
             keep_alive: None,
+            response_format: None,
         }
     }
 }
@@ -456,6 +459,9 @@ fn validate_request_against_plan(plan: &ExecutionPlan, request: &RunRequest) -> 
             ErrorCode::InvalidRequest,
             "max_output_tokens must be positive",
         ));
+    }
+    if let Some(fmt) = request.response_format.as_ref() {
+        fmt.validate()?;
     }
     if request.max_output_tokens > plan.context.max_output_tokens {
         return Err(ChineError::new(
@@ -1730,6 +1736,7 @@ impl Runtime {
                         seed: request.seed,
                         sampling: request.sampling,
                         ignore_eos: request.ignore_eos,
+                        response_format: request.response_format,
                     },
                     cancel,
                     pause,
@@ -1770,6 +1777,7 @@ impl Runtime {
                     seed: request.seed,
                     sampling: request.sampling,
                     ignore_eos: request.ignore_eos,
+                    response_format: request.response_format,
                 };
                 let mut token_tx = |index: u64, text: &str| -> bool {
                     // Interim status only (release ordinal, not a token
@@ -2161,6 +2169,7 @@ impl Runtime {
                     seed: m.request.seed,
                     sampling: m.request.sampling,
                     ignore_eos: m.request.ignore_eos,
+                    response_format: m.request.response_format.clone(),
                 },
                 &batch_cancel,
                 &batch_pause,
@@ -2216,6 +2225,7 @@ impl Runtime {
                             seed: m.request.seed,
                             sampling: m.request.sampling,
                             ignore_eos: m.request.ignore_eos,
+                            response_format: m.request.response_format.clone(),
                         },
                         cancel: m.cancel.clone(),
                         on_token: Box::new(move |index: u64, text: &str| -> bool {
@@ -2673,6 +2683,7 @@ mod tests {
                     sampling: chine_backend::SamplingPolicy::default(),
                     ignore_eos: false,
                     keep_alive: None,
+                    response_format: None,
                 },
             )
             .unwrap();
@@ -3360,6 +3371,7 @@ mod tests {
             sampling: chine_backend::SamplingPolicy::default(),
             ignore_eos: false,
             keep_alive: None,
+            response_format: None,
         };
         assert!(validate_request_against_plan(&plan, &request(2, 100)).is_ok());
         assert_eq!(

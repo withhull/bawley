@@ -34,6 +34,8 @@ pub struct BatchMemberSpec {
     pub sampling: chine_backend::SamplingPolicy,
     #[serde(default)]
     pub ignore_eos: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<chine_backend::ResponseFormat>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -86,6 +88,9 @@ pub enum WorkerFrame {
         /// `GenerateRequest::ignore_eos`).
         #[serde(default)]
         ignore_eos: bool,
+        /// v10: optional structured-output JSON / JSON-Schema constraint.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        response_format: Option<chine_backend::ResponseFormat>,
     },
     /// v9: concurrent decode batch (ADR-014 item 1). Each member carries its
     /// own request_id, prompt, sampling policy, stop sequences, and seed;
@@ -335,6 +340,7 @@ mod tests {
                     top_p: Some(0.95),
                 },
                 ignore_eos: true,
+                response_format: None,
             },
             WorkerFrame::GenerateBatch {
                 batch_id: "batch_1".into(),
@@ -347,6 +353,7 @@ mod tests {
                         seed: 1,
                         sampling: chine_backend::SamplingPolicy::greedy(),
                         ignore_eos: false,
+                        response_format: None,
                     },
                     BatchMemberSpec {
                         request_id: "req_b".into(),
@@ -359,6 +366,7 @@ mod tests {
                             top_p: Some(0.9),
                         },
                         ignore_eos: false,
+                        response_format: None,
                     },
                 ],
             },

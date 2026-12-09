@@ -1068,6 +1068,7 @@ impl Runtime {
                 seed: 0,
                 sampling: chine_backend::SamplingPolicy::default(),
                 ignore_eos: false,
+                response_format: None,
             },
             &cancel,
             &pause,

@@ -238,6 +238,7 @@ fn serve(stream: UnixStream, kind: EngineKind) -> Result<()> {
                     seed,
                     sampling,
                     ignore_eos,
+                    response_format,
                 } => {
                     if !loaded {
                         write_frame(
@@ -255,6 +256,12 @@ fn serve(stream: UnixStream, kind: EngineKind) -> Result<()> {
                     if let Err(e) = sampling.validate() {
                         write_frame(&writer, &error_frame(&e))?;
                         continue;
+                    }
+                    if let Some(fmt) = response_format.as_ref() {
+                        if let Err(e) = fmt.validate() {
+                            write_frame(&writer, &error_frame(&e))?;
+                            continue;
+                        }
                     }
                     cancel.store(false, Ordering::Relaxed);
                     paused.store(false, Ordering::Relaxed);
@@ -277,6 +284,7 @@ fn serve(stream: UnixStream, kind: EngineKind) -> Result<()> {
                             seed,
                             sampling,
                             ignore_eos,
+                            response_format,
                         },
                     );
                     cancel.store(false, Ordering::Relaxed);
@@ -349,6 +357,12 @@ fn serve(stream: UnixStream, kind: EngineKind) -> Result<()> {
                             bad_member = Some(e);
                             break;
                         }
+                        if let Some(fmt) = m.response_format.as_ref() {
+                            if let Err(e) = fmt.validate() {
+                                bad_member = Some(e);
+                                break;
+                            }
+                        }
                     }
                     if let Some(e) = bad_member {
                         write_frame(&writer, &error_frame(&e))?;
@@ -367,6 +381,7 @@ fn serve(stream: UnixStream, kind: EngineKind) -> Result<()> {
                             seed: m.seed,
                             sampling: m.sampling,
                             ignore_eos: m.ignore_eos,
+                            response_format: m.response_format,
                         })
                         .collect();
                     let res = generate_batch_streaming(
@@ -943,6 +958,7 @@ mod tests {
             seed: 1,
             sampling: chine_backend::SamplingPolicy::default(),
             ignore_eos: false,
+            response_format: None,
         }
         .write_to(&mut stream)
         .unwrap();
@@ -1093,6 +1109,7 @@ mod tests {
             seed: 0,
             sampling: chine_backend::SamplingPolicy::default(),
             ignore_eos: false,
+            response_format: None,
         }
         .write_to(&mut stream)
         .unwrap();

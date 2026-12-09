@@ -1103,11 +1103,17 @@ fn run_session(
     // micro-batch per dispatch group; the CPU path keeps single-token
     // steps. Vocabulary logits are computed for the final chunk only.
     let prefill_batch = spec.prefill_batch;
+    let mut constraint = match req.response_format.as_ref() {
+        Some(fmt) => chine_backend::grammar::JsonConstraint::from_format(fmt)?,
+        None => None,
+    };
     let mut logits: Vec<f32> = Vec::new();
     // Greedy requests on an engine that can choose on the device never
     // download logits: the step returns the token the CPU greedy rule
-    // would pick (`sampling::argmax`, verified equal).
-    let device_greedy = engine.device_greedy() && req.sampling.temperature <= 0.0;
+    // would pick (`sampling::argmax`, verified equal). Structured-output
+    // constraints disable device-greedy so logits are masked on CPU.
+    let device_greedy =
+        engine.device_greedy() && req.sampling.temperature <= 0.0 && constraint.is_none();
     let mut next: Option<Option<u32>> = None;
     // The pipelined step already queued (it computes the token after the
     // one being collected).
@@ -1209,6 +1215,12 @@ fn run_session(
 
             let choice = if device_greedy {
                 next.take().flatten()
+            } else if let Some(ref c) = constraint {
+                c.sample(&logits, &sampling_cfg, &mut rng, spec.eos_token_id, |tok| {
+                    spec.tokenizer
+                        .contains(tok)
+                        .then(|| spec.tokenizer.token_bytes(tok))
+                })
             } else {
                 sampling::sample(&logits, &sampling_cfg, &mut rng)
             };
@@ -1266,6 +1278,17 @@ fn run_session(
             if stop {
                 break 'decode GenOutcome::new(FinishReason::Stop, buffer.visible_tokens())
                     .with_generated(generated_ids);
+            }
+            if let Some(ref mut c) = constraint {
+                if !is_eos && spec.tokenizer.contains(token) {
+                    let _ = c.advance(spec.tokenizer.token_bytes(token));
+                }
+                if c.is_finished() {
+                    let r = buffer.flush();
+                    let _ = emit(&r.text, &mut release_index, ctl);
+                    break 'decode GenOutcome::new(FinishReason::Stop, buffer.visible_tokens())
+                        .with_generated(generated_ids);
+                }
             }
             if i + 1 < req.max_output_tokens {
                 // The generated token i occupies position prompt_len + i.
@@ -1391,6 +1414,7 @@ fn run_batch_session(
         req: &'a GenerateRequest,
         sampling_cfg: SamplingConfig,
         rng: Rng,
+        constraint: Option<chine_backend::grammar::JsonConstraint>,
         decoder: Utf8StreamDecoder,
         buffer: VisibleOutputBuffer,
         t0: Instant,
@@ -1408,10 +1432,13 @@ fn run_batch_session(
     model.reset()?;
 
     let now = Instant::now();
-    let mut members: Vec<Member<'_>> = requests
-        .iter()
-        .enumerate()
-        .map(|(idx, req)| Member {
+    let mut members: Vec<Member<'_>> = Vec::with_capacity(requests.len());
+    for (idx, req) in requests.iter().enumerate() {
+        let constraint = match req.response_format.as_ref() {
+            Some(fmt) => chine_backend::grammar::JsonConstraint::from_format(fmt)?,
+            None => None,
+        };
+        members.push(Member {
             slot: idx as u32,
             req,
             sampling_cfg: SamplingConfig {
@@ -1420,6 +1447,7 @@ fn run_batch_session(
                 top_p: req.sampling.top_p,
             },
             rng: Rng::new(req.seed),
+            constraint,
             decoder: Utf8StreamDecoder::new(),
             buffer: VisibleOutputBuffer::new(&req.stop),
             t0: now,
@@ -1431,8 +1459,8 @@ fn run_batch_session(
             step_index: 0,
             next_token: None,
             finished: false,
-        })
-        .collect();
+        });
+    }
 
     let finish_member = |idx: usize,
                          m: &mut Member<'_>,
@@ -1543,7 +1571,7 @@ fn run_batch_session(
             state: RunState::Prefilling,
         });
         let prompt = &m.req.prompt_tokens;
-        let greedy = m.req.sampling.is_greedy();
+        let greedy = m.req.sampling.is_greedy() && m.constraint.is_none();
         let mut pos = 0usize;
         let mut cancelled_during_prefill = false;
         while pos < prompt.len() {
@@ -1560,7 +1588,22 @@ fn run_batch_session(
             } else {
                 model.prefill_chunk_slot(chunk, last, &mut prefill_logits, m.slot)?;
                 if last {
-                    m.next_token = sampling::sample(&prefill_logits, &m.sampling_cfg, &mut m.rng);
+                    m.next_token = if let Some(ref c) = m.constraint {
+                        c.sample(
+                            &prefill_logits,
+                            &m.sampling_cfg,
+                            &mut m.rng,
+                            loaded.eos_token_id,
+                            |tok| {
+                                loaded
+                                    .tokenizer
+                                    .contains(tok)
+                                    .then(|| loaded.tokenizer.token_bytes(tok))
+                            },
+                        )
+                    } else {
+                        sampling::sample(&prefill_logits, &m.sampling_cfg, &mut m.rng)
+                    };
                 }
             }
             pos += take;
@@ -1653,6 +1696,17 @@ fn run_batch_session(
                 finish_member(idx, m, FinishReason::Stop, ctl.on_event);
                 continue;
             }
+            if let Some(ref mut c) = m.constraint {
+                if !is_eos && loaded.tokenizer.contains(token) {
+                    let _ = c.advance(loaded.tokenizer.token_bytes(token));
+                }
+                if c.is_finished() {
+                    let r = m.buffer.flush();
+                    let _ = emit_text(idx, m, &r.text, ctl.on_event);
+                    finish_member(idx, m, FinishReason::Stop, ctl.on_event);
+                    continue;
+                }
+            }
             if m.step_index >= m.req.max_output_tokens {
                 let r = m.buffer.flush();
                 let _ = emit_text(idx, m, &r.text, ctl.on_event);
@@ -1684,9 +1738,9 @@ fn run_batch_session(
 
         let slots: Vec<u32> = step_members.iter().map(|&(_, slot, _)| slot).collect();
         let tokens: Vec<u32> = step_members.iter().map(|&(_, _, tok)| tok).collect();
-        let any_sampled = step_members
-            .iter()
-            .any(|&(idx, _, _)| !members[idx].req.sampling.is_greedy());
+        let any_sampled = step_members.iter().any(|&(idx, _, _)| {
+            !members[idx].req.sampling.is_greedy() || members[idx].constraint.is_some()
+        });
         if !any_sampled {
             let nexts = model.step_batch_greedy(&tokens, &slots)?;
             for (k, &(idx, _, _)) in step_members.iter().enumerate() {
@@ -1701,7 +1755,20 @@ fn run_batch_session(
             )?;
             for (k, &(idx, _, _)) in step_members.iter().enumerate() {
                 let m = &mut members[idx];
-                if m.req.sampling.is_greedy() {
+                if let Some(ref c) = m.constraint {
+                    m.next_token = c.sample(
+                        &batch_logits[k],
+                        &m.sampling_cfg,
+                        &mut m.rng,
+                        loaded.eos_token_id,
+                        |tok| {
+                            loaded
+                                .tokenizer
+                                .contains(tok)
+                                .then(|| loaded.tokenizer.token_bytes(tok))
+                        },
+                    );
+                } else if m.req.sampling.is_greedy() {
                     m.next_token = nexts[k];
                 } else {
                     m.next_token = sampling::sample(&batch_logits[k], &m.sampling_cfg, &mut m.rng);
@@ -2656,6 +2723,7 @@ mod tests {
             seed,
             sampling,
             ignore_eos: false,
+            response_format: None,
         };
         let outcome = engine.generate(&req, &mut ctl).unwrap();
         (outcome, texts)
@@ -2731,6 +2799,7 @@ mod tests {
                 seed: 0,
                 sampling: chine_backend::SamplingPolicy::default(),
                 ignore_eos: false,
+                response_format: None,
             };
             engine.generate(&req, &mut ctl).unwrap_err()
         };
@@ -3441,6 +3510,7 @@ mod tests {
                 seed: 0,
                 sampling: bad,
                 ignore_eos: false,
+                response_format: None,
             };
             engine.generate(&req, &mut ctl).unwrap_err()
         };
@@ -3473,6 +3543,7 @@ mod tests {
             seed: 0,
             sampling: chine_backend::SamplingPolicy::default(),
             ignore_eos: false,
+            response_format: None,
         };
         let outcome = engine.generate(&req, &mut ctl).unwrap();
         assert_eq!(outcome.finish_reason, FinishReason::Cancelled);
@@ -3589,6 +3660,7 @@ mod tests {
             seed: 0,
             sampling: chine_backend::SamplingPolicy::default(),
             ignore_eos: false,
+            response_format: None,
         };
         let before = engine.stats().evictions;
         let outcome = engine.generate(&req, &mut ctl).unwrap();
@@ -3614,5 +3686,59 @@ mod tests {
         engine.shutdown();
         assert!(!engine.is_loaded());
         assert_eq!(engine.stats(), BackendStats::default());
+    }
+
+    #[test]
+    fn structured_json_schema_constraint_produces_valid_conforming_json() {
+        let (_dir, artifact, plan) = fixture();
+        let mut engine = ChineCore::new();
+        engine.load(&plan, &artifact, None).unwrap();
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "ok": { "type": "boolean" },
+                "n": { "type": "integer", "enum": [1, 2] }
+            },
+            "required": ["ok", "n"],
+            "additionalProperties": false
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(false));
+        let mut out = String::new();
+        let mut on_token = |_i: u64, t: &str| {
+            out.push_str(t);
+            true
+        };
+        let mut on_state = |_s: RunState| {};
+        let mut ctl = GenControl::new(cancel, paused, &mut on_token, &mut on_state);
+        let req = GenerateRequest {
+            request_id: "json-schema-1".into(),
+            prompt_tokens: vec![1, 2],
+            max_output_tokens: 96,
+            stop: vec![],
+            seed: 42,
+            sampling: chine_backend::SamplingPolicy::default(),
+            ignore_eos: false,
+            response_format: Some(chine_backend::ResponseFormat::JsonSchema {
+                name: "status".into(),
+                schema,
+                strict: true,
+            }),
+        };
+        let outcome = engine.generate(&req, &mut ctl).unwrap();
+        assert_eq!(
+            outcome.finish_reason,
+            FinishReason::Stop,
+            "root JSON close finishes cleanly; output={out:?}"
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(&out).unwrap_or_else(|e| panic!("invalid JSON {out:?}: {e}"));
+        let obj = parsed.as_object().expect("JSON object");
+        assert_eq!(obj.len(), 2, "additionalProperties=false: {out}");
+        assert!(obj["ok"].is_boolean(), "{out}");
+        assert!(
+            matches!(obj["n"].as_i64(), Some(1 | 2)),
+            "enum enforced: {out}"
+        );
     }
 }

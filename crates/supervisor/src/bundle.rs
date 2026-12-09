@@ -20,7 +20,7 @@
 
 use std::path::Path;
 
-use chine_backend::SamplingPolicy;
+use chine_backend::{ResponseFormat, SamplingPolicy};
 use chine_manifest::chat::{
     GEMMA3_BOS, GEMMA3_CHAT_TEMPLATE, GEMMA3_END_OF_TURN, GEMMA3_START_OF_TURN,
     QWEN35_CHAT_TEMPLATE_0_8B, QWEN35_CHAT_TEMPLATE_2B, QWEN35_THINK_END, QWEN35_THINK_START,
@@ -32,14 +32,64 @@ use chine_manifest::records::ModelArtifact;
 
 use crate::tokenization::{open_encoder, ArtifactEncoder};
 
-/// A chat message in the supported subset: one of the three Qwen3 roles
-/// with string content. Tool calls, tool responses and separate reasoning
-/// fields are not part of the chine request contract and are refused
-/// upstream, never synthesized here.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A function/tool definition passed into a declared chat template that
+/// natively supports tools (Qwen3, Qwen3.5). Templates without declared tool
+/// syntax (such as Gemma 3) refuse tools cleanly rather than injecting prompts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: Option<String>,
+    pub parameters: serde_json::Value,
+}
+
+impl ToolSpec {
+    /// Render in OpenAI's function-tool envelope expected by Qwen3 / Qwen3.5
+    /// Jinja templates (`tool | tojson`).
+    pub fn to_openai_json(&self) -> serde_json::Value {
+        let mut func = serde_json::Map::new();
+        func.insert("name".into(), serde_json::Value::String(self.name.clone()));
+        if let Some(desc) = &self.description {
+            func.insert(
+                "description".into(),
+                serde_json::Value::String(desc.clone()),
+            );
+        }
+        func.insert("parameters".into(), self.parameters.clone());
+        serde_json::json!({
+            "type": "function",
+            "function": serde_json::Value::Object(func),
+        })
+    }
+}
+
+/// A tool call on an assistant turn (conversation history or parsed output).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolCallSpec {
+    pub id: String,
+    pub name: String,
+    pub arguments: serde_json::Value,
+}
+
+/// A chat message in the supported request contract.
+#[derive(Debug, Clone, PartialEq)]
 pub struct ChatMessageSpec {
     pub role: ChatRole,
     pub content: String,
+    pub tool_calls: Vec<ToolCallSpec>,
+    pub tool_call_id: Option<String>,
+    pub name: Option<String>,
+}
+
+impl ChatMessageSpec {
+    pub fn text(role: ChatRole, content: impl Into<String>) -> Self {
+        Self {
+            role,
+            content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            name: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +97,7 @@ pub enum ChatRole {
     System,
     User,
     Assistant,
+    Tool,
 }
 
 impl ChatRole {
@@ -55,6 +106,7 @@ impl ChatRole {
             "system" => Some(ChatRole::System),
             "user" => Some(ChatRole::User),
             "assistant" => Some(ChatRole::Assistant),
+            "tool" => Some(ChatRole::Tool),
             _ => None,
         }
     }
@@ -64,6 +116,7 @@ impl ChatRole {
             ChatRole::System => "system",
             ChatRole::User => "user",
             ChatRole::Assistant => "assistant",
+            ChatRole::Tool => "tool",
         }
     }
 }
@@ -105,23 +158,54 @@ impl ChatTemplate {
     /// only the supported roles; a conversation the template itself rejects
     /// (it raises) is refused with the template's own message.
     pub fn render(&self, messages: &[ChatMessageSpec]) -> Result<String> {
+        self.render_with_tools(messages, &[])
+    }
+
+    /// Render the conversation with optional tool definitions through the
+    /// template's declared tool syntax. Templates that declare no tool syntax
+    /// refuse tools explicitly rather than silently injecting prompt text.
+    pub fn render_with_tools(
+        &self,
+        messages: &[ChatMessageSpec],
+        tools: &[ToolSpec],
+    ) -> Result<String> {
         match self {
-            ChatTemplate::Qwen3 => Ok(render_qwen3(messages)),
-            ChatTemplate::Qwen35 => render_qwen35(messages),
-            ChatTemplate::Gemma3 => render_gemma3(messages),
+            ChatTemplate::Qwen3 => Ok(render_qwen3(messages, tools)),
+            ChatTemplate::Qwen35 => render_qwen35(messages, tools),
+            ChatTemplate::Gemma3 => render_gemma3(messages, tools),
         }
+    }
+
+    /// True when the pinned template declares native tool-calling syntax.
+    pub fn supports_tools(&self) -> bool {
+        matches!(self, ChatTemplate::Qwen3 | ChatTemplate::Qwen35)
     }
 }
 
-/// Render the pinned Qwen3 template with its canonical Jinja2 semantics for
-/// the supported message subset (tools absent; roles system/user/assistant;
-/// no tool_calls). Golden-tested against the recorded reference renderings.
-fn render_qwen3(messages: &[ChatMessageSpec]) -> String {
+/// Render the pinned Qwen3 template with its canonical Jinja2 semantics,
+/// including its declared `tools`, assistant `tool_calls`, and `tool` role
+/// branches. Golden-tested against the recorded reference renderings.
+fn render_qwen3(messages: &[ChatMessageSpec], tools: &[ToolSpec]) -> String {
     let n = messages.len();
     let mut out = String::new();
-    // With no `tools`, the template's first branch reduces to: a leading
-    // system message is emitted once, directly.
-    if let Some(first) = messages.first() {
+    if !tools.is_empty() {
+        out.push_str(QWEN3_IM_START);
+        out.push_str("system\n");
+        if let Some(first) = messages.first() {
+            if first.role == ChatRole::System {
+                out.push_str(&first.content);
+                out.push_str("\n\n");
+            }
+        }
+        out.push_str("# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>");
+        for tool in tools {
+            out.push('\n');
+            out.push_str(&tool.to_openai_json().to_string());
+        }
+        out.push_str("\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>");
+        out.push_str(QWEN3_IM_END);
+        out.push('\n');
+    } else if let Some(first) = messages.first() {
         if first.role == ChatRole::System {
             out.push_str(QWEN3_IM_START);
             out.push_str("system\n");
@@ -132,7 +216,7 @@ fn render_qwen3(messages: &[ChatMessageSpec]) -> String {
     }
     // The template scans backwards for the newest user turn that is not a
     // tool-response carrier; the scan stops at the first qualifying user.
-    let mut last_query_index = n - 1;
+    let mut last_query_index = n.saturating_sub(1);
     for index in (0..n).rev() {
         let m = &messages[index];
         if m.role == ChatRole::User
@@ -168,9 +252,37 @@ fn render_qwen3(messages: &[ChatMessageSpec]) -> String {
                 } else {
                     out.push_str(&content);
                 }
-                // tool_calls are outside the supported subset.
+                for (tc_idx, tc) in m.tool_calls.iter().enumerate() {
+                    if (tc_idx == 0 && !content.is_empty()) || tc_idx > 0 {
+                        out.push('\n');
+                    }
+                    out.push_str("<tool_call>\n{\"name\": ");
+                    out.push_str(
+                        &serde_json::to_string(&tc.name).unwrap_or_else(|_| "\"\"".into()),
+                    );
+                    out.push_str(", \"arguments\": ");
+                    if let Some(raw) = tc.arguments.as_str() {
+                        out.push_str(raw);
+                    } else {
+                        out.push_str(&tc.arguments.to_string());
+                    }
+                    out.push_str("}\n</tool_call>");
+                }
                 out.push_str(QWEN3_IM_END);
                 out.push('\n');
+            }
+            ChatRole::Tool => {
+                if index == 0 || messages[index - 1].role != ChatRole::Tool {
+                    out.push_str(QWEN3_IM_START);
+                    out.push_str("user");
+                }
+                out.push_str("\n<tool_response>\n");
+                out.push_str(&m.content);
+                out.push_str("\n</tool_response>");
+                if index + 1 == n || messages[index + 1].role != ChatRole::Tool {
+                    out.push_str(QWEN3_IM_END);
+                    out.push('\n');
+                }
             }
         }
     }
@@ -197,21 +309,35 @@ fn template_refusal(message: &str) -> ChineError {
 }
 
 /// Render the pinned Qwen3.5 templates with their canonical Jinja2
-/// semantics for the supported subset (tools absent; string content; roles
-/// system/user/assistant; no tool_calls). Every message's content is
-/// trimmed; a system message may only come first; at least one user turn
-/// must not be a bare tool response; an assistant turn after the last user
-/// query carries an explicit (possibly empty) thinking block; the
-/// generation prompt uses the template's default, thinking off
-/// (`enable_thinking` is not part of the request contract). Golden-tested
-/// against Jinja2 renderings of both pinned revisions.
-fn render_qwen35(messages: &[ChatMessageSpec]) -> Result<String> {
+/// semantics, including the declared `tools`, assistant `tool_calls`
+/// (`<function=name><parameter=k>v</parameter></function>`), and `tool` role
+/// (`<tool_response>`) branches. Golden-tested against Jinja2 renderings.
+fn render_qwen35(messages: &[ChatMessageSpec], tools: &[ToolSpec]) -> Result<String> {
     let n = messages.len();
     if n == 0 {
         return Err(template_refusal("No messages provided."));
     }
     let mut out = String::new();
-    if messages[0].role == ChatRole::System {
+    if !tools.is_empty() {
+        out.push_str(QWEN3_IM_START);
+        out.push_str("system\n");
+        out.push_str("# Tools\n\nYou have access to the following functions:\n\n<tools>");
+        for tool in tools {
+            out.push('\n');
+            out.push_str(&tool.to_openai_json().to_string());
+        }
+        out.push_str("\n</tools>");
+        out.push_str("\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>");
+        if messages[0].role == ChatRole::System {
+            let sys = py_strip(&messages[0].content);
+            if !sys.is_empty() {
+                out.push_str("\n\n");
+                out.push_str(sys);
+            }
+        }
+        out.push_str(QWEN3_IM_END);
+        out.push('\n');
+    } else if messages[0].role == ChatRole::System {
         out.push_str(QWEN3_IM_START);
         out.push_str("system\n");
         out.push_str(py_strip(&messages[0].content));
@@ -257,8 +383,47 @@ fn render_qwen35(messages: &[ChatMessageSpec]) -> Result<String> {
                     out.push_str("\n\n");
                 }
                 out.push_str(&content);
+                for (tc_idx, tc) in m.tool_calls.iter().enumerate() {
+                    if tc_idx == 0 {
+                        if !py_strip(&content).is_empty() {
+                            out.push_str("\n\n<tool_call>\n<function=");
+                        } else {
+                            out.push_str("<tool_call>\n<function=");
+                        }
+                    } else {
+                        out.push_str("\n<tool_call>\n<function=");
+                    }
+                    out.push_str(&tc.name);
+                    out.push_str(">\n");
+                    if let Some(obj) = tc.arguments.as_object() {
+                        for (arg_name, arg_val) in obj {
+                            out.push_str("<parameter=");
+                            out.push_str(arg_name);
+                            out.push_str(">\n");
+                            match arg_val {
+                                serde_json::Value::String(s) => out.push_str(s),
+                                other => out.push_str(&other.to_string()),
+                            }
+                            out.push_str("\n</parameter>\n");
+                        }
+                    }
+                    out.push_str("</function>\n</tool_call>");
+                }
                 out.push_str(QWEN3_IM_END);
                 out.push('\n');
+            }
+            ChatRole::Tool => {
+                if index == 0 || messages[index - 1].role != ChatRole::Tool {
+                    out.push_str(QWEN3_IM_START);
+                    out.push_str("user");
+                }
+                out.push_str("\n<tool_response>\n");
+                out.push_str(content);
+                out.push_str("\n</tool_response>");
+                if index + 1 == n || messages[index + 1].role != ChatRole::Tool {
+                    out.push_str(QWEN3_IM_END);
+                    out.push('\n');
+                }
             }
         }
     }
@@ -302,7 +467,20 @@ fn split_reasoning(content: &str) -> (String, String) {
 /// turn is renamed `model`. Every content is `trim`-filtered; the
 /// generation prompt appends the bare `model` header. Golden-tested
 /// against Jinja2 renderings of the pinned template.
-fn render_gemma3(messages: &[ChatMessageSpec]) -> Result<String> {
+fn render_gemma3(messages: &[ChatMessageSpec], tools: &[ToolSpec]) -> Result<String> {
+    if !tools.is_empty()
+        || messages
+            .iter()
+            .any(|m| m.role == ChatRole::Tool || !m.tool_calls.is_empty())
+    {
+        return Err(ChineError::new(
+            ErrorCode::InvalidRequest,
+            "chat template 'gemma3-turns' declares no tool-call syntax; Chine never injects tool prompts into templates without declared tool support",
+        )
+        .with_action(
+            "Use a model whose declared chat template supports tools (for example Qwen3 or Qwen3.5), or omit tools.",
+        ));
+    }
     let Some(first) = messages.first() else {
         return Err(template_refusal("list object has no element 0"));
     };
@@ -327,6 +505,7 @@ fn render_gemma3(messages: &[ChatMessageSpec]) -> Result<String> {
             ChatRole::Assistant => "model",
             ChatRole::System => "system",
             ChatRole::User => "user",
+            ChatRole::Tool => unreachable!("refused above"),
         };
         out.push_str(GEMMA3_START_OF_TURN);
         out.push_str(role);
@@ -404,6 +583,16 @@ impl ModelBundle {
     /// chat template (raw completion is the correct mode, and stays
     /// distinct).
     pub fn render_chat(&self, messages: &[ChatMessageSpec]) -> Result<String> {
+        self.render_chat_with_tools(messages, &[])
+    }
+
+    /// Render a chat conversation with optional tool definitions through the
+    /// artifact's declared chat template.
+    pub fn render_chat_with_tools(
+        &self,
+        messages: &[ChatMessageSpec],
+        tools: &[ToolSpec],
+    ) -> Result<String> {
         let Some(template) = self.template else {
             let detail = match self.declared_template.as_deref() {
                 Some(t) => format!(
@@ -420,7 +609,7 @@ impl ModelBundle {
                 "Use raw completion for this artifact, or install an artifact with a recognized chat template.",
             ));
         };
-        template.render(messages)
+        template.render_with_tools(messages, tools)
     }
 
     /// Tokenize text through the qualified encoder (special-token spellings
@@ -430,9 +619,140 @@ impl ModelBundle {
     }
 }
 
+/// Parsed assistant turn when tools were declared: separates visible prose from
+/// well-formed `<tool_call>...</tool_call>` blocks. Malformed blocks stay as
+/// plain text (never fabricated or silently discarded).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedAssistantOutput {
+    pub text: String,
+    pub tool_calls: Vec<ToolCallSpec>,
+}
+
+/// Extract declared `<tool_call>...</tool_call>` blocks emitted by Qwen3 (JSON)
+/// or Qwen3.5 (`<function=name><parameter=k>v</parameter></function>`).
+pub fn parse_tool_calls(text: &str, id_prefix: &str, request_tag: &str) -> ParsedAssistantOutput {
+    const OPEN: &str = "<tool_call>";
+    const CLOSE: &str = "</tool_call>";
+
+    let mut visible = String::new();
+    let mut tool_calls = Vec::new();
+    let mut rest = text;
+    let mut call_ordinal = 0usize;
+
+    while let Some(start) = rest.find(OPEN) {
+        let after_open = &rest[start + OPEN.len()..];
+        let Some(end) = after_open.find(CLOSE) else {
+            // Unclosed tag: leave verbatim as text.
+            break;
+        };
+        let inner = after_open[..end].trim();
+        if let Some((name, arguments)) = parse_single_tool_call(inner) {
+            visible.push_str(&rest[..start]);
+            call_ordinal += 1;
+            let id = format!("{id_prefix}_{request_tag}_{call_ordinal}");
+            tool_calls.push(ToolCallSpec {
+                id,
+                name,
+                arguments,
+            });
+            rest = &after_open[end + CLOSE.len()..];
+        } else {
+            // Malformed block: keep verbatim and advance past `<tool_call>`.
+            visible.push_str(&rest[..start + OPEN.len()]);
+            rest = after_open;
+        }
+    }
+    visible.push_str(rest);
+    let visible = if tool_calls.is_empty() {
+        visible
+    } else {
+        visible.trim().to_string()
+    };
+    ParsedAssistantOutput {
+        text: visible,
+        tool_calls,
+    }
+}
+
+fn parse_single_tool_call(inner: &str) -> Option<(String, serde_json::Value)> {
+    // 1. Qwen3 JSON form: {"name": "...", "arguments": {...}}
+    if inner.starts_with('{') {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(inner) {
+            if let Some(obj) = val.as_object() {
+                let name = obj.get("name")?.as_str()?.trim();
+                if !name.is_empty() {
+                    let args = match obj.get("arguments") {
+                        Some(serde_json::Value::String(s)) => {
+                            serde_json::from_str::<serde_json::Value>(s)
+                                .unwrap_or_else(|_| serde_json::json!({}))
+                        }
+                        Some(v) => v.clone(),
+                        None => serde_json::json!({}),
+                    };
+                    return Some((name.to_string(), args));
+                }
+            }
+        }
+    }
+
+    // 2. Qwen3.5 XML form: <function=name>\n<parameter=k>\nv\n</parameter>\n</function>
+    if let Some(after_fn) = inner.strip_prefix("<function=") {
+        let gt = after_fn.find('>')?;
+        let name = after_fn[..gt].trim();
+        if name.is_empty() {
+            return None;
+        }
+        let body = after_fn[gt + 1..].trim();
+        let body = body.strip_suffix("</function>").unwrap_or(body).trim();
+        let mut args = serde_json::Map::new();
+        let mut cursor = body;
+        while let Some(p_start) = cursor.find("<parameter=") {
+            let after_p = &cursor[p_start + "<parameter=".len()..];
+            let p_gt = after_p.find('>')?;
+            let param_name = after_p[..p_gt].trim();
+            let val_rest = &after_p[p_gt + 1..];
+            let p_end = val_rest.find("</parameter>")?;
+            // Strip a single leading and trailing newline added by the template.
+            let raw_val = val_rest[..p_end]
+                .strip_prefix('\n')
+                .unwrap_or(&val_rest[..p_end]);
+            let raw_val = raw_val.strip_suffix('\n').unwrap_or(raw_val);
+            let parsed_val = parse_xml_param_value(raw_val);
+            args.insert(param_name.to_string(), parsed_val);
+            cursor = &val_rest[p_end + "</parameter>".len()..];
+        }
+        return Some((name.to_string(), serde_json::Value::Object(args)));
+    }
+
+    None
+}
+
+fn parse_xml_param_value(raw: &str) -> serde_json::Value {
+    let trimmed = raw.trim();
+    if matches!(trimmed, "true" | "false" | "null")
+        || trimmed.starts_with('{')
+        || trimmed.starts_with('[')
+    {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            return v;
+        }
+    }
+    if let Ok(i) = trimmed.parse::<i64>() {
+        return serde_json::Value::Number(i.into());
+    }
+    if trimmed.contains('.') {
+        if let Ok(f) = trimmed.parse::<f64>() {
+            if let Some(n) = serde_json::Number::from_f64(f) {
+                return serde_json::Value::Number(n);
+            }
+        }
+    }
+    serde_json::Value::String(raw.to_string())
+}
+
 /// How the prompt tokens were produced; kept distinct so records can never
 /// conflate raw completion with chat completion.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RequestMode {
     Chat {
         messages: Vec<ChatMessageSpec>,
@@ -459,6 +779,8 @@ pub struct RequestSpec {
     pub sampling: SamplingPolicy,
     pub stream: bool,
     pub tokenizer_label: &'static str,
+    pub tools_enabled: bool,
+    pub response_format: Option<ResponseFormat>,
 }
 
 impl RequestSpec {
@@ -475,13 +797,45 @@ impl RequestSpec {
         stream: bool,
         context_total: u64,
     ) -> Result<Self> {
+        Self::chat_with_options(
+            bundle,
+            messages,
+            &[],
+            None,
+            max_output_tokens,
+            stop,
+            seed,
+            sampling,
+            stream,
+            context_total,
+        )
+    }
+
+    /// Build a chat-completion request with optional declared-template tools
+    /// and optional structured-output JSON / JSON-Schema constraint.
+    #[allow(clippy::too_many_arguments)]
+    pub fn chat_with_options(
+        bundle: &ModelBundle,
+        messages: Vec<ChatMessageSpec>,
+        tools: &[ToolSpec],
+        response_format: Option<ResponseFormat>,
+        max_output_tokens: u64,
+        stop: Vec<String>,
+        seed: u64,
+        sampling: SamplingPolicy,
+        stream: bool,
+        context_total: u64,
+    ) -> Result<Self> {
         if messages.is_empty() {
             return Err(ChineError::new(
                 ErrorCode::InvalidRequest,
                 "messages must not be empty",
             ));
         }
-        let rendered = bundle.render_chat(&messages)?;
+        if let Some(fmt) = response_format.as_ref() {
+            fmt.validate()?;
+        }
+        let rendered = bundle.render_chat_with_tools(&messages, tools)?;
         let prompt_tokens = bundle.encode(&rendered, false)?;
         let spec = Self {
             mode: RequestMode::Chat {
@@ -496,6 +850,8 @@ impl RequestSpec {
             sampling,
             stream,
             tokenizer_label: bundle.encoder.label(),
+            tools_enabled: !tools.is_empty(),
+            response_format,
         };
         spec.validate_allowance(context_total)?;
         Ok(spec)
@@ -524,6 +880,8 @@ impl RequestSpec {
             sampling,
             stream,
             tokenizer_label: bundle.encoder.label(),
+            tools_enabled: false,
+            response_format: None,
         };
         spec.validate_allowance(context_total)?;
         Ok(spec)
@@ -582,10 +940,7 @@ mod tests {
     use super::*;
 
     fn spec(role: ChatRole, content: &str) -> ChatMessageSpec {
-        ChatMessageSpec {
-            role,
-            content: content.to_string(),
-        }
+        ChatMessageSpec::text(role, content)
     }
 
     fn bundle_from_fixture(dir: &tempfile::TempDir) -> ModelBundle {
@@ -990,5 +1345,105 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code(), ErrorCode::InvalidRequest);
+    }
+
+    #[test]
+    fn declared_tool_templates_render_and_parse_and_gemma3_refuses_tools() {
+        let tool = ToolSpec {
+            name: "get_weather".into(),
+            description: Some("Get weather".into()),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"]
+            }),
+        };
+        let messages = vec![
+            spec(ChatRole::System, "Be concise."),
+            spec(ChatRole::User, "Weather in Tokyo?"),
+            ChatMessageSpec {
+                role: ChatRole::Assistant,
+                content: String::new(),
+                tool_calls: vec![ToolCallSpec {
+                    id: "call_1".into(),
+                    name: "get_weather".into(),
+                    arguments: serde_json::json!({"city": "Tokyo"}),
+                }],
+                tool_call_id: None,
+                name: None,
+            },
+            ChatMessageSpec {
+                role: ChatRole::Tool,
+                content: "{\"temp\":22}".into(),
+                tool_calls: Vec::new(),
+                tool_call_id: Some("call_1".into()),
+                name: Some("get_weather".into()),
+            },
+        ];
+
+        // Qwen3 declared template format.
+        let q3 = ChatTemplate::Qwen3
+            .render_with_tools(&messages, std::slice::from_ref(&tool))
+            .unwrap();
+        assert!(q3.contains("<tools>\n"), "{q3}");
+        assert!(q3.contains("\"get_weather\""), "{q3}");
+        assert!(q3.contains("<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\":\"Tokyo\"}}\n</tool_call>"), "{q3}");
+        assert!(
+            q3.contains(
+                "<|im_start|>user\n<tool_response>\n{\"temp\":22}\n</tool_response><|im_end|>\n"
+            ),
+            "{q3}"
+        );
+
+        // Qwen3.5 declared template format.
+        let q35 = ChatTemplate::Qwen35
+            .render_with_tools(&messages, std::slice::from_ref(&tool))
+            .unwrap();
+        assert!(
+            q35.contains(
+                "<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n</function>"
+            ),
+            "{q35}"
+        );
+        assert!(
+            q35.contains("<tool_response>\n{\"temp\":22}\n</tool_response>"),
+            "{q35}"
+        );
+
+        // Gemma 3 declares no tool syntax and MUST refuse explicitly.
+        let err = ChatTemplate::Gemma3
+            .render_with_tools(&[spec(ChatRole::User, "hi")], std::slice::from_ref(&tool))
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidRequest);
+        assert!(err.message().contains("gemma3-turns"), "{err}");
+
+        // Parse both Qwen3 JSON and Qwen3.5 XML tool-call outputs.
+        let p_q3 = parse_tool_calls(
+            "Let me check.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>",
+            "call",
+            "abc",
+        );
+        assert_eq!(p_q3.text, "Let me check.");
+        assert_eq!(p_q3.tool_calls.len(), 1);
+        assert_eq!(p_q3.tool_calls[0].id, "call_abc_1");
+        assert_eq!(p_q3.tool_calls[0].name, "get_weather");
+        assert_eq!(
+            p_q3.tool_calls[0].arguments,
+            serde_json::json!({"city": "Paris"})
+        );
+
+        let p_q35 = parse_tool_calls(
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>",
+            "toolu",
+            "xyz",
+        );
+        assert!(p_q35.text.is_empty());
+        assert_eq!(p_q35.tool_calls.len(), 1);
+        assert_eq!(p_q35.tool_calls[0].id, "toolu_xyz_1");
+        assert_eq!(p_q35.tool_calls[0].name, "get_weather");
+        assert_eq!(
+            p_q35.tool_calls[0].arguments,
+            serde_json::json!({"city": "Tokyo", "days": 3})
+        );
     }
 }

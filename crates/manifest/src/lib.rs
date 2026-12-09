@@ -60,4 +60,6 @@ pub const BACKEND_ABI_VERSION: u32 = 1;
 /// BatchMemberError / BatchDone carry concurrent decode batches (ADR-014
 /// item 1) with per-member Cancel and independent UTF-8/stop/timing. Plans
 /// recorded against older versions are PLAN_STALE.
-pub const WORKER_PROTOCOL_VERSION: u16 = 9;
+/// v10: Generate and BatchMemberSpec carry optional `response_format` for
+/// token-level structured JSON / JSON-Schema enforcement (ADR-014 item 8).
+pub const WORKER_PROTOCOL_VERSION: u16 = 10;

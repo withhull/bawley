@@ -1132,6 +1132,7 @@ fn run(
             sampling: chine_backend::SamplingPolicy::default(),
             ignore_eos: false,
             keep_alive: None,
+            response_format: None,
         },
     )?;
 
@@ -1351,7 +1352,7 @@ fn serve(
             "token file: {} (Authorization: Bearer <token>)",
             token_file.display()
         );
-        println!("routes: GET /healthz, GET /v1/models, POST /v1/chat/completions, GET /control/status, POST /control/cancel, GET /control/bench/latest");
+        println!("routes: GET /healthz, GET /v1/models, POST /v1/chat/completions, POST /v1/messages, GET /control/status, POST /control/cancel, GET /control/bench/latest");
         println!(
             "engine: {} ({}) | test-engine accepted: {}",
             identity.engine,
@@ -1625,6 +1626,7 @@ fn stats(
             sampling: chine_backend::SamplingPolicy::default(),
             ignore_eos: false,
             keep_alive: None,
+            response_format: None,
         },
     )?;
     let committed;

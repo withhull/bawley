@@ -1806,6 +1806,7 @@ fn serve_concurrent_batch_with_cancel_and_crash_injection() {
                     sampling: SamplingPolicy::greedy(),
                     ignore_eos: true,
                     keep_alive: None,
+                    response_format: None,
                 },
             )
             .unwrap()
@@ -1861,6 +1862,7 @@ fn serve_concurrent_batch_with_cancel_and_crash_injection() {
                     sampling: SamplingPolicy::greedy(),
                     ignore_eos: true,
                     keep_alive: None,
+                    response_format: None,
                 },
             )
             .unwrap()

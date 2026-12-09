@@ -17,6 +17,7 @@ use chine_manifest::error::{ChineError, ErrorCode, Result};
 use chine_manifest::plan::ExecutionPlan;
 use chine_manifest::records::EngineIdentity;
 
+pub mod grammar;
 pub mod output;
 pub mod sampling;
 
@@ -162,6 +163,41 @@ pub struct GenerateRequest {
     /// `max_output_tokens` unless a stop sequence or cancellation ends it.
     /// Never set from the API.
     pub ignore_eos: bool,
+    /// Structured-output constraint (ADR-014 item 8). When set to `JsonObject`
+    /// or `JsonSchema`, backends must enforce the constraint over token logits
+    /// during decoding (never silently dropping it).
+    pub response_format: Option<ResponseFormat>,
+}
+
+fn default_strict_true() -> bool {
+    true
+}
+
+/// Structured-output constraint carried by a generation request (ADR-014 item 8).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ResponseFormat {
+    /// Unconstrained plain text (default).
+    Text,
+    /// Any valid RFC 8259 JSON object `{ ... }`.
+    JsonObject,
+    /// A JSON value conforming to the declared JSON Schema.
+    JsonSchema {
+        name: String,
+        schema: serde_json::Value,
+        #[serde(default = "default_strict_true")]
+        strict: bool,
+    },
+}
+
+impl ResponseFormat {
+    pub fn is_constrained(&self) -> bool {
+        !matches!(self, ResponseFormat::Text)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        grammar::JsonConstraint::validate(self)
+    }
 }
 
 /// Typed sampler settings carried by a generation request (ADR-005).

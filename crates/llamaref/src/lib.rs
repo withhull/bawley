@@ -989,6 +989,16 @@ impl InferenceBackend for LlamaRef {
 
     fn generate(&mut self, req: &GenerateRequest, ctl: &mut GenControl<'_>) -> Result<GenOutcome> {
         req.sampling.validate()?;
+        if let Some(fmt) = req.response_format.as_ref() {
+            fmt.validate()?;
+            if fmt.is_constrained() {
+                return Err(ChineError::new(
+                    ErrorCode::Unavailable,
+                    "structured JSON/schema enforcement is implemented on ChineCore; the llama.cpp reference backend never drops response_format silently",
+                )
+                .with_action("Run with --engine chinecore for response_format json_object/json_schema."));
+            }
+        }
         let prompt_len = req.prompt_tokens.len() as u64;
         if prompt_len == 0 {
             return Err(ChineError::new(
@@ -1552,6 +1562,7 @@ mod tests {
             seed: 0,
             sampling: chine_backend::SamplingPolicy::default(),
             ignore_eos: false,
+            response_format: None,
         };
         let outcome = backend.generate(&req, &mut ctl).unwrap();
         assert_eq!(outcome.finish_reason, FinishReason::Length);

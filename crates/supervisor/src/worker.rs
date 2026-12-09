@@ -222,6 +222,7 @@ impl IsolatedWorker {
             seed: spec.seed,
             sampling: spec.sampling,
             ignore_eos: spec.ignore_eos,
+            response_format: spec.response_format,
         }
         .write_to(&mut self.stream)?;
 
@@ -375,6 +376,7 @@ impl IsolatedWorker {
                 seed: m.spec.seed,
                 sampling: m.spec.sampling,
                 ignore_eos: m.spec.ignore_eos,
+                response_format: m.spec.response_format.clone(),
             })
             .collect();
         let id_to_idx: HashMap<String, usize> = members
@@ -967,6 +969,7 @@ mod tests {
                     seed: 7,
                     sampling: chine_backend::SamplingPolicy::default(),
                     ignore_eos: false,
+                    response_format: None,
                 },
                 &cancel,
                 &pause,
@@ -1009,6 +1012,7 @@ mod tests {
                     seed: 7,
                     sampling: chine_backend::SamplingPolicy::default(),
                     ignore_eos: false,
+                    response_format: None,
                 },
                 &cancel,
                 &pause,
@@ -1077,6 +1081,7 @@ mod tests {
                     seed: 7,
                     sampling: chine_backend::SamplingPolicy::default(),
                     ignore_eos: false,
+                    response_format: None,
                 },
                 &cancel,
                 &pause,
@@ -1163,6 +1168,7 @@ mod tests {
                         seed: 0,
                         sampling: chine_backend::SamplingPolicy::default(),
                         ignore_eos: false,
+                        response_format: None,
                     },
                     &cancel,
                     &pause,

@@ -160,6 +160,16 @@ impl ReferenceTestEngine {
         // a distribution: a requested sampling transform cannot be honored
         // and is refused rather than ignored (greedy requests still work).
         req.sampling.validate()?;
+        if let Some(fmt) = req.response_format.as_ref() {
+            fmt.validate()?;
+            if fmt.is_constrained() {
+                return Err(ChineError::new(
+                    ErrorCode::Unavailable,
+                    "structured JSON/schema enforcement cannot be honored: the reference test engine produces synthetic tokens, not constrained logits",
+                )
+                .with_action("Use a real backend (for example --engine chinecore) for response_format json_object/json_schema."));
+            }
+        }
         if !req.sampling.is_greedy() {
             return Err(ChineError::new(
                 ErrorCode::Unavailable,
@@ -414,6 +424,7 @@ mod tests {
             seed: 7,
             sampling: chine_backend::SamplingPolicy::default(),
             ignore_eos: false,
+            response_format: None,
         }
     }
 

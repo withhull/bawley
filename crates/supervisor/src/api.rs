@@ -17,10 +17,13 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use chine_backend::ResponseFormat;
 use chine_manifest::error::{ChineError, ErrorCode};
 use chine_manifest::ids::{now_unix_ms, secure_random_hex};
 
-use crate::bundle::{ChatMessageSpec, ChatRole, RequestMode, RequestSpec};
+use crate::bundle::{
+    parse_tool_calls, ChatMessageSpec, ChatRole, RequestMode, RequestSpec, ToolCallSpec, ToolSpec,
+};
 use crate::runtime::{RunEvent, Runtime};
 
 pub const DEFAULT_PORT: u16 = 8378;
@@ -31,10 +34,104 @@ const MAX_CONNECTIONS: usize = 16;
 // ---- request schemas (strict: unknown fields are rejected explicitly) ----
 
 #[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum OpenAiContent {
+    Text(String),
+    Parts(Vec<OpenAiContentPart>),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenAiContentPart {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenAiToolCallFunction {
+    pub name: String,
+    pub arguments: serde_json::Value,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenAiToolCall {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub function: OpenAiToolCallFunction,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenAiFunctionDef {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub parameters: Option<serde_json::Value>,
+    #[serde(default)]
+    pub strict: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenAiTool {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub function: OpenAiFunctionDef,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum OpenAiStop {
+    One(String),
+    Many(Vec<String>),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenAiJsonSchemaPayload {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub schema: serde_json::Value,
+    #[serde(default)]
+    pub strict: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenAiResponseFormat {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub json_schema: Option<OpenAiJsonSchemaPayload>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenAiStreamOptions {
+    #[serde(default)]
+    pub include_usage: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChatMessage {
     pub role: String,
-    pub content: String,
+    #[serde(default)]
+    pub content: Option<OpenAiContent>,
+    #[serde(default)]
+    pub tool_calls: Option<Vec<OpenAiToolCall>>,
+    #[serde(default)]
+    pub tool_call_id: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -45,15 +142,25 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     pub stream: bool,
     #[serde(default)]
+    pub stream_options: Option<OpenAiStreamOptions>,
+    #[serde(default)]
     pub max_tokens: Option<u64>,
+    #[serde(default)]
+    pub max_completion_tokens: Option<u64>,
     #[serde(default)]
     pub temperature: Option<f64>,
     #[serde(default)]
     pub top_p: Option<f64>,
     #[serde(default)]
-    pub stop: Option<Vec<String>>,
+    pub stop: Option<OpenAiStop>,
     #[serde(default)]
     pub seed: Option<u64>,
+    #[serde(default)]
+    pub tools: Option<Vec<OpenAiTool>>,
+    #[serde(default)]
+    pub tool_choice: Option<serde_json::Value>,
+    #[serde(default)]
+    pub response_format: Option<OpenAiResponseFormat>,
     /// Ollama-style keep-alive for the serving model from this request on:
     /// a duration (`"5m"`), seconds, `0` (unload right after) or negative /
     /// `"forever"` (keep loaded). Extension field (ADR-012 step 4).
@@ -62,6 +169,281 @@ pub struct ChatCompletionRequest {
     /// LM Studio-style idle TTL in seconds (an alias of `keep_alive`).
     #[serde(default)]
     pub ttl: Option<serde_json::Value>,
+}
+
+// ---- Anthropic /v1/messages request schemas (Claude Code / Anthropic SDK) ----
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum AnthropicSystem {
+    Text(String),
+    Blocks(Vec<AnthropicTextBlock>),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AnthropicTextBlock {
+    #[serde(rename = "type")]
+    kind: String,
+    text: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    cache_control: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum AnthropicMessageContent {
+    Text(String),
+    Blocks(Vec<AnthropicContentBlock>),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum AnthropicContentBlock {
+    Text {
+        text: String,
+        #[serde(default)]
+        #[allow(dead_code)]
+        cache_control: Option<serde_json::Value>,
+    },
+    ToolUse {
+        id: String,
+        name: String,
+        input: serde_json::Value,
+        #[serde(default)]
+        #[allow(dead_code)]
+        cache_control: Option<serde_json::Value>,
+    },
+    ToolResult {
+        tool_use_id: String,
+        #[serde(default)]
+        content: Option<AnthropicToolResultContent>,
+        #[serde(default)]
+        #[allow(dead_code)]
+        is_error: Option<bool>,
+        #[serde(default)]
+        #[allow(dead_code)]
+        cache_control: Option<serde_json::Value>,
+    },
+    Thinking {
+        #[allow(dead_code)]
+        thinking: String,
+        #[serde(default)]
+        #[allow(dead_code)]
+        signature: Option<String>,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum AnthropicToolResultContent {
+    Text(String),
+    Blocks(Vec<AnthropicTextBlock>),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AnthropicMessage {
+    role: String,
+    content: AnthropicMessageContent,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AnthropicTool {
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    input_schema: serde_json::Value,
+    #[serde(default)]
+    #[allow(dead_code)]
+    cache_control: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AnthropicMessagesRequest {
+    model: String,
+    max_tokens: u64,
+    messages: Vec<AnthropicMessage>,
+    #[serde(default)]
+    system: Option<AnthropicSystem>,
+    #[serde(default)]
+    tools: Option<Vec<AnthropicTool>>,
+    #[serde(default)]
+    tool_choice: Option<serde_json::Value>,
+    #[serde(default)]
+    stop_sequences: Option<Vec<String>>,
+    #[serde(default)]
+    temperature: Option<f64>,
+    #[serde(default)]
+    top_p: Option<f64>,
+    #[serde(default)]
+    stream: bool,
+    #[serde(default)]
+    #[allow(dead_code)]
+    metadata: Option<serde_json::Value>,
+    #[serde(default)]
+    keep_alive: Option<serde_json::Value>,
+    #[serde(default)]
+    ttl: Option<serde_json::Value>,
+}
+
+fn parse_openai_content(content: Option<&OpenAiContent>) -> Result<String, ChineError> {
+    match content {
+        None => Ok(String::new()),
+        Some(OpenAiContent::Text(s)) => Ok(s.clone()),
+        Some(OpenAiContent::Parts(parts)) => {
+            let mut out = String::new();
+            for p in parts {
+                if p.kind != "text" {
+                    return Err(ChineError::new(
+                        ErrorCode::InvalidRequest,
+                        format!(
+                            "content part type {:?} is not supported; only \"text\" parts are accepted",
+                            p.kind
+                        ),
+                    ));
+                }
+                if let Some(t) = &p.text {
+                    out.push_str(t);
+                }
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn parse_openai_response_format(
+    fmt: Option<&OpenAiResponseFormat>,
+) -> Result<Option<ResponseFormat>, ChineError> {
+    let Some(fmt) = fmt else {
+        return Ok(None);
+    };
+    let parsed = match fmt.kind.as_str() {
+        "text" => {
+            if fmt.json_schema.is_some() {
+                return Err(ChineError::new(
+                    ErrorCode::InvalidRequest,
+                    "response_format type \"text\" does not accept json_schema",
+                ));
+            }
+            ResponseFormat::Text
+        }
+        "json_object" => {
+            if fmt.json_schema.is_some() {
+                return Err(ChineError::new(
+                    ErrorCode::InvalidRequest,
+                    "response_format type \"json_object\" does not accept json_schema",
+                ));
+            }
+            ResponseFormat::JsonObject
+        }
+        "json_schema" => {
+            let Some(js) = fmt.json_schema.as_ref() else {
+                return Err(ChineError::new(
+                    ErrorCode::InvalidRequest,
+                    "response_format type \"json_schema\" requires a json_schema object",
+                ));
+            };
+            ResponseFormat::JsonSchema {
+                name: js.name.clone(),
+                schema: js.schema.clone(),
+                strict: js.strict.unwrap_or(true),
+            }
+        }
+        other => {
+            return Err(ChineError::new(
+                ErrorCode::InvalidRequest,
+                format!(
+                    "response_format type {other:?} is not supported; use \"text\", \"json_object\", or \"json_schema\""
+                ),
+            ));
+        }
+    };
+    parsed.validate()?;
+    Ok(Some(parsed))
+}
+
+fn resolve_openai_tools(
+    tools: Option<&[OpenAiTool]>,
+    tool_choice: Option<&serde_json::Value>,
+) -> Result<Vec<ToolSpec>, ChineError> {
+    let mut specs = Vec::new();
+    if let Some(list) = tools {
+        for t in list {
+            if t.kind != "function" {
+                return Err(ChineError::new(
+                    ErrorCode::InvalidRequest,
+                    format!("tool type {:?} is not supported; use \"function\"", t.kind),
+                ));
+            }
+            if t.function.name.trim().is_empty() {
+                return Err(ChineError::new(
+                    ErrorCode::InvalidRequest,
+                    "tool function.name must be non-empty",
+                ));
+            }
+            specs.push(ToolSpec {
+                name: t.function.name.clone(),
+                description: t.function.description.clone(),
+                parameters: t
+                    .function
+                    .parameters
+                    .clone()
+                    .unwrap_or_else(|| serde_json::json!({"type": "object", "properties": {}})),
+            });
+        }
+    }
+    if let Some(tc) = tool_choice {
+        match tc {
+            serde_json::Value::String(s) => match s.as_str() {
+                "none" => {
+                    specs.clear();
+                }
+                "auto" | "required" => {}
+                other => {
+                    return Err(ChineError::new(
+                        ErrorCode::InvalidRequest,
+                        format!(
+                            "tool_choice {other:?} is not supported; use \"auto\", \"none\", \"required\", or {{\"type\":\"function\",\"function\":{{\"name\":...}}}}"
+                        ),
+                    ));
+                }
+            },
+            serde_json::Value::Object(obj) => {
+                let kind = obj.get("type").and_then(|v| v.as_str());
+                let name = obj
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(|v| v.as_str());
+                if kind != Some("function") || name.is_none() {
+                    return Err(ChineError::new(
+                        ErrorCode::InvalidRequest,
+                        "object tool_choice must be {\"type\":\"function\",\"function\":{\"name\":\"...\"}}",
+                    ));
+                }
+                let wanted = name.unwrap();
+                let filtered: Vec<ToolSpec> =
+                    specs.into_iter().filter(|t| t.name == wanted).collect();
+                if filtered.is_empty() {
+                    return Err(ChineError::new(
+                        ErrorCode::InvalidRequest,
+                        format!("tool_choice names unknown tool {wanted:?}"),
+                    ));
+                }
+                specs = filtered;
+            }
+            _ => {
+                return Err(ChineError::new(
+                    ErrorCode::InvalidRequest,
+                    "tool_choice must be a string or function selector object",
+                ));
+            }
+        }
+    }
+    Ok(specs)
 }
 
 /// The request's keep-alive (`keep_alive` or `ttl`, never both).
@@ -107,14 +489,28 @@ fn validate_chat_request(req: &ChatCompletionRequest) -> Result<(), ChineError> 
     }
     for m in &req.messages {
         match m.role.as_str() {
-            "system" | "user" | "assistant" => {}
+            "system" | "user" | "assistant" | "tool" => {}
             other => {
                 return Err(ChineError::new(
                     ErrorCode::InvalidRequest,
                     format!(
-                        "role {other:?} is not supported; supported roles: system, user, assistant"
+                        "role {other:?} is not supported; supported roles: system, user, assistant, tool"
                     ),
                 ))
+            }
+        }
+        parse_openai_content(m.content.as_ref())?;
+        if let Some(calls) = &m.tool_calls {
+            for tc in calls {
+                if tc.kind != "function" {
+                    return Err(ChineError::new(
+                        ErrorCode::InvalidRequest,
+                        format!(
+                            "tool_call type {:?} is not supported; use \"function\"",
+                            tc.kind
+                        ),
+                    ));
+                }
             }
         }
     }
@@ -135,25 +531,39 @@ fn validate_chat_request(req: &ChatCompletionRequest) -> Result<(), ChineError> 
         }
     }
     if let Some(stop) = &req.stop {
-        if stop.len() > 4 {
+        let stops: Vec<&str> = match stop {
+            OpenAiStop::One(s) => vec![s.as_str()],
+            OpenAiStop::Many(v) => v.iter().map(|s| s.as_str()).collect(),
+        };
+        if stops.len() > 4 {
             return Err(ChineError::new(
                 ErrorCode::InvalidRequest,
                 "at most 4 stop sequences are supported",
             ));
         }
-        if stop.iter().any(|s| s.is_empty()) {
+        if stops.iter().any(|s| s.is_empty()) {
             return Err(ChineError::new(
                 ErrorCode::InvalidRequest,
                 "stop sequences must be non-empty",
             ));
         }
     }
-    if let Some(0) = req.max_tokens {
+    if let (Some(a), Some(b)) = (req.max_tokens, req.max_completion_tokens) {
+        if a != b {
+            return Err(ChineError::new(
+                ErrorCode::InvalidRequest,
+                "set max_tokens or max_completion_tokens, not conflicting values",
+            ));
+        }
+    }
+    if let Some(0) = req.max_tokens.or(req.max_completion_tokens) {
         return Err(ChineError::new(
             ErrorCode::InvalidRequest,
             "max_tokens must be positive",
         ));
     }
+    parse_openai_response_format(req.response_format.as_ref())?;
+    resolve_openai_tools(req.tools.as_deref(), req.tool_choice.as_ref())?;
     Ok(())
 }
 
@@ -479,23 +889,33 @@ fn handle_connection(
         return Ok(());
     }
 
-    // Everything else requires the bearer token.
-    let authorized = request
+    // Everything else requires the local API token via either
+    // `Authorization: Bearer <token>` (OpenAI/control) or `x-api-key: <token>`
+    // (Anthropic / Claude Code).
+    let bearer_ok = request
         .headers
         .get("authorization")
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(|presented| constant_time_eq(presented.as_bytes(), token.as_bytes()))
         .unwrap_or(false);
+    let x_api_key_ok = request
+        .headers
+        .get("x-api-key")
+        .map(|presented| constant_time_eq(presented.as_bytes(), token.as_bytes()))
+        .unwrap_or(false);
+    let authorized = bearer_ok || x_api_key_ok;
     if !authorized {
         let _ = respond_json(
             &mut stream,
             401,
             "Unauthorized",
             &serde_json::json!({
+                "type": "error",
                 "error": {
+                    "type": "authentication_error",
                     "code": "UNAUTHORIZED",
-                    "message": "missing or invalid bearer token",
-                    "action": "Read the token from the control directory api-token file."
+                    "message": "missing or invalid API token",
+                    "action": "Pass Authorization: Bearer <token> or x-api-key: <token> from the control directory api-token file."
                 }
             }),
         );
@@ -510,6 +930,10 @@ fn handle_connection(
         }
         ("POST", "/v1/chat/completions") => {
             handle_chat_completions(runtime, stream, &request.body);
+            Ok(())
+        }
+        ("POST", "/v1/messages") => {
+            handle_anthropic_messages(runtime, stream, &request.body);
             Ok(())
         }
         ("GET", "/control/status") => {
@@ -719,7 +1143,7 @@ fn handle_chat_completions(runtime: Arc<Runtime>, mut stream: TcpStream, body: &
                 format!("request does not match the supported chat-completions subset: {e}"),
             )
             .with_action(
-                "Supported fields: model, messages[{role,content}], stream, max_tokens, temperature, top_p, stop, seed; extensions keep_alive, ttl.",
+                "Supported fields: model, messages, stream, stream_options, max_tokens, max_completion_tokens, temperature, top_p, stop, seed, tools, tool_choice, response_format; extensions keep_alive, ttl.",
             );
             respond_error(&mut stream, &err);
             return;
@@ -731,6 +1155,20 @@ fn handle_chat_completions(runtime: Arc<Runtime>, mut stream: TcpStream, body: &
     }
     let keep_alive = match request_keep_alive(request.keep_alive.as_ref(), request.ttl.as_ref()) {
         Ok(k) => k,
+        Err(e) => {
+            respond_error(&mut stream, &e);
+            return;
+        }
+    };
+    let tools = match resolve_openai_tools(request.tools.as_deref(), request.tool_choice.as_ref()) {
+        Ok(t) => t,
+        Err(e) => {
+            respond_error(&mut stream, &e);
+            return;
+        }
+    };
+    let response_format = match parse_openai_response_format(request.response_format.as_ref()) {
+        Ok(rf) => rf,
         Err(e) => {
             respond_error(&mut stream, &e);
             return;
@@ -755,26 +1193,63 @@ fn handle_chat_completions(runtime: Arc<Runtime>, mut stream: TcpStream, body: &
             return;
         }
     };
-    let max_tokens = request.max_tokens.unwrap_or(runtime.default_max_output);
+    let max_tokens = request
+        .max_tokens
+        .or(request.max_completion_tokens)
+        .unwrap_or(runtime.default_max_output);
     let sampling = chine_backend::SamplingPolicy {
         temperature: request.temperature.unwrap_or(0.0) as f32,
         top_p: request.top_p.map(|p| p as f32),
     };
-    let stop = request.stop.clone().unwrap_or_default();
+    let stop = match &request.stop {
+        None => Vec::new(),
+        Some(OpenAiStop::One(s)) => vec![s.clone()],
+        Some(OpenAiStop::Many(v)) => v.clone(),
+    };
     let seed = request.seed.unwrap_or_else(now_unix_ms);
-    let messages: Vec<ChatMessageSpec> = request
-        .messages
-        .iter()
-        .map(|m| ChatMessageSpec {
+    let mut messages: Vec<ChatMessageSpec> = Vec::with_capacity(request.messages.len());
+    for m in &request.messages {
+        let content = match parse_openai_content(m.content.as_ref()) {
+            Ok(c) => c,
+            Err(e) => {
+                respond_error(&mut stream, &e);
+                return;
+            }
+        };
+        let tool_calls = m
+            .tool_calls
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .enumerate()
+            .map(|(idx, tc)| {
+                let args = match &tc.function.arguments {
+                    serde_json::Value::String(s) => serde_json::from_str(s)
+                        .unwrap_or_else(|_| serde_json::Value::String(s.clone())),
+                    other => other.clone(),
+                };
+                ToolCallSpec {
+                    id: tc.id.clone().unwrap_or_else(|| format!("call_hist_{idx}")),
+                    name: tc.function.name.clone(),
+                    arguments: args,
+                }
+            })
+            .collect();
+        messages.push(ChatMessageSpec {
             role: ChatRole::parse(&m.role).expect("validated role"),
-            content: m.content.clone(),
-        })
-        .collect();
+            content,
+            tool_calls,
+            tool_call_id: m.tool_call_id.clone(),
+            name: m.name.clone(),
+        });
+    }
     let spec = {
         let bundle_guard = bundle.lock().expect("bundle lock");
-        match RequestSpec::chat(
+        match RequestSpec::chat_with_options(
             &bundle_guard,
             messages,
+            &tools,
+            response_format,
             max_tokens,
             stop,
             seed,
@@ -835,6 +1310,7 @@ fn handle_chat_completions(runtime: Arc<Runtime>, mut stream: TcpStream, body: &
             sampling: spec.sampling,
             ignore_eos: false,
             keep_alive,
+            response_format: spec.response_format.clone(),
         },
     ) {
         Ok(r) => r,
@@ -930,6 +1406,48 @@ fn collect_json(
                     .cloned()
                     .unwrap_or_else(|| runtime.declared_identity());
                 let prompt_tokens = meta.spec.prompt_tokens.len() as u64;
+                let (message_obj, finish_reason) = if meta.spec.tools_enabled {
+                    let parsed = parse_tool_calls(&text, "call", &run.request_id[4..]);
+                    if !parsed.tool_calls.is_empty() {
+                        let tc_json: Vec<serde_json::Value> = parsed
+                            .tool_calls
+                            .iter()
+                            .map(|tc| {
+                                serde_json::json!({
+                                    "id": tc.id,
+                                    "type": "function",
+                                    "function": {
+                                        "name": tc.name,
+                                        "arguments": tc.arguments.to_string(),
+                                    }
+                                })
+                            })
+                            .collect();
+                        let content_val = if parsed.text.is_empty() {
+                            serde_json::Value::Null
+                        } else {
+                            serde_json::Value::String(parsed.text)
+                        };
+                        (
+                            serde_json::json!({
+                                "role": "assistant",
+                                "content": content_val,
+                                "tool_calls": tc_json,
+                            }),
+                            serde_json::json!("tool_calls"),
+                        )
+                    } else {
+                        (
+                            serde_json::json!({"role": "assistant", "content": text}),
+                            normalize_finish(&reason),
+                        )
+                    }
+                } else {
+                    (
+                        serde_json::json!({"role": "assistant", "content": text}),
+                        normalize_finish(&reason),
+                    )
+                };
                 let body = serde_json::json!({
                     "id": meta.completion_id,
                     "object": "chat.completion",
@@ -937,8 +1455,8 @@ fn collect_json(
                     "model": meta.model,
                     "choices": [{
                         "index": 0,
-                        "message": {"role": "assistant", "content": text},
-                        "finish_reason": normalize_finish(&reason),
+                        "message": message_obj,
+                        "finish_reason": finish_reason,
                     }],
                     "usage": {
                         // Actual tokenized prompt; visible-token completion
@@ -1006,6 +1524,49 @@ fn stream_sse(
     // once, at the first content chunk.
     let mut identity: Option<chine_manifest::records::EngineIdentity> = None;
     let mut role_sent = false;
+    // When tools are enabled, buffer at most `<tool_call>` lookahead (10 bytes)
+    // until `<tool_call>` appears, then hold the remainder so raw XML tags
+    // never leak as text deltas and structured `delta.tool_calls` are emitted.
+    let mut tool_pending = String::new();
+    let mut buffering_tools = false;
+    let emit_text_chunk = |stream: &mut TcpStream,
+                           identity: &mut Option<chine_manifest::records::EngineIdentity>,
+                           role_sent: &mut bool,
+                           piece: &str|
+     -> bool {
+        if piece.is_empty() {
+            return true;
+        }
+        let id = identity.get_or_insert_with(|| {
+            run.identity
+                .get()
+                .cloned()
+                .unwrap_or_else(|| runtime.declared_identity())
+        });
+        let chunk = serde_json::json!({
+            "id": meta.completion_id,
+            "object": "chat.completion.chunk",
+            "created": meta.created,
+            "model": meta.model,
+            "choices": [{
+                "index": 0,
+                "delta": if !*role_sent {
+                    *role_sent = true;
+                    serde_json::json!({"role": "assistant", "content": piece})
+                } else {
+                    serde_json::json!({"content": piece})
+                },
+                "finish_reason": serde_json::Value::Null,
+            }],
+            "chine": {
+                "request_id": run.request_id,
+                "backend": id.engine,
+                "synthetic_output": chine_backend::is_synthetic_engine(&id.engine),
+            },
+        });
+        write_sse(stream, &chunk.to_string()).is_ok()
+    };
+
     loop {
         match run.events.recv() {
             Ok(RunEvent::State(_state)) => {
@@ -1015,46 +1576,38 @@ fn stream_sse(
             }
             Ok(RunEvent::Token { index: _, text }) => {
                 if first {
-                    // First content chunk also carries the role delta.
                     let _ = first;
                     first = false;
                 }
-                // Read the resolved identity from the run-scoped snapshot
-                // once (it is published after the load, before any token).
-                // Querying the worker here would deadlock against the
-                // generation lock once the event channel fills (Gate B
-                // review finding 1).
-                let identity = identity.get_or_insert_with(|| {
-                    run.identity
-                        .get()
-                        .cloned()
-                        .unwrap_or_else(|| runtime.declared_identity())
-                });
-                let chunk = serde_json::json!({
-                    "id": meta.completion_id,
-                    "object": "chat.completion.chunk",
-                    "created": meta.created,
-                    "model": meta.model,
-                    "choices": [{
-                        "index": 0,
-                        "delta": if !role_sent {
-                            role_sent = true;
-                            serde_json::json!({"role": "assistant", "content": text})
-                        } else {
-                            serde_json::json!({"content": text})
-                        },
-                        "finish_reason": serde_json::Value::Null,
-                    }],
-                    "chine": {
-                        "request_id": run.request_id,
-                        "backend": identity.engine,
-                        "synthetic_output": chine_backend::is_synthetic_engine(&identity.engine),
-                    },
-                });
-                if write_sse(stream, &chunk.to_string()).is_err() {
-                    // Client disconnected: prompt cancellation, never fake it.
-                    run.request_cancel();
-                    return;
+                if !meta.spec.tools_enabled {
+                    if !emit_text_chunk(stream, &mut identity, &mut role_sent, &text) {
+                        run.request_cancel();
+                        return;
+                    }
+                } else if buffering_tools {
+                    tool_pending.push_str(&text);
+                } else {
+                    tool_pending.push_str(&text);
+                    if let Some(pos) = tool_pending.find("<tool_call>") {
+                        let safe = tool_pending[..pos].to_string();
+                        tool_pending = tool_pending[pos..].to_string();
+                        buffering_tools = true;
+                        if !emit_text_chunk(stream, &mut identity, &mut role_sent, &safe) {
+                            run.request_cancel();
+                            return;
+                        }
+                    } else {
+                        let keep_tail = safe_tool_tag_prefix_len(&tool_pending);
+                        let flush_len = tool_pending.len() - keep_tail;
+                        if flush_len > 0 {
+                            let safe = tool_pending[..flush_len].to_string();
+                            tool_pending = tool_pending[flush_len..].to_string();
+                            if !emit_text_chunk(stream, &mut identity, &mut role_sent, &safe) {
+                                run.request_cancel();
+                                return;
+                            }
+                        }
+                    }
                 }
             }
             Ok(RunEvent::Done {
@@ -1063,6 +1616,46 @@ fn stream_sse(
                 generated,
                 timing: _,
             }) => {
+                let mut final_finish = normalize_finish(&reason);
+                if meta.spec.tools_enabled && !tool_pending.is_empty() {
+                    let parsed = parse_tool_calls(&tool_pending, "call", &run.request_id[4..]);
+                    if !parsed.text.is_empty() {
+                        let _ =
+                            emit_text_chunk(stream, &mut identity, &mut role_sent, &parsed.text);
+                    }
+                    if !parsed.tool_calls.is_empty() {
+                        final_finish = serde_json::json!("tool_calls");
+                        for (idx, tc) in parsed.tool_calls.iter().enumerate() {
+                            let mut delta = serde_json::json!({
+                                "tool_calls": [{
+                                    "index": idx,
+                                    "id": tc.id,
+                                    "type": "function",
+                                    "function": {
+                                        "name": tc.name,
+                                        "arguments": tc.arguments.to_string(),
+                                    }
+                                }]
+                            });
+                            if !role_sent {
+                                role_sent = true;
+                                delta["role"] = serde_json::json!("assistant");
+                            }
+                            let tc_chunk = serde_json::json!({
+                                "id": meta.completion_id,
+                                "object": "chat.completion.chunk",
+                                "created": meta.created,
+                                "model": meta.model,
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": delta,
+                                    "finish_reason": serde_json::Value::Null,
+                                }],
+                            });
+                            let _ = write_sse(stream, &tc_chunk.to_string());
+                        }
+                    }
+                }
                 let prompt_tokens = meta.spec.prompt_tokens.len() as u64;
                 let chunk = serde_json::json!({
                     "id": meta.completion_id,
@@ -1072,7 +1665,7 @@ fn stream_sse(
                     "choices": [{
                         "index": 0,
                         "delta": {},
-                        "finish_reason": normalize_finish(&reason),
+                        "finish_reason": final_finish,
                     }],
                     "usage": {
                         "prompt_tokens": prompt_tokens,
@@ -1123,6 +1716,729 @@ fn write_sse(stream: &mut TcpStream, json: &str) -> std::io::Result<()> {
     stream.write_all(json.as_bytes())?;
     stream.write_all(b"\n\n")?;
     stream.flush()
+}
+
+fn write_named_sse(stream: &mut TcpStream, event: &str, json: &str) -> std::io::Result<()> {
+    stream.write_all(b"event: ")?;
+    stream.write_all(event.as_bytes())?;
+    stream.write_all(b"\ndata: ")?;
+    stream.write_all(json.as_bytes())?;
+    stream.write_all(b"\n\n")?;
+    stream.flush()
+}
+
+/// Longest suffix of `s` that is a non-empty strict prefix of `<tool_call>`.
+fn safe_tool_tag_prefix_len(s: &str) -> usize {
+    const TAG: &[u8] = b"<tool_call>";
+    let bytes = s.as_bytes();
+    let max = bytes.len().min(TAG.len() - 1);
+    for len in (1..=max).rev() {
+        if bytes.ends_with(&TAG[..len]) {
+            return len;
+        }
+    }
+    0
+}
+
+// ---- Anthropic /v1/messages handler (Claude Code & Anthropic SDKs) ----
+
+fn respond_anthropic_error(stream: &mut TcpStream, err: &ChineError) {
+    let (status, err_type) = match err.code() {
+        ErrorCode::InvalidRequest => (400, "invalid_request_error"),
+        ErrorCode::QueueFull => (429, "rate_limit_error"),
+        ErrorCode::Cancelled => (499, "invalid_request_error"),
+        ErrorCode::UnsupportedArchitecture
+        | ErrorCode::UnsupportedQuantization
+        | ErrorCode::ContextExceedsBudget => (422, "invalid_request_error"),
+        ErrorCode::MemoryPressurePause => (529, "overloaded_error"),
+        _ => (500, "api_error"),
+    };
+    let body = serde_json::json!({
+        "type": "error",
+        "error": {
+            "type": err_type,
+            "code": err.code().as_str(),
+            "message": err.message(),
+            "action": err.action(),
+        }
+    });
+    let _ = respond_json(stream, status, "error", &body);
+}
+
+fn parse_anthropic_messages(
+    req: &AnthropicMessagesRequest,
+) -> Result<(Vec<ChatMessageSpec>, Vec<ToolSpec>), ChineError> {
+    if req.max_tokens == 0 {
+        return Err(ChineError::new(
+            ErrorCode::InvalidRequest,
+            "max_tokens must be positive",
+        ));
+    }
+    if req.messages.is_empty() {
+        return Err(ChineError::new(
+            ErrorCode::InvalidRequest,
+            "messages must contain at least one message",
+        ));
+    }
+    if let Some(t) = req.temperature {
+        if !(0.0..=2.0).contains(&t) {
+            return Err(ChineError::new(
+                ErrorCode::InvalidRequest,
+                "temperature must be within 0.0..=2.0",
+            ));
+        }
+    }
+    if let Some(p) = req.top_p {
+        if !(0.0..=1.0).contains(&p) {
+            return Err(ChineError::new(
+                ErrorCode::InvalidRequest,
+                "top_p must be within 0.0..=1.0",
+            ));
+        }
+    }
+    if let Some(stops) = &req.stop_sequences {
+        if stops.len() > 4 {
+            return Err(ChineError::new(
+                ErrorCode::InvalidRequest,
+                "at most 4 stop_sequences are supported",
+            ));
+        }
+        if stops.iter().any(|s| s.is_empty()) {
+            return Err(ChineError::new(
+                ErrorCode::InvalidRequest,
+                "stop_sequences must be non-empty",
+            ));
+        }
+    }
+
+    let mut messages = Vec::new();
+    if let Some(sys) = &req.system {
+        let sys_text = match sys {
+            AnthropicSystem::Text(s) => s.clone(),
+            AnthropicSystem::Blocks(blocks) => {
+                let mut joined = String::new();
+                for b in blocks {
+                    if b.kind != "text" {
+                        return Err(ChineError::new(
+                            ErrorCode::InvalidRequest,
+                            format!(
+                                "system block type {:?} is not supported; only \"text\" is accepted",
+                                b.kind
+                            ),
+                        ));
+                    }
+                    if !joined.is_empty() && !b.text.is_empty() {
+                        joined.push('\n');
+                    }
+                    joined.push_str(&b.text);
+                }
+                joined
+            }
+        };
+        if !sys_text.is_empty() {
+            messages.push(ChatMessageSpec::text(ChatRole::System, sys_text));
+        }
+    }
+
+    for m in &req.messages {
+        let role = match m.role.as_str() {
+            "user" => ChatRole::User,
+            "assistant" => ChatRole::Assistant,
+            other => {
+                return Err(ChineError::new(
+                    ErrorCode::InvalidRequest,
+                    format!("Anthropic message role {other:?} is not supported; use \"user\" or \"assistant\""),
+                ));
+            }
+        };
+        match &m.content {
+            AnthropicMessageContent::Text(s) => {
+                messages.push(ChatMessageSpec::text(role, s.clone()));
+            }
+            AnthropicMessageContent::Blocks(blocks) => {
+                let mut text_parts = Vec::new();
+                let mut tool_calls = Vec::new();
+                let mut tool_results: Vec<(String, String)> = Vec::new();
+                for block in blocks {
+                    match block {
+                        AnthropicContentBlock::Text { text, .. } => {
+                            text_parts.push(text.clone());
+                        }
+                        AnthropicContentBlock::Thinking { .. } => {
+                            // Accepted cleanly when echoed back by Anthropic clients.
+                        }
+                        AnthropicContentBlock::ToolUse {
+                            id, name, input, ..
+                        } => {
+                            tool_calls.push(ToolCallSpec {
+                                id: id.clone(),
+                                name: name.clone(),
+                                arguments: input.clone(),
+                            });
+                        }
+                        AnthropicContentBlock::ToolResult {
+                            tool_use_id,
+                            content,
+                            ..
+                        } => {
+                            let body = match content {
+                                None => String::new(),
+                                Some(AnthropicToolResultContent::Text(s)) => s.clone(),
+                                Some(AnthropicToolResultContent::Blocks(bs)) => bs
+                                    .iter()
+                                    .map(|b| b.text.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join("\n"),
+                            };
+                            tool_results.push((tool_use_id.clone(), body));
+                        }
+                    }
+                }
+                if !tool_results.is_empty() {
+                    for (id, body) in tool_results {
+                        messages.push(ChatMessageSpec {
+                            role: ChatRole::Tool,
+                            content: body,
+                            tool_calls: Vec::new(),
+                            tool_call_id: Some(id),
+                            name: None,
+                        });
+                    }
+                    if !text_parts.is_empty() {
+                        messages.push(ChatMessageSpec::text(ChatRole::User, text_parts.join("\n")));
+                    }
+                } else {
+                    messages.push(ChatMessageSpec {
+                        role,
+                        content: text_parts.join("\n"),
+                        tool_calls,
+                        tool_call_id: None,
+                        name: None,
+                    });
+                }
+            }
+        }
+    }
+
+    let mut tools: Vec<ToolSpec> = req
+        .tools
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(|t| {
+            if t.name.trim().is_empty() {
+                Err(ChineError::new(
+                    ErrorCode::InvalidRequest,
+                    "Anthropic tool name must be non-empty",
+                ))
+            } else {
+                Ok(ToolSpec {
+                    name: t.name.clone(),
+                    description: t.description.clone(),
+                    parameters: t.input_schema.clone(),
+                })
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    if let Some(tc) = &req.tool_choice {
+        let kind = tc.get("type").and_then(|v| v.as_str());
+        match kind {
+            Some("none") => tools.clear(),
+            Some("auto") | Some("any") => {}
+            Some("tool") => {
+                let wanted = tc.get("name").and_then(|v| v.as_str()).ok_or_else(|| {
+                    ChineError::new(
+                        ErrorCode::InvalidRequest,
+                        "tool_choice type \"tool\" requires a tool name",
+                    )
+                })?;
+                let filtered: Vec<ToolSpec> =
+                    tools.into_iter().filter(|t| t.name == wanted).collect();
+                if filtered.is_empty() {
+                    return Err(ChineError::new(
+                        ErrorCode::InvalidRequest,
+                        format!("tool_choice names unknown tool {wanted:?}"),
+                    ));
+                }
+                tools = filtered;
+            }
+            _ => {
+                return Err(ChineError::new(
+                    ErrorCode::InvalidRequest,
+                    "Anthropic tool_choice.type must be \"auto\", \"any\", \"none\", or \"tool\"",
+                ));
+            }
+        }
+    }
+
+    Ok((messages, tools))
+}
+
+fn handle_anthropic_messages(runtime: Arc<Runtime>, mut stream: TcpStream, body: &[u8]) {
+    let request: AnthropicMessagesRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => {
+            let err = ChineError::new(
+                ErrorCode::InvalidRequest,
+                format!("request does not match the supported Anthropic /v1/messages subset: {e}"),
+            )
+            .with_action(
+                "Supported fields: model, max_tokens, messages, system, tools, tool_choice, stop_sequences, temperature, top_p, stream, metadata; extensions keep_alive, ttl.",
+            );
+            respond_anthropic_error(&mut stream, &err);
+            return;
+        }
+    };
+    let (messages, tools) = match parse_anthropic_messages(&request) {
+        Ok(v) => v,
+        Err(e) => {
+            respond_anthropic_error(&mut stream, &e);
+            return;
+        }
+    };
+    let keep_alive = match request_keep_alive(request.keep_alive.as_ref(), request.ttl.as_ref()) {
+        Ok(k) => k,
+        Err(e) => {
+            respond_anthropic_error(&mut stream, &e);
+            return;
+        }
+    };
+
+    let (artifact, adapter) = match runtime.resolve_artifact(&request.model) {
+        Ok(v) => v,
+        Err(e) => {
+            respond_anthropic_error(&mut stream, &e);
+            return;
+        }
+    };
+    let bundle = match runtime.open_bundle(&artifact) {
+        Ok(b) => b,
+        Err(e) => {
+            respond_anthropic_error(&mut stream, &e);
+            return;
+        }
+    };
+    let sampling = chine_backend::SamplingPolicy {
+        temperature: request.temperature.unwrap_or(0.0) as f32,
+        top_p: request.top_p.map(|p| p as f32),
+    };
+    let stop = request.stop_sequences.clone().unwrap_or_default();
+    let seed = now_unix_ms();
+    let spec = {
+        let bundle_guard = bundle.lock().expect("bundle lock");
+        match RequestSpec::chat_with_options(
+            &bundle_guard,
+            messages,
+            &tools,
+            None,
+            request.max_tokens,
+            stop,
+            seed,
+            sampling,
+            request.stream,
+            runtime.default_context,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                respond_anthropic_error(&mut stream, &e);
+                return;
+            }
+        }
+    };
+
+    let plan = match runtime.plan_for(
+        &artifact,
+        &adapter,
+        runtime.default_budget,
+        runtime.default_context,
+        request.max_tokens,
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            respond_anthropic_error(&mut stream, &e);
+            return;
+        }
+    };
+    if let Err(e) = runtime.plan_admitted(&plan) {
+        respond_anthropic_error(&mut stream, &e);
+        return;
+    }
+    if let Err(e) = runtime.admit_engine(&plan) {
+        respond_anthropic_error(&mut stream, &e);
+        return;
+    }
+    let ticket = match runtime.submit() {
+        Ok(t) => t,
+        Err(e) => {
+            respond_anthropic_error(&mut stream, &e);
+            return;
+        }
+    };
+    let artifact_ref = chine_backend::ArtifactRef::from_record(
+        &artifact,
+        &runtime.layout.artifact_payload_path(&artifact.artifact_id),
+    );
+    let run = match runtime.start_run(
+        &ticket,
+        plan.clone(),
+        artifact_ref,
+        crate::runtime::RunRequest {
+            prompt_tokens: spec.prompt_tokens.clone(),
+            max_output_tokens: spec.max_output_tokens,
+            stop: spec.stop.clone(),
+            seed: spec.seed,
+            sampling: spec.sampling,
+            ignore_eos: false,
+            keep_alive,
+            response_format: None,
+        },
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            respond_anthropic_error(&mut stream, &e);
+            return;
+        }
+    };
+
+    let meta = CompletionMeta {
+        completion_id: format!("msg_{}", &run.request_id[4..]),
+        created: now_unix_ms() / 1000,
+        model: request.model.clone(),
+        plan: plan.clone(),
+        spec,
+    };
+
+    if meta.spec.stream {
+        stream_anthropic_sse(&mut stream, &runtime, &run, &meta);
+    } else {
+        collect_anthropic_json(&mut stream, &runtime, &run, &meta);
+    }
+}
+
+fn anthropic_stop_reason(reason: &str, has_tool_use: bool) -> &'static str {
+    if has_tool_use {
+        return "tool_use";
+    }
+    match reason {
+        "length" => "max_tokens",
+        "stop" => "stop_sequence",
+        _ => "end_turn",
+    }
+}
+
+fn collect_anthropic_json(
+    stream: &mut TcpStream,
+    runtime: &Runtime,
+    run: &crate::runtime::ActiveRun,
+    meta: &CompletionMeta,
+) {
+    let mut text = String::new();
+    loop {
+        match run.events.recv() {
+            Ok(RunEvent::Token { text: t, .. }) => text.push_str(&t),
+            Ok(RunEvent::State(_)) => {}
+            Ok(RunEvent::Done {
+                reason,
+                committed,
+                generated,
+                timing: _,
+            }) => {
+                let identity = run
+                    .identity
+                    .get()
+                    .cloned()
+                    .unwrap_or_else(|| runtime.declared_identity());
+                let prompt_tokens = meta.spec.prompt_tokens.len() as u64;
+                let mut content = Vec::new();
+                let mut has_tool_use = false;
+                if meta.spec.tools_enabled {
+                    let parsed = parse_tool_calls(&text, "toolu", &run.request_id[4..]);
+                    if !parsed.text.is_empty() || parsed.tool_calls.is_empty() {
+                        content.push(serde_json::json!({
+                            "type": "text",
+                            "text": parsed.text,
+                        }));
+                    }
+                    for tc in parsed.tool_calls {
+                        has_tool_use = true;
+                        content.push(serde_json::json!({
+                            "type": "tool_use",
+                            "id": tc.id,
+                            "name": tc.name,
+                            "input": tc.arguments,
+                        }));
+                    }
+                } else {
+                    content.push(serde_json::json!({
+                        "type": "text",
+                        "text": text,
+                    }));
+                }
+                let mut body = serde_json::json!({
+                    "id": meta.completion_id,
+                    "type": "message",
+                    "role": "assistant",
+                    "model": meta.model,
+                    "content": content,
+                    "stop_reason": anthropic_stop_reason(&reason, has_tool_use),
+                    "stop_sequence": serde_json::Value::Null,
+                    "usage": {
+                        "input_tokens": prompt_tokens,
+                        "output_tokens": committed,
+                    },
+                    "chine": chine_extension(&identity, meta, run),
+                });
+                body["chine"]["generated_tokens"] = serde_json::json!(generated);
+                let _ = respond_json(stream, 200, "OK", &body);
+                return;
+            }
+            Ok(RunEvent::Error {
+                code,
+                message,
+                action,
+            }) => {
+                let err = ChineError::new(
+                    serde_json::from_value::<ErrorCode>(serde_json::Value::String(code))
+                        .unwrap_or(ErrorCode::WorkerFailed),
+                    message,
+                )
+                .with_action(action);
+                respond_anthropic_error(stream, &err);
+                return;
+            }
+            Err(_) => {
+                let err = ChineError::new(
+                    ErrorCode::WorkerFailed,
+                    "run event stream closed unexpectedly",
+                );
+                respond_anthropic_error(stream, &err);
+                return;
+            }
+        }
+    }
+}
+
+fn stream_anthropic_sse(
+    stream: &mut TcpStream,
+    runtime: &Runtime,
+    run: &crate::runtime::ActiveRun,
+    meta: &CompletionMeta,
+) {
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n";
+    if stream.write_all(head.as_bytes()).is_err() {
+        run.request_cancel();
+        return;
+    }
+    let _ = stream.flush();
+
+    let prompt_tokens = meta.spec.prompt_tokens.len() as u64;
+    let msg_start = serde_json::json!({
+        "type": "message_start",
+        "message": {
+            "id": meta.completion_id,
+            "type": "message",
+            "role": "assistant",
+            "model": meta.model,
+            "content": [],
+            "stop_reason": serde_json::Value::Null,
+            "stop_sequence": serde_json::Value::Null,
+            "usage": {
+                "input_tokens": prompt_tokens,
+                "output_tokens": 0,
+            },
+        }
+    });
+    if write_named_sse(stream, "message_start", &msg_start.to_string()).is_err() {
+        run.request_cancel();
+        return;
+    }
+
+    let mut next_block_index = 0usize;
+    let mut text_block_open: Option<usize> = None;
+    let mut tool_pending = String::new();
+    let mut buffering_tools = false;
+
+    let emit_text_delta = |stream: &mut TcpStream,
+                           next_block_index: &mut usize,
+                           text_block_open: &mut Option<usize>,
+                           piece: &str|
+     -> bool {
+        if piece.is_empty() {
+            return true;
+        }
+        let idx = match *text_block_open {
+            Some(i) => i,
+            None => {
+                let i = *next_block_index;
+                *next_block_index += 1;
+                *text_block_open = Some(i);
+                let start = serde_json::json!({
+                    "type": "content_block_start",
+                    "index": i,
+                    "content_block": {"type": "text", "text": ""},
+                });
+                if write_named_sse(stream, "content_block_start", &start.to_string()).is_err() {
+                    return false;
+                }
+                i
+            }
+        };
+        let delta = serde_json::json!({
+            "type": "content_block_delta",
+            "index": idx,
+            "delta": {"type": "text_delta", "text": piece},
+        });
+        write_named_sse(stream, "content_block_delta", &delta.to_string()).is_ok()
+    };
+
+    loop {
+        match run.events.recv() {
+            Ok(RunEvent::State(_)) => {}
+            Ok(RunEvent::Token { text, .. }) => {
+                if !meta.spec.tools_enabled {
+                    if !emit_text_delta(stream, &mut next_block_index, &mut text_block_open, &text)
+                    {
+                        run.request_cancel();
+                        return;
+                    }
+                } else if buffering_tools {
+                    tool_pending.push_str(&text);
+                } else {
+                    tool_pending.push_str(&text);
+                    if let Some(pos) = tool_pending.find("<tool_call>") {
+                        let safe = tool_pending[..pos].to_string();
+                        tool_pending = tool_pending[pos..].to_string();
+                        buffering_tools = true;
+                        if !emit_text_delta(
+                            stream,
+                            &mut next_block_index,
+                            &mut text_block_open,
+                            &safe,
+                        ) {
+                            run.request_cancel();
+                            return;
+                        }
+                    } else {
+                        let keep_tail = safe_tool_tag_prefix_len(&tool_pending);
+                        let flush_len = tool_pending.len() - keep_tail;
+                        if flush_len > 0 {
+                            let safe = tool_pending[..flush_len].to_string();
+                            tool_pending = tool_pending[flush_len..].to_string();
+                            if !emit_text_delta(
+                                stream,
+                                &mut next_block_index,
+                                &mut text_block_open,
+                                &safe,
+                            ) {
+                                run.request_cancel();
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(RunEvent::Done {
+                reason,
+                committed,
+                generated: _,
+                timing: _,
+            }) => {
+                let mut has_tool_use = false;
+                let mut parsed_calls = Vec::new();
+                if meta.spec.tools_enabled && !tool_pending.is_empty() {
+                    let parsed = parse_tool_calls(&tool_pending, "toolu", &run.request_id[4..]);
+                    if !parsed.text.is_empty() {
+                        let _ = emit_text_delta(
+                            stream,
+                            &mut next_block_index,
+                            &mut text_block_open,
+                            &parsed.text,
+                        );
+                    }
+                    parsed_calls = parsed.tool_calls;
+                }
+                if let Some(idx) = text_block_open.take() {
+                    let stop = serde_json::json!({
+                        "type": "content_block_stop",
+                        "index": idx,
+                    });
+                    let _ = write_named_sse(stream, "content_block_stop", &stop.to_string());
+                }
+                for tc in parsed_calls {
+                    has_tool_use = true;
+                    let idx = next_block_index;
+                    next_block_index += 1;
+                    let start = serde_json::json!({
+                        "type": "content_block_start",
+                        "index": idx,
+                        "content_block": {
+                            "type": "tool_use",
+                            "id": tc.id,
+                            "name": tc.name,
+                            "input": {},
+                        },
+                    });
+                    let _ = write_named_sse(stream, "content_block_start", &start.to_string());
+                    let delta = serde_json::json!({
+                        "type": "content_block_delta",
+                        "index": idx,
+                        "delta": {
+                            "type": "input_json_delta",
+                            "partial_json": tc.arguments.to_string(),
+                        },
+                    });
+                    let _ = write_named_sse(stream, "content_block_delta", &delta.to_string());
+                    let stop = serde_json::json!({
+                        "type": "content_block_stop",
+                        "index": idx,
+                    });
+                    let _ = write_named_sse(stream, "content_block_stop", &stop.to_string());
+                }
+                let msg_delta = serde_json::json!({
+                    "type": "message_delta",
+                    "delta": {
+                        "stop_reason": anthropic_stop_reason(&reason, has_tool_use),
+                        "stop_sequence": serde_json::Value::Null,
+                    },
+                    "usage": {
+                        "output_tokens": committed,
+                    },
+                });
+                let _ = write_named_sse(stream, "message_delta", &msg_delta.to_string());
+                let _ = write_named_sse(
+                    stream,
+                    "message_stop",
+                    &serde_json::json!({"type": "message_stop"}).to_string(),
+                );
+                runtime.logger.info(
+                    "ANTHROPIC_SSE_DONE",
+                    [("request_id".to_string(), serde_json::json!(run.request_id))]
+                        .into_iter()
+                        .collect(),
+                );
+                return;
+            }
+            Ok(RunEvent::Error {
+                code,
+                message,
+                action,
+            }) => {
+                let err = serde_json::json!({
+                    "type": "error",
+                    "error": {
+                        "type": "api_error",
+                        "code": code,
+                        "message": message,
+                        "action": action,
+                    }
+                });
+                let _ = write_named_sse(stream, "error", &err.to_string());
+                return;
+            }
+            Err(_) => return,
+        }
+    }
 }
 
 /// Format the token file path for display; the token value itself is never
@@ -1806,14 +3122,22 @@ mod tests {
             model: "m".into(),
             messages: vec![ChatMessage {
                 role: "user".into(),
-                content: "x".into(),
+                content: Some(OpenAiContent::Text("x".into())),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
             }],
             stream: false,
+            stream_options: None,
             max_tokens: None,
+            max_completion_tokens: None,
             temperature: Some(1.0),
             top_p: None,
             stop: None,
             seed: None,
+            tools: None,
+            tool_choice: None,
+            response_format: None,
             keep_alive: None,
             ttl: None,
         };
@@ -1821,15 +3145,23 @@ mod tests {
         let bad_role = ChatCompletionRequest {
             model: "m".into(),
             messages: vec![ChatMessage {
-                role: "tool".into(),
-                content: "x".into(),
+                role: "narrator".into(),
+                content: Some(OpenAiContent::Text("x".into())),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
             }],
             stream: false,
+            stream_options: None,
             max_tokens: None,
+            max_completion_tokens: None,
             temperature: None,
             top_p: None,
             stop: None,
             seed: None,
+            tools: None,
+            tool_choice: None,
+            response_format: None,
             keep_alive: None,
             ttl: None,
         };
@@ -1838,14 +3170,22 @@ mod tests {
             model: "m".into(),
             messages: vec![ChatMessage {
                 role: "user".into(),
-                content: "x".into(),
+                content: Some(OpenAiContent::Text("x".into())),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
             }],
             stream: false,
+            stream_options: None,
             max_tokens: None,
+            max_completion_tokens: None,
             temperature: Some(3.0),
             top_p: None,
             stop: None,
             seed: None,
+            tools: None,
+            tool_choice: None,
+            response_format: None,
             keep_alive: None,
             ttl: None,
         };
@@ -1854,17 +3194,171 @@ mod tests {
             model: "m".into(),
             messages: vec![ChatMessage {
                 role: "user".into(),
-                content: "x".into(),
+                content: Some(OpenAiContent::Text("x".into())),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
             }],
             stream: false,
+            stream_options: None,
             max_tokens: None,
+            max_completion_tokens: None,
             temperature: None,
             top_p: None,
-            stop: Some(vec!["".into()]),
+            stop: Some(OpenAiStop::Many(vec!["".into()])),
             seed: None,
+            tools: None,
+            tool_choice: None,
+            response_format: None,
             keep_alive: None,
             ttl: None,
         };
         assert!(validate_chat_request(&empty_stop).is_err());
+    }
+
+    #[test]
+    fn anthropic_messages_supports_x_api_key_json_sse_and_tool_history() {
+        let (_dir, runtime, server, token) = test_server();
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let s2 = shutdown.clone();
+        let handle = std::thread::spawn(move || server.serve(s2));
+
+        let send_anthropic = |body: &serde_json::Value| -> String {
+            let body = body.to_string();
+            let req = format!(
+                "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nx-api-key: {token}\r\nanthropic-version: 2023-06-01\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            raw_request(addr, &req)
+        };
+
+        // 1. Non-streaming JSON with system blocks (cache_control), tools, and
+        //    multi-turn tool_use + tool_result blocks (Claude Code shape).
+        let resp = send_anthropic(&serde_json::json!({
+            "model": "local",
+            "max_tokens": 4,
+            "system": [{"type": "text", "text": "You are a coding assistant.", "cache_control": {"type": "ephemeral"}}],
+            "tools": [{
+                "name": "read_file",
+                "description": "Read a file",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"]
+                }
+            }],
+            "messages": [
+                {"role": "user", "content": "Check main.rs"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_1", "name": "read_file", "input": {"path": "main.rs"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": "fn main() {}"}
+                ]}
+            ]
+        }));
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        let body = response_json(&resp);
+        assert_eq!(body["type"], "message");
+        assert_eq!(body["role"], "assistant");
+        assert!(body["id"].as_str().unwrap().starts_with("msg_"));
+        assert_eq!(body["content"][0]["type"], "text");
+        assert_eq!(body["stop_reason"], "max_tokens");
+        assert!(body["usage"]["input_tokens"].as_u64().unwrap() > 0);
+        assert_eq!(body["usage"]["output_tokens"], 4);
+
+        // 2. Streaming Anthropic SSE event sequence.
+        let sse = send_anthropic(&serde_json::json!({
+            "model": "local",
+            "max_tokens": 3,
+            "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        }));
+        assert!(sse.contains("text/event-stream"), "{sse}");
+        assert!(sse.contains("event: message_start\n"), "{sse}");
+        assert!(sse.contains("event: content_block_start\n"), "{sse}");
+        assert!(sse.contains("event: content_block_delta\n"), "{sse}");
+        assert!(sse.contains("\"type\":\"text_delta\""), "{sse}");
+        assert!(sse.contains("event: content_block_stop\n"), "{sse}");
+        assert!(sse.contains("event: message_delta\n"), "{sse}");
+        assert!(sse.contains("event: message_stop\n"), "{sse}");
+
+        // 3. Unknown field in Anthropic request fails closed with Anthropic error envelope.
+        let bad = send_anthropic(&serde_json::json!({
+            "model": "local",
+            "max_tokens": 3,
+            "unknown_knob": 42,
+            "messages": [{"role": "user", "content": "hi"}]
+        }));
+        assert!(bad.contains("400"), "{bad}");
+        let err_body = response_json(&bad);
+        assert_eq!(err_body["type"], "error");
+        assert_eq!(err_body["error"]["type"], "invalid_request_error");
+        assert_eq!(err_body["error"]["code"], "INVALID_REQUEST");
+
+        shutdown.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+        runtime.shutdown();
+    }
+
+    #[test]
+    fn openai_tools_and_response_format_are_validated_and_never_silently_dropped() {
+        let (_dir, runtime, server, token) = test_server();
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let s2 = shutdown.clone();
+        let handle = std::thread::spawn(move || server.serve(s2));
+
+        // OpenAI tools accepted and rendered via declared Qwen3 template.
+        let resp = chat_request(
+            addr,
+            &token,
+            &serde_json::json!({
+                "model": "local",
+                "messages": [{"role": "user", "content": "weather in Paris"}],
+                "max_tokens": 3,
+                "tools": [{
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "description": "Get weather",
+                        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+                    }
+                }]
+            }),
+        );
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+
+        // response_format on synthetic test engine is refused cleanly (never silently ignored).
+        let resp = chat_request(
+            addr,
+            &token,
+            &serde_json::json!({
+                "model": "local",
+                "messages": [{"role": "user", "content": "give json"}],
+                "max_tokens": 8,
+                "response_format": {"type": "json_object"}
+            }),
+        );
+        assert!(resp.contains("UNAVAILABLE"), "{resp}");
+        assert!(!resp.starts_with("HTTP/1.1 200"), "{resp}");
+
+        // Unknown OpenAI field still fails closed.
+        let resp = chat_request(
+            addr,
+            &token,
+            &serde_json::json!({
+                "model": "local",
+                "messages": [{"role": "user", "content": "hi"}],
+                "logit_bias": {"1": 1.0}
+            }),
+        );
+        assert!(resp.contains("400"), "{resp}");
+        assert!(resp.contains("INVALID_REQUEST"), "{resp}");
+
+        shutdown.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+        runtime.shutdown();
     }
 }

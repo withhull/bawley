@@ -178,6 +178,7 @@ pub fn run_standard_bench(
                 sampling: chine_backend::SamplingPolicy::default(),
                 ignore_eos: options.ignore_eos,
                 keep_alive: None,
+                response_format: None,
             },
         )?;
 
