@@ -22,6 +22,10 @@ use chine_manifest::{BACKEND_ABI_VERSION, WORKER_PROTOCOL_VERSION};
 /// violation, not something to buffer.
 pub const MAX_FRAME_BYTES: u32 = 1024 * 1024;
 
+fn default_true() -> bool {
+    true
+}
+
 /// One member inside a v9 [`WorkerFrame::GenerateBatch`] request.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BatchMemberSpec {
@@ -168,6 +172,19 @@ pub enum WorkerFrame {
     },
     ScoreDone {
         scored: u64,
+    },
+    /// v11: compute the exact final-norm last-token hidden-state embedding for
+    /// `tokens` (stopping before the vocabulary LM head, optionally L2-normalized).
+    Embed {
+        request_id: String,
+        tokens: Vec<u32>,
+        #[serde(default = "default_true")]
+        normalize: bool,
+    },
+    /// v11: completed embedding vector (`[hidden]` f32).
+    EmbedDone {
+        request_id: String,
+        embedding: Vec<f32>,
     },
     Heartbeat {
         uptime_ms: u64,

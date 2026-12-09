@@ -170,14 +170,19 @@ met. The remaining ~4% is the at-512 GEMM kernel deficit (FFN down
   identical to `Resident` on `Qwen3-1.7B-Q8_0` (`11/28` resident in `1.05 GiB`
   GPU ledger @ `1.5GiB` budget) and `Qwen3.5-2B-Q4_K_M` (`0/24` resident in
   `603.9 MiB` GPU ledger @ `1.0GiB` budget).
-- **Agent, IDE & Ollama Ecosystem APIs** (ADR-014 item 8): OpenAI
-  `POST /v1/chat/completions` + `POST /v1/completions` + `GET /v1/models`,
-  Anthropic `POST /v1/messages` (JSON + SSE, `x-api-key`, `tool_use`/
-  `tool_result`), Ollama-compatible `GET /`, `/api/version`, `/api/tags`,
-  `/api/ps`, `POST /api/show`, `POST /api/generate`, and `POST /api/chat`
-  (NDJSON + JSON, tools, JSON-Schema `format`), plus declared-template tool
-  calling (`qwen3-chatml`, `qwen35-chatml`; explicit refusal on non-tool
-  templates) and token-level logit-masked JSON / JSON-Schema enforcement.
+- **Agent, IDE & Ollama Ecosystem APIs & Embeddings** (ADR-014 item 8):
+  OpenAI `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions`,
+  and `POST /v1/embeddings` (`float` + `base64`, strict `dimensions` check,
+  zero silent truncation), Anthropic `POST /v1/messages` (JSON + SSE,
+  `x-api-key`, `tool_use`/`tool_result`), Ollama-compatible `GET /`,
+  `/api/version`, `/api/tags`, `/api/ps`, `POST /api/show`,
+  `POST /api/generate`, `POST /api/chat`, `POST /api/embed`, and
+  `POST /api/embeddings` (NDJSON + JSON, tools, JSON-Schema `format`), plus
+  declared-template tool calling (`qwen3-chatml`, `qwen35-chatml`; explicit
+  refusal on non-tool templates) and token-level logit-masked JSON /
+  JSON-Schema enforcement. Real final-norm last-token embeddings execute on
+  the unified Metal engine (0 extra GPU bytes, preserves host-RAM prefix LRU,
+  works across all 5 families) and CPU oracle; synthetic engines fail closed.
   Opt-in loopback-only `chine serve --no-auth` lets Ollama/Open WebUI/Continue
   clients connect without token config while default `chine serve` enforces
   `control/api-token` (0600). End-to-end harness script:
@@ -205,7 +210,10 @@ chine doctor                                    # device profile, honest labels
 chine pull --list                               # built-in verified catalog tags
 chine pull qwen3.5:2b                           # SHA-256 verified pull & import
 chine list                                      # list installed models (alias: ls)
+chine info qwen3.5:2b                           # metadata, geometry, chat template (alias: show)
+chine alias qwen3.5:2b my:fast                  # create zero-copy model alias (alias: cp)
 chine chat qwen3.5:2b                           # interactive multi-turn terminal chat
+chine embed qwen3.5:2b --input "Hello world"    # L2-normalized embedding vector (or --json / --raw)
 chine run ./model.gguf --prompt "..."           # direct .gguf run (Metal default)
 chine run my-model --prompt "..." --kv-precision q8_0 --context 16384
 chine run my-model --prompt "..." --speculative        # MTP greedy, opt-in
@@ -213,6 +221,7 @@ chine run my-model --prompt "..." --speculative-lookup # universal n-gram greedy
 chine serve --decode-slots 4 --memory-budget 4GiB      # OpenAI + Anthropic + Ollama API (127.0.0.1:8378)
 chine serve --port 11434 --no-auth              # drop-in loopback Ollama port for local tools
 chine ps                                        # show loaded models on local server
+chine unload qwen3.5:2b                         # unload model from running server (alias: stop)
 chine rm qwen3.5:2b                             # remove model from local store
 chine verify my-model --reference               # ChineCore vs llama.cpp logits
 chine bench my-model --engine chinecore         # labeled benchmark record
@@ -251,10 +260,10 @@ ADR-006).
 | --- | --- |
 | `doctor`: device profile from the system; unavailable signals are labeled, never guessed | ✅ |
 | `inspect`: GGUF v2/v3 and Safetensors, validated with checked arithmetic before any allocation | ✅ |
-| `pull` / `list` / `rm` / `ps` / `chat`: catalog & HF SHA-256 pull, local model inventory/removal, running-model inspection, interactive multi-turn terminal chat REPL | ✅ |
+| `pull` / `list` / `info` / `alias` / `rm` / `ps` / `unload` / `chat` / `embed`: catalog & HF SHA-256 pull, local model inventory/metadata/zero-copy aliasing/removal, running-model inspection & unload, interactive multi-turn chat REPL, and real-weight embeddings (with muscle-memory aliases `ls`, `show`, `cp`, `stop`) | ✅ |
 | `import` / `pack`: resumable chunked-digest imports, atomic publish, lossless packer | ✅ |
 | `plan`: `R + U + H ≤ B` admission, KV math (`f32`/`f16`/`q8_0`), mode selection, partial-residency sizing, typed infeasibility | ✅ |
-| `run` / `serve`: direct `.gguf` run, isolated worker, OpenAI (`/v1/chat/completions`, `/v1/completions`), Anthropic (`/v1/messages`), Ollama (`/api/tags`, `/api/ps`, `/api/show`, `/api/generate`, `/api/chat`), tool calling, JSON-Schema enforcement, streaming, cancellation, bearer/`x-api-key` auth (opt-in loopback `--no-auth`) | ✅ |
+| `run` / `serve`: direct `.gguf` run, isolated worker, OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`), Anthropic (`/v1/messages`), Ollama (`/api/tags`, `/api/ps`, `/api/show`, `/api/generate`, `/api/chat`, `/api/embed`, `/api/embeddings`), tool calling, JSON-Schema enforcement, streaming, cancellation, bearer/`x-api-key` auth (opt-in loopback `--no-auth`) | ✅ |
 | `verify`: resident vs streamed, and ChineCore vs llama.cpp on identical token IDs with registered tolerances | ✅ |
 | `bench`: standard-v1 records with cache-state labels and caveats | ✅ |
 | Governor: Normal / Constrained / Paused / Draining / Failed, driven by real memory-pressure and thermal signals (evicts LRU prefix cache on trim) | ✅ |

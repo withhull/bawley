@@ -5624,6 +5624,92 @@ impl EngineModel {
         })();
         self.finish(result)
     }
+
+    /// Compute the exact final-norm last-token hidden-state embedding for
+    /// `tokens` on the unified Metal engine (stopping before the vocabulary LM
+    /// head; optionally L2-normalized in f64). Zero extra GPU buffers allocated
+    /// (`ledger == plan` unchanged), works across all 5 model families, both
+    /// `Resident` and `StreamedDense`, and all 3 KV precisions. Stateless:
+    /// leaves `prefix_lru` intact and resets live slot 0 cleanly.
+    pub fn embed_tokens(&self, tokens: &[u32], normalize: bool) -> Result<Vec<f32>> {
+        if tokens.is_empty() {
+            return Err(ChineError::new(
+                ErrorCode::InvalidRequest,
+                "embedding input produced zero tokens",
+            ));
+        }
+        if tokens.len() > self.capacity {
+            return Err(ChineError::new(
+                ErrorCode::ContextExceedsBudget,
+                format!(
+                    "embedding input of {} tokens exceeds admitted context {}",
+                    tokens.len(),
+                    self.capacity
+                ),
+            ));
+        }
+        let vocab = self.graph.vocab;
+        if let Some(bad) = tokens.iter().find(|t| **t as usize >= vocab) {
+            return Err(ChineError::new(
+                ErrorCode::InvalidRequest,
+                format!("token id {bad} is outside the {vocab}-entry vocabulary"),
+            ));
+        }
+        self.reset_live_state()?;
+        let (hidden, eps) = (self.graph.hidden, self.graph.eps);
+        let hh = hidden as u32;
+        let mode = ChunkMode::prefill(self.chunk_core.get());
+        let s = &self.prefill;
+        let total_chunks = tokens.len().div_ceil(self.prefill_batch);
+
+        let result = (|| -> Result<Vec<f32>> {
+            for (ci, chunk) in tokens.chunks(self.prefill_batch).enumerate() {
+                let is_last = ci + 1 == total_chunks;
+                let n = chunk.len();
+                let pos = ci * self.prefill_batch;
+                self.bound_prefill_in_flight();
+                let encode = || -> Result<()> {
+                    for (i, token) in chunk.iter().enumerate() {
+                        self.embedding
+                            .row_into(&self.gpu, *token, &s.x, (i * hidden) as u32)?;
+                    }
+                    self.scale_embeddings(&s.x, (n * hidden) as u32)?;
+                    for layer in &self.layers {
+                        self.prepare_layer(layer)?;
+                        layer.prefill(&self.gpu, s, n, pos as u32, 0, hidden, eps, mode)?;
+                    }
+                    if is_last {
+                        let ctx = self.gpu.context();
+                        ctx.copy_f32(&s.x, ((n - 1) * hidden) as u32, &self.x, 0, hh)?;
+                        ctx.rmsnorm(&self.x, &self.final_norm, &self.h, 1, hh, eps)?;
+                    }
+                    Ok(())
+                };
+                if self.grouped.get() {
+                    self.gpu.grouped(encode)?;
+                } else {
+                    encode()?;
+                }
+                if !is_last {
+                    self.prefill_in_flight
+                        .borrow_mut()
+                        .push_back(self.gpu.context().committed_dispatches());
+                }
+            }
+            let mut raw = vec![0u8; hidden * 4];
+            self.h.download(0, &mut raw)?;
+            self.prefill_in_flight.borrow_mut().clear();
+            let vec: Vec<f32> = raw
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect();
+            crate::forward::finalize_embedding(vec, normalize)
+        })();
+
+        // Leave live slot 0 clean for subsequent chat/generation requests.
+        let _ = self.reset_live_state();
+        result
+    }
 }
 
 #[cfg(test)]
@@ -10121,5 +10207,227 @@ mod lookup_tests {
         let insp = chine_manifest::gguf::inspect(&p, &Default::default()).unwrap();
         let g = super::super::adapters::qwen3moe(&insp).unwrap();
         check_family("qwen3moe", &p, g, &insp, KvCache::F16);
+    }
+
+    #[test]
+    fn metal_embed_tokens_matches_cpu_and_works_across_all_five_families() {
+        let Ok(_) = Qwen35Gpu::open() else {
+            if std::env::var("CHINE_REQUIRE_METAL").is_ok() {
+                panic!("CHINE_REQUIRE_METAL=1 set but Metal is unavailable");
+            }
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let capacity = 64usize;
+        let tokens_a = vec![1u32, 2, 3, 4, 5];
+        let tokens_b = vec![6u32, 7, 8, 9];
+
+        // 1. qwen3: verify exact agreement against CPU Forward::embed_tokens
+        //    (both normalized and raw) and confirm prefix_lru survives intact.
+        let p = dir.path().join("q3_embed.gguf");
+        chine_manifest::testing::write_synthetic(&p, &SyntheticConfig::tiny_qwen3()).unwrap();
+        let insp = chine_manifest::gguf::inspect(&p, &Default::default()).unwrap();
+        let reg = chine_manifest::adapter::AdapterRegistry::builtin().unwrap();
+        let (cfg, _) = crate::model::resolve(&insp, &reg).unwrap();
+        let mut names = crate::model::TensorNames::for_layers(cfg.layers);
+        names.resolve(&insp).unwrap();
+        let g = super::super::adapters::qwen3(&cfg, &names, &insp).unwrap();
+
+        let policy = crate::loader::BlockPolicy {
+            block_bytes: 64 * 1024,
+            cache_bytes: 4 << 20,
+        };
+        let entries = crate::forward::tensor_entries(&insp, policy.block_bytes);
+        let loader =
+            crate::loader::BlockLoader::open(p.as_path(), insp.data_start, entries, policy)
+                .unwrap();
+        let tracker = crate::CompletionTracker::new();
+        let weights = crate::forward::prepare(&loader, cfg, names).unwrap();
+        let cpu = crate::forward::Forward {
+            loader: &loader,
+            tracker: &tracker,
+            weights: &weights,
+            profile: crate::forward::NumericalProfile::OracleF32,
+            kernels: crate::kernels::ResolvedKernels::default_for_target(),
+            kv_precision: crate::forward::KvPrecision::F32,
+            control: &|| {},
+            counters: None,
+        };
+        let cpu_norm = cpu.embed_tokens(&tokens_a, true, &|| false).unwrap();
+        let cpu_raw = cpu.embed_tokens(&tokens_a, false, &|| false).unwrap();
+
+        let f = std::fs::File::open(&p).unwrap();
+        let src = super::super::GgufWeights::with_inspection(&f, &insp).unwrap();
+
+        for kv in [KvCache::F16, KvCache::Q8_0] {
+            let opts = EngineOptions {
+                kv,
+                prefix_cache: true,
+                gemm_f16_operands: false,
+                ..Default::default()
+            };
+            let plan = alloc_plan_with(&g, &src, capacity, opts).unwrap();
+            let model = EngineModel::load_with(
+                Qwen35Gpu::open().unwrap(),
+                g.clone(),
+                &src,
+                capacity,
+                plan.total(),
+                opts,
+            )
+            .unwrap();
+            assert_eq!(model.allocated_bytes(), plan.total());
+
+            // Seed prefix LRU so we can verify embed_tokens never wipes it.
+            let mut logits = Vec::new();
+            model.begin_request(&tokens_a).unwrap();
+            model.prefill_chunk(&tokens_a, true, &mut logits).unwrap();
+            model.begin_request(&tokens_b).unwrap(); // saves tokens_a into prefix_lru
+            assert_eq!(model.prefix_lru_stats().0, 1);
+
+            let metal_norm = model.embed_tokens(&tokens_a, true).unwrap();
+            let metal_raw = model.embed_tokens(&tokens_a, false).unwrap();
+            assert_eq!(metal_norm.len(), g.hidden);
+            assert_eq!(metal_raw.len(), g.hidden);
+            assert_eq!(
+                model.prefix_lru_stats().0,
+                1,
+                "embed_tokens must not wipe host-RAM prefix LRU"
+            );
+
+            let norm_l2: f64 = metal_norm
+                .iter()
+                .map(|&v| (v as f64) * (v as f64))
+                .sum::<f64>()
+                .sqrt();
+            assert!(
+                (norm_l2 - 1.0).abs() < 1e-5,
+                "qwen3 {kv:?}: expected unit L2 norm, got {norm_l2}"
+            );
+
+            let tol = match kv {
+                KvCache::F16 => 1e-4,
+                KvCache::Q8_0 => 5e-3,
+                KvCache::F32 => 1e-4,
+            };
+            let max_diff_norm = metal_norm
+                .iter()
+                .zip(&cpu_norm)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let max_diff_raw = metal_raw
+                .iter()
+                .zip(&cpu_raw)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff_norm < tol,
+                "qwen3 {kv:?}: Metal vs CPU normalized embedding diff {max_diff_norm} >= {tol}"
+            );
+            assert!(
+                max_diff_raw < tol * 20.0,
+                "qwen3 {kv:?}: Metal vs CPU raw embedding diff {max_diff_raw}"
+            );
+
+            // Empty input fails closed.
+            assert!(model.embed_tokens(&[], true).is_err());
+
+            // Deterministic on repeated call.
+            let repeat = model.embed_tokens(&tokens_a, true).unwrap();
+            assert_eq!(metal_norm, repeat);
+        }
+
+        // 2-5. Verify qwen35, gemma3, llama, qwen3moe all produce finite unit-norm
+        //      embeddings that distinguish different prompts.
+        let check_other = |name: &str,
+                           path: &std::path::Path,
+                           graph: ModelGraph,
+                           insp: &chine_manifest::gguf::GgufInspection| {
+            let f = std::fs::File::open(path).unwrap();
+            let src = super::super::GgufWeights::with_inspection(&f, insp).unwrap();
+            let opts = EngineOptions::default();
+            let plan = alloc_plan_with(&graph, &src, capacity, opts).unwrap();
+            let model = EngineModel::load_with(
+                Qwen35Gpu::open().unwrap(),
+                graph.clone(),
+                &src,
+                capacity,
+                plan.total(),
+                opts,
+            )
+            .unwrap();
+            assert_eq!(model.allocated_bytes(), plan.total());
+            let ea = model.embed_tokens(&tokens_a, true).unwrap();
+            let eb = model.embed_tokens(&tokens_b, true).unwrap();
+            assert_eq!(ea.len(), graph.hidden, "{name}: dim mismatch");
+            assert!(ea.iter().all(|v| v.is_finite()), "{name}: non-finite");
+            let norm: f64 = ea
+                .iter()
+                .map(|&v| (v as f64) * (v as f64))
+                .sum::<f64>()
+                .sqrt();
+            assert!(
+                (norm - 1.0).abs() < 1e-5,
+                "{name}: expected unit L2 norm, got {norm}"
+            );
+            let diff = ea
+                .iter()
+                .zip(&eb)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                diff > 1e-4,
+                "{name}: distinct inputs yielded identical embeddings (diff={diff})"
+            );
+        };
+
+        let p = dir.path().join("q35_embed.gguf");
+        chine_manifest::testing::write_synthetic(&p, &SyntheticConfig::tiny_qwen35()).unwrap();
+        let insp = chine_manifest::gguf::inspect(&p, &Default::default()).unwrap();
+        let f = std::fs::File::open(&p).unwrap();
+        let q35_src =
+            crate::qwen35_forward::ArtifactTensorSource::with_inspection(&f, &insp).unwrap();
+        check_other(
+            "qwen35",
+            &p,
+            super::super::adapters::qwen35(q35_src.config(), q35_src.layout()),
+            &insp,
+        );
+
+        let p = dir.path().join("g3_embed.gguf");
+        chine_manifest::testing::write_synthetic(&p, &SyntheticConfig::tiny_gemma3()).unwrap();
+        let insp = chine_manifest::gguf::inspect(&p, &Default::default()).unwrap();
+        check_other(
+            "gemma3",
+            &p,
+            super::super::adapters::gemma3(&insp).unwrap(),
+            &insp,
+        );
+
+        let p = dir.path().join("ll_embed.gguf");
+        chine_manifest::testing::write_synthetic(&p, &SyntheticConfig::tiny_llama()).unwrap();
+        let insp = chine_manifest::gguf::inspect(&p, &Default::default()).unwrap();
+        check_other(
+            "llama",
+            &p,
+            super::super::adapters::llama(&insp).unwrap(),
+            &insp,
+        );
+
+        let p = dir.path().join("moe_embed.gguf");
+        // Use hidden = 96 (multiple of 32 for Q4_0, not a multiple of 64 so
+        // periodic synthetic fixture rows stay distinct per token).
+        let moe_cfg = SyntheticConfig {
+            hidden: 96,
+            ..SyntheticConfig::tiny_qwen3moe()
+        };
+        chine_manifest::testing::write_synthetic(&p, &moe_cfg).unwrap();
+        let insp = chine_manifest::gguf::inspect(&p, &Default::default()).unwrap();
+        check_other(
+            "qwen3moe",
+            &p,
+            super::super::adapters::qwen3moe(&insp).unwrap(),
+            &insp,
+        );
     }
 }

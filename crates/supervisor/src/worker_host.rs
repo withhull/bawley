@@ -404,6 +404,38 @@ fn serve(stream: UnixStream, kind: EngineKind) -> Result<()> {
                         }
                     }
                 }
+                WorkerFrame::Embed {
+                    request_id,
+                    tokens,
+                    normalize,
+                } => {
+                    if !loaded {
+                        write_frame(
+                            &writer,
+                            &WorkerFrame::Error {
+                                code: ErrorCode::WorkerFailed.as_str().into(),
+                                message: "Embed before Load".into(),
+                                action: "Load a plan first".into(),
+                            },
+                        )?;
+                        continue;
+                    }
+                    let _heartbeat = heartbeat_thread(&writer, started);
+                    match engine.embed(&tokens, normalize) {
+                        Ok(embedding) => {
+                            write_frame(
+                                &writer,
+                                &WorkerFrame::EmbedDone {
+                                    request_id,
+                                    embedding,
+                                },
+                            )?;
+                        }
+                        Err(e) => {
+                            write_frame(&writer, &error_frame(&e))?;
+                        }
+                    }
+                }
                 WorkerFrame::Score {
                     request_id: _,
                     tokens,

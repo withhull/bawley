@@ -743,6 +743,57 @@ impl IsolatedWorker {
         }
     }
 
+    /// Compute the exact final-norm last-token hidden-state embedding for
+    /// `tokens` (protocol v11). Bounded by `deadline`; heartbeats keep
+    /// liveness flowing without extending the deadline.
+    pub fn embed(
+        &mut self,
+        request_id: &str,
+        tokens: &[u32],
+        normalize: bool,
+        deadline: Duration,
+    ) -> Result<Vec<f32>> {
+        WorkerFrame::Embed {
+            request_id: request_id.to_string(),
+            tokens: tokens.to_vec(),
+            normalize,
+        }
+        .write_to(&mut self.stream)?;
+        let deadline = Instant::now() + deadline;
+        loop {
+            self.flush_controls(request_id)?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                let _ = self.child.kill();
+                return Err(ChineError::new(
+                    ErrorCode::WorkerFailed,
+                    "embedding exceeded its deadline and the worker was terminated",
+                ));
+            }
+            match self.read_frame_timed(remaining.min(FRAME_TIMEOUT))? {
+                Some(WorkerFrame::Heartbeat { .. }) | Some(WorkerFrame::ControlAck { .. }) => {}
+                Some(WorkerFrame::EmbedDone { embedding, .. }) => return Ok(embedding),
+                Some(WorkerFrame::Error {
+                    code,
+                    message,
+                    action,
+                }) => return Err(map_worker_error(&code, &message, &action)),
+                Some(other) => {
+                    return Err(ChineError::new(
+                        ErrorCode::WorkerFailed,
+                        format!("unexpected frame during embedding: {other:?}"),
+                    ))
+                }
+                None => {
+                    return Err(ChineError::new(
+                        ErrorCode::WorkerFailed,
+                        "worker exited during embedding",
+                    ))
+                }
+            }
+        }
+    }
+
     pub fn is_alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
     }

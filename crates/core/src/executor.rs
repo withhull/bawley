@@ -991,6 +991,33 @@ impl InferenceBackend for ChineCore {
         Ok(scored)
     }
 
+    fn embed(&mut self, tokens: &[u32], normalize: bool) -> Result<Vec<f32>> {
+        if let Some(hybrid) = &self.engine {
+            return hybrid.model.embed_tokens(tokens, normalize);
+        }
+        let loaded = self.loaded.as_ref().ok_or_else(|| {
+            ChineError::new(ErrorCode::WorkerFailed, "chinecore has no loaded artifact")
+        })?;
+        let control = || {
+            let _ = self.apply_pending_trim();
+        };
+        let fwd = Forward {
+            loader: &loaded.loader,
+            tracker: &loaded.tracker,
+            weights: &loaded.weights,
+            profile: loaded.profile,
+            kernels: loaded.kernels,
+            kv_precision: loaded.kv_precision,
+            control: &control,
+            counters: if loaded.counters.enabled {
+                Some(&loaded.counters)
+            } else {
+                None
+            },
+        };
+        fwd.embed_tokens(tokens, normalize, &|| false)
+    }
+
     fn trim_epoch(&self) -> Arc<std::sync::atomic::AtomicU64> {
         self.trim_epoch.clone()
     }

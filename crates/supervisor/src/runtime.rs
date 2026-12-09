@@ -1230,6 +1230,66 @@ impl Runtime {
         self.ensure_resident(&mut slots, plan, artifact, "preload", keep_alive, &|_| {})
     }
 
+    /// Compute the exact final-norm last-token hidden-state embedding for
+    /// `tokens` under the admitted plan (protocol v11). Reuses the warm
+    /// resident worker when possible and refuses synthetic in-process engines.
+    pub fn embed(
+        &self,
+        plan: &ExecutionPlan,
+        artifact: &ArtifactRef,
+        tokens: &[u32],
+        normalize: bool,
+        keep_alive: Option<Option<Duration>>,
+    ) -> Result<(Vec<f32>, chine_manifest::records::EngineIdentity)> {
+        if self.engine_mode != EngineMode::Isolated {
+            return Err(ChineError::new(
+                ErrorCode::Unavailable,
+                "the reference test engine produces no real embeddings; run with --engine chinecore",
+            )
+            .with_action("Start chine with --engine chinecore to compute real model embeddings."));
+        }
+        self.check_plan_fresh(plan)?;
+        self.plan_admitted(plan)?;
+        if self.governor_state() == GovState::Failed {
+            return Err(ChineError::new(
+                ErrorCode::WorkerFailed,
+                "governor is in the failed state; restart the service",
+            ));
+        }
+        let request_id = format!(
+            "emb_{}",
+            secure_random_hex(6).unwrap_or_else(|_| "0".into())
+        );
+        // Capture base identity BEFORE acquiring `self.worker` (engine_identity
+        // locks `self.worker`, so calling it while holding `slots` would deadlock).
+        let mut identity = self.engine_identity();
+        let mut slots = self.worker.lock().expect("worker lock");
+        self.ensure_resident(&mut slots, plan, artifact, &request_id, keep_alive, &|_| {})?;
+        let slot = slots.last_mut().expect("resident after ensure_resident");
+        if !slot.worker.resolved_kernels.is_empty() {
+            identity.kernels = slot.worker.resolved_kernels.clone();
+        }
+        let res = slot
+            .worker
+            .embed(&request_id, tokens, normalize, Duration::from_secs(120));
+        slot.last_used = Instant::now();
+        let unload_now = slot.keep_alive == Some(Duration::ZERO);
+        if res.is_err() || unload_now {
+            if let Some(s) = slots.pop() {
+                self.unload(
+                    s,
+                    if res.is_err() {
+                        "embed-error"
+                    } else {
+                        "keep-alive-zero"
+                    },
+                );
+            }
+        }
+        self.publish_residents(&slots);
+        res.map(|vec| (vec, identity))
+    }
+
     /// Whether macOS currently reports memory pressure (warning or worse).
     fn under_pressure(&self) -> bool {
         matches!(

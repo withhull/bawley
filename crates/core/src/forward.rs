@@ -405,6 +405,54 @@ impl<'a> Forward<'a> {
         pos: usize,
         cancelled: CancelledFn<'_>,
     ) -> Result<Vec<f32>> {
+        let normed = self.forward_hidden_inner(kv, token, pos, cancelled)?;
+        let mut logits = vec![0.0f32; self.weights.cfg.vocab as usize];
+        self.matvec(self.weights.ids.output, &normed, &mut logits, cancelled)?;
+        Ok(logits)
+    }
+
+    /// Run one token through all transformer layers + final RMSNorm and return
+    /// the `[hidden]` normalized hidden state without projecting through the
+    /// vocabulary LM head.
+    pub fn forward_hidden(
+        &self,
+        kv: &mut KvState,
+        token: u32,
+        pos: usize,
+        cancelled: CancelledFn<'_>,
+    ) -> Result<Vec<f32>> {
+        self.forward_hidden_inner(kv, token, pos, cancelled)
+    }
+
+    /// Compute the exact final-norm last-token embedding for `tokens`,
+    /// optionally L2-normalized in f64.
+    pub fn embed_tokens(
+        &self,
+        tokens: &[u32],
+        normalize: bool,
+        cancelled: CancelledFn<'_>,
+    ) -> Result<Vec<f32>> {
+        if tokens.is_empty() {
+            return Err(ChineError::new(
+                ErrorCode::InvalidRequest,
+                "embedding input produced zero tokens",
+            ));
+        }
+        let mut kv = KvState::new(&self.weights.cfg, tokens.len() as u64, self.kv_precision)?;
+        let mut hidden = Vec::new();
+        for (pos, &tok) in tokens.iter().enumerate() {
+            hidden = self.forward_hidden_inner(&mut kv, tok, pos, cancelled)?;
+        }
+        finalize_embedding(hidden, normalize)
+    }
+
+    fn forward_hidden_inner(
+        &self,
+        kv: &mut KvState,
+        token: u32,
+        pos: usize,
+        cancelled: CancelledFn<'_>,
+    ) -> Result<Vec<f32>> {
         let cfg = &self.weights.cfg;
         if (token as u64) >= cfg.vocab {
             return Err(ChineError::new(
@@ -435,7 +483,6 @@ impl<'a> Forward<'a> {
         }
         debug_assert_eq!(x.len(), hidden);
 
-        let mut logits: Vec<f32> = Vec::new();
         for layer in 0..cfg.layers as usize {
             if cancelled() {
                 return Err(cancelled_error());
@@ -553,9 +600,8 @@ impl<'a> Forward<'a> {
             return Err(cancelled_error());
         }
         let normed = rmsnorm(&x, &self.weights.norms.output_norm, cfg.rms_eps);
-        self.matvec(self.weights.ids.output, &normed, &mut logits, cancelled)?;
         kv.len = seq_len(kv.len, pos);
-        Ok(logits)
+        Ok(normed)
     }
 
     /// Embedding row lookup (direct positioned read; small and uncached).
@@ -918,6 +964,34 @@ fn silu(x: f32) -> f32 {
 }
 
 /// RMSNorm: y = x / sqrt(mean(x^2) + eps) * w (f32 accumulation).
+/// Validate that every element of an embedding vector is finite and optionally
+/// apply exact f64 L2 normalization (returns zero vector unchanged if norm == 0).
+pub fn finalize_embedding(mut vec: Vec<f32>, normalize: bool) -> Result<Vec<f32>> {
+    if vec.is_empty() {
+        return Err(ChineError::new(
+            ErrorCode::Internal,
+            "embedding vector is empty",
+        ));
+    }
+    let mut sum_sq = 0.0f64;
+    for &v in &vec {
+        if !v.is_finite() {
+            return Err(ChineError::new(
+                ErrorCode::Internal,
+                "embedding computation produced a non-finite value",
+            ));
+        }
+        sum_sq += (v as f64) * (v as f64);
+    }
+    if normalize && sum_sq > 0.0 {
+        let inv = 1.0 / sum_sq.sqrt();
+        for v in &mut vec {
+            *v = (*v as f64 * inv) as f32;
+        }
+    }
+    Ok(vec)
+}
+
 pub fn rmsnorm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
     let mut out = x.to_vec();
     rmsnorm_in_place(&mut out, w, eps);

@@ -674,6 +674,21 @@ pub trait InferenceBackend: Send {
         sink: &mut dyn FnMut(u64, &[f32]) -> bool,
     ) -> Result<u64>;
 
+    /// Compute the exact final-norm last-token hidden-state embedding for
+    /// `tokens` (stopping before the vocabulary LM head, optionally L2-normalized).
+    /// Backends that do not expose embeddings refuse with `ErrorCode::Unavailable`
+    /// rather than fabricating synthetic vectors.
+    fn embed(&mut self, _tokens: &[u32], _normalize: bool) -> Result<Vec<f32>> {
+        Err(ChineError::new(
+            ErrorCode::Unavailable,
+            format!(
+                "backend {} does not support embeddings in this build",
+                self.backend_id().as_str()
+            ),
+        )
+        .with_action("Run with --engine chinecore to compute real model embeddings."))
+    }
+
     fn stats(&self) -> BackendStats;
 
     /// Shared cache-trim epoch handle. The governor increments it; engines

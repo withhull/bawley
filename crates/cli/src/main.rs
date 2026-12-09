@@ -133,6 +133,59 @@ enum Cmd {
         port: u16,
     },
 
+    /// Unload a model (or all idle models) from a running local `chine serve` daemon.
+    #[command(visible_alias = "stop")]
+    Unload {
+        /// Alias or artifact id to unload; omit to unload every idle loaded model.
+        model: Option<String>,
+        /// Loopback port of the running `chine serve` instance.
+        #[arg(long, default_value_t = chine_supervisor::api::DEFAULT_PORT)]
+        port: u16,
+    },
+
+    /// Show detailed metadata, geometry, aliases, and chat template for an installed model (or local file).
+    #[command(visible_alias = "show")]
+    Info {
+        /// Alias, artifact id, or direct path to a local .gguf / .safetensors file.
+        model: String,
+    },
+
+    /// Create a new alias pointing to an existing installed model (zero disk copy).
+    #[command(visible_alias = "cp")]
+    Alias {
+        /// Source alias or artifact id.
+        source: String,
+        /// New alias name (e.g. `my-model:fast`).
+        target: String,
+    },
+
+    /// Compute an embedding vector from real model weights (final-norm last-token hidden state).
+    Embed {
+        /// Alias, artifact id, or direct path to a local .gguf file.
+        model: String,
+        /// Input text (reads stdin when omitted).
+        #[arg(long)]
+        input: Option<String>,
+        /// Return the raw unnormalized vector instead of L2-normalizing to unit length.
+        #[arg(long)]
+        raw: bool,
+        /// Requested process budget (binary units, e.g. 2GiB).
+        #[arg(long)]
+        memory_budget: Option<String>,
+        /// Total sequence allowance in tokens.
+        #[arg(long, default_value_t = 2048)]
+        context: u64,
+        /// Backend: chinecore (default; Metal on Apple Silicon).
+        #[arg(long)]
+        engine: Option<String>,
+        /// Kernel implementation for chinecore: auto, scalar, neon, metal.
+        #[arg(long)]
+        kernels: Option<String>,
+        /// Declared KV cache precision (f16, f32, or q8_0 on Metal).
+        #[arg(long)]
+        kv_precision: Option<String>,
+    },
+
     /// Interactive multi-turn terminal chat (prefix-cached across turns).
     Chat {
         /// Alias, artifact id, or direct path to a local .gguf file.

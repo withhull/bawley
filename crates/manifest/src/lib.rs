@@ -62,4 +62,5 @@ pub const BACKEND_ABI_VERSION: u32 = 1;
 /// recorded against older versions are PLAN_STALE.
 /// v10: Generate and BatchMemberSpec carry optional `response_format` for
 /// token-level structured JSON / JSON-Schema enforcement (ADR-014 item 8).
-pub const WORKER_PROTOCOL_VERSION: u16 = 10;
+/// v11: Embed / EmbedDone carry exact final-norm last-token embeddings.
+pub const WORKER_PROTOCOL_VERSION: u16 = 11;

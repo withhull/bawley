@@ -69,6 +69,30 @@ pub fn dispatch(cmd: &Cmd, json: bool, data_dir: Option<&Path>) -> Result<ExitCo
         Cmd::List => list_models_cmd(json, data_dir),
         Cmd::Rm { model } => rm_model_cmd(model, json, data_dir),
         Cmd::Ps { port } => ps_cmd(*port, json, data_dir),
+        Cmd::Unload { model, port } => unload_cmd(model.as_deref(), *port, json, data_dir),
+        Cmd::Info { model } => info_cmd(model, json, data_dir),
+        Cmd::Alias { source, target } => alias_cmd(source, target, json, data_dir),
+        Cmd::Embed {
+            model,
+            input,
+            raw,
+            memory_budget,
+            context,
+            engine,
+            kernels,
+            kv_precision,
+        } => embed_cmd(
+            model,
+            input.as_deref(),
+            *raw,
+            memory_budget.as_deref(),
+            *context,
+            engine.as_deref(),
+            kernels.as_deref(),
+            kv_precision.as_deref(),
+            json,
+            data_dir,
+        ),
         Cmd::Chat {
             model,
             system,
@@ -1439,9 +1463,13 @@ fn serve(
             );
         }
         println!("routes:");
-        println!("  OpenAI:    GET /v1/models, POST /v1/chat/completions, POST /v1/completions");
+        println!(
+            "  OpenAI:    GET /v1/models, POST /v1/chat/completions, POST /v1/completions, POST /v1/embeddings"
+        );
         println!("  Anthropic: POST /v1/messages");
-        println!("  Ollama:    GET /, GET /api/version, GET /api/tags, GET /api/ps, POST /api/show, POST /api/generate, POST /api/chat");
+        println!(
+            "  Ollama:    GET /, GET /api/version, GET /api/tags, GET /api/ps, POST /api/show, POST /api/generate, POST /api/chat, POST /api/embed, POST /api/embeddings"
+        );
         println!("  Control:   GET /healthz, GET /control/status, POST /control/load, POST /control/unload, POST /control/cancel");
         println!(
             "engine: {} ({}) | test-engine accepted: {}",
@@ -2095,6 +2123,404 @@ fn ps_cmd(port: u16, json: bool, data_dir: Option<&Path>) -> Result<ExitCode> {
             exp
         );
     }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn unload_cmd(
+    model: Option<&str>,
+    port: u16,
+    json: bool,
+    data_dir: Option<&Path>,
+) -> Result<ExitCode> {
+    let layout = open_layout(data_dir)?;
+    let token_path = layout.control_dir().join("api-token");
+    let token = std::fs::read_to_string(&token_path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).map_err(|e| {
+        ChineError::new(
+            ErrorCode::Unavailable,
+            format!("no local chine server listening on 127.0.0.1:{port}: {e}"),
+        )
+        .with_action("Start one with `chine serve` (or pass `--port` if running on another port).")
+    })?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let auth_hdr = token
+        .as_deref()
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
+    let payload = match model {
+        Some(m) => serde_json::json!({"model": m}).to_string(),
+        None => "{}".to_string(),
+    };
+    let req = format!(
+        "POST /control/unload HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        payload.len(),
+        payload
+    );
+    stream.write_all(req.as_bytes()).map_err(ChineError::from)?;
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).map_err(ChineError::from)?;
+    let body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or(&raw);
+    let val: serde_json::Value = serde_json::from_str(body).map_err(|e| {
+        chine_manifest::error::json_error(e, ErrorCode::Internal, "control/unload response")
+    })?;
+    if !raw.starts_with("HTTP/1.1 200") {
+        let msg = val["error"]["message"]
+            .as_str()
+            .unwrap_or("server rejected /control/unload");
+        let code_str = val["error"]["code"].as_str().unwrap_or("");
+        let code =
+            serde_json::from_value::<ErrorCode>(serde_json::Value::String(code_str.to_string()))
+                .unwrap_or(ErrorCode::Unavailable);
+        let mut err = ChineError::new(code, msg.to_string());
+        if let Some(action) = val["error"]["action"].as_str() {
+            err = err.with_action(action.to_string());
+        }
+        return Err(err);
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&val).map_err(|e| {
+                chine_manifest::error::json_error(e, ErrorCode::Internal, "json")
+            })?
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    let unloaded = val["unloaded"].as_u64().unwrap_or(0);
+    match (model, unloaded) {
+        (Some(m), 0) => println!("model {m} was not loaded on 127.0.0.1:{port}"),
+        (Some(m), n) => println!("unloaded {m} ({n} worker stopped) on 127.0.0.1:{port}"),
+        (None, 0) => println!("no idle loaded models to unload on 127.0.0.1:{port}"),
+        (None, n) => println!("unloaded {n} idle model(s) on 127.0.0.1:{port}"),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn info_cmd(model: &str, json: bool, data_dir: Option<&Path>) -> Result<ExitCode> {
+    let layout = open_layout(data_dir)?;
+    let id = match aliases::resolve_reference(&layout, model) {
+        Ok(id) => id,
+        Err(err) => {
+            let path = Path::new(model);
+            if path.is_file() {
+                return inspect(path, json);
+            }
+            return Err(err);
+        }
+    };
+    let artifact = aliases::load_manifest(&layout, &id)?;
+    let reg = aliases::AliasRegistry::load(&layout).unwrap_or_default();
+    let model_aliases: Vec<String> = reg
+        .aliases
+        .iter()
+        .filter(|(_, aid)| aid.as_str() == id.as_str())
+        .map(|(a, _)| a.clone())
+        .collect();
+    let registry = chine_manifest::adapter::AdapterRegistry::builtin()?;
+    let adapter_cert = artifact
+        .arch_id
+        .as_deref()
+        .and_then(|a| registry.find(a))
+        .map(|a| a.certification_state());
+    let payload_path = layout.artifact_payload_path(&id);
+
+    // Best-effort header inspection for tensor breakdown and chat template
+    // recognition (never loads weights).
+    let mut tensor_stats_val: Option<serde_json::Value> = None;
+    let mut template_id: Option<&'static str> = None;
+    let mut template_declared = false;
+    let mut supports_tools = false;
+    if matches!(artifact.format, chine_manifest::records::ModelFormat::Gguf)
+        && payload_path.is_file()
+    {
+        if let Ok(insp) = gguf::inspect(&payload_path, &Default::default()) {
+            if let Ok(stats) = serde_json::to_value(insp.tensor_stats()) {
+                tensor_stats_val = Some(stats);
+            }
+            if let Some(GgufValue::String(raw_tmpl)) = insp
+                .metadata
+                .iter()
+                .find(|kv| kv.key == "tokenizer.chat_template")
+                .map(|kv| &kv.value)
+            {
+                template_declared = !raw_tmpl.is_empty();
+                if let Some(recognized) =
+                    chine_supervisor::bundle::ChatTemplate::recognize(raw_tmpl)
+                {
+                    template_id = Some(recognized.id());
+                    supports_tools = recognized.supports_tools();
+                }
+            }
+        }
+    }
+
+    if json {
+        let out = serde_json::json!({
+            "artifact": artifact,
+            "aliases": model_aliases,
+            "payload_path": payload_path.display().to_string(),
+            "adapter_certification": adapter_cert,
+            "chat_template": {
+                "declared": template_declared,
+                "recognized": template_id,
+                "supports_tools": supports_tools,
+            },
+            "tensor_stats": tensor_stats_val,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| {
+                chine_manifest::error::json_error(e, ErrorCode::Internal, "json")
+            })?
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    println!(
+        "model: {}",
+        artifact
+            .model_name
+            .as_deref()
+            .unwrap_or(&artifact.file_name)
+    );
+    println!("artifact id: {}", artifact.artifact_id);
+    println!(
+        "aliases: {}",
+        if model_aliases.is_empty() {
+            "(none)".to_string()
+        } else {
+            model_aliases.join(", ")
+        }
+    );
+    println!(
+        "format: {:?} | architecture: {} | quantization: {}",
+        artifact.format,
+        artifact.arch_id.as_deref().unwrap_or("unknown"),
+        artifact.quant_label.as_deref().unwrap_or("unknown"),
+    );
+    println!(
+        "size: {} | advertised context: {}",
+        Bytes(artifact.file_bytes),
+        artifact
+            .advertised_context_length
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "unknown".into())
+    );
+    if let Some(g) = &artifact.geometry {
+        println!(
+            "geometry: {} layers, {} attention heads, {} kv heads, head dim {}/{}",
+            g.layers, g.head_count, g.kv_head_count, g.key_length, g.value_length,
+        );
+        if let Some(attn) = g.attention_layers {
+            println!(
+                "hybrid stack: {} attention layers + {} recurrent layers (state {})",
+                attn,
+                g.layers.saturating_sub(attn),
+                Bytes(g.state_bytes.unwrap_or(0))
+            );
+        }
+        if let Some(exp) = g.expert_count {
+            println!(
+                "moe: {} experts ({} active per token)",
+                exp,
+                g.expert_used_per_token
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into())
+            );
+        }
+    }
+    if let Some(cert) = adapter_cert {
+        println!("adapter state: {:?}", cert);
+    }
+    println!(
+        "chat template: {} (tools: {})",
+        match (template_declared, template_id) {
+            (_, Some(id)) => format!("recognized ({id})"),
+            (true, None) => "declared (unrecognized by built-in templates)".into(),
+            (false, None) => "none declared".into(),
+        },
+        if supports_tools { "yes" } else { "no" }
+    );
+    if let Some(packed) = &artifact.packed {
+        println!(
+            "packed: {} segments ({})",
+            packed.segments,
+            Bytes(packed.file_bytes)
+        );
+    }
+    if !artifact.source.uri.is_empty() {
+        println!("source: {}", artifact.source.uri);
+    }
+    println!("payload: {}", payload_path.display());
+    Ok(ExitCode::SUCCESS)
+}
+
+fn alias_cmd(source: &str, target: &str, json: bool, data_dir: Option<&Path>) -> Result<ExitCode> {
+    let layout = open_layout(data_dir)?;
+    let id = aliases::resolve_reference(&layout, source)?;
+    let mut reg = aliases::AliasRegistry::load(&layout)?;
+    reg.set(target, id.clone())?;
+    reg.save(&layout)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "source": source,
+                "alias": target,
+                "artifact_id": id.as_str(),
+            }))
+            .map_err(|e| chine_manifest::error::json_error(
+                e,
+                ErrorCode::Internal,
+                "json"
+            ))?
+        );
+    } else {
+        println!("aliased {target} -> {} (zero disk copy)", id.short());
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn embed_cmd(
+    model: &str,
+    input: Option<&str>,
+    raw: bool,
+    memory_budget: Option<&str>,
+    context: u64,
+    engine: Option<&str>,
+    kernels: Option<&str>,
+    kv_precision: Option<&str>,
+    json: bool,
+    data_dir: Option<&Path>,
+) -> Result<ExitCode> {
+    let text = match input {
+        Some(t) => t.to_string(),
+        None => {
+            let mut buf = String::new();
+            std::io::stdin()
+                .read_to_string(&mut buf)
+                .map_err(ChineError::from)?;
+            if buf.is_empty() {
+                return Err(ChineError::new(
+                    ErrorCode::InvalidRequest,
+                    "no input text: pass --input or pipe text on stdin",
+                ));
+            }
+            buf
+        }
+    };
+    let (engine, kernels) = resolve_cli_engine_and_kernels(engine, kernels, None, false);
+    let (engine_kind, engine_mode) = parse_engine(engine)?;
+    let mut execution = execution_options(engine, None, kernels, None, false, false)?;
+    if let Some(kv) = kv_precision {
+        if !matches!(kv, "f32" | "f16" | "q8_0") {
+            return Err(ChineError::new(
+                ErrorCode::InvalidRequest,
+                format!("unknown --kv-precision {kv:?}; use f32, f16, or q8_0"),
+            ));
+        }
+        execution.kv_precision = Some(kv.to_string());
+    }
+    let runtime = Runtime::open(RuntimeOptions {
+        data_dir: data_dir.map(|d| d.to_path_buf()),
+        engine_mode,
+        engine_kind,
+        worker_exe: std::env::current_exe().ok(),
+        allow_test_engine: false,
+        execution,
+        default_context: context,
+        ..Default::default()
+    })?;
+    let budget = resolve_budget(&runtime, memory_budget)?;
+    let (artifact, adapter) = resolve_or_import_artifact(&runtime, model)?;
+    let plan = runtime.plan_for(&artifact, &adapter, budget, context, 1)?;
+    runtime.plan_admitted(&plan)?;
+    runtime.admit_engine(&plan)?;
+    let bundle = runtime.open_bundle(&artifact)?;
+    let tokens = {
+        let guard = bundle.lock().expect("bundle lock");
+        guard.encode(&text, false)?
+    };
+    if tokens.is_empty() {
+        runtime.shutdown();
+        return Err(ChineError::new(
+            ErrorCode::InvalidRequest,
+            "embedding input tokenized to zero tokens",
+        ));
+    }
+    if tokens.len() as u64 > context {
+        runtime.shutdown();
+        return Err(ChineError::new(
+            ErrorCode::InvalidRequest,
+            format!(
+                "input tokenized to {} tokens, exceeding --context {context}",
+                tokens.len()
+            ),
+        )
+        .with_action("Shorten the input or raise --context."));
+    }
+    let artifact_ref = chine_backend::ArtifactRef::from_record(
+        &artifact,
+        &runtime.layout.artifact_payload_path(&artifact.artifact_id),
+    );
+    let started = Instant::now();
+    let (embedding, identity) = runtime.embed(
+        &plan,
+        &artifact_ref,
+        &tokens,
+        !raw,
+        Some(Some(Duration::ZERO)),
+    )?;
+    let elapsed = started.elapsed();
+    let l2_norm = embedding
+        .iter()
+        .map(|&v| (v as f64) * (v as f64))
+        .sum::<f64>()
+        .sqrt();
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "model": model,
+                "artifact_id": artifact.artifact_id.as_str(),
+                "dimensions": embedding.len(),
+                "normalized": !raw,
+                "l2_norm": l2_norm,
+                "prompt_tokens": tokens.len(),
+                "elapsed_ms": elapsed.as_millis() as u64,
+                "backend": identity.engine,
+                "kernels": identity.kernels,
+                "pooling": "last_token_final_norm",
+                "embedding": embedding,
+            }))
+            .map_err(|e| chine_manifest::error::json_error(
+                e,
+                ErrorCode::Internal,
+                "json"
+            ))?
+        );
+    } else {
+        let preview: Vec<String> = embedding
+            .iter()
+            .take(8)
+            .map(|v| format!("{v:+.6}"))
+            .collect();
+        println!(
+            "embedding: {} dimensions (l2_norm {:.6}, {}, {} prompt tokens, {:.1} ms)",
+            embedding.len(),
+            l2_norm,
+            if raw { "raw" } else { "l2-normalized" },
+            tokens.len(),
+            elapsed.as_secs_f64() * 1000.0
+        );
+        println!("preview[0..{}]: [{}]", preview.len(), preview.join(", "));
+        println!("(pass --json for the full vector)");
+    }
+    runtime.shutdown();
     Ok(ExitCode::SUCCESS)
 }
 

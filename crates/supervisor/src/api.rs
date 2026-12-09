@@ -964,6 +964,10 @@ fn handle_connection(
             handle_openai_completions(runtime, stream, &request.body);
             Ok(())
         }
+        ("POST", "/v1/embeddings") => {
+            handle_openai_embeddings(runtime, stream, &request.body);
+            Ok(())
+        }
         ("POST", "/v1/chat/completions") => {
             handle_chat_completions(runtime, stream, &request.body);
             Ok(())
@@ -1006,6 +1010,14 @@ fn handle_connection(
         }
         ("POST", "/api/chat") => {
             handle_ollama_chat(runtime, stream, &request.body);
+            Ok(())
+        }
+        ("POST", "/api/embed") => {
+            handle_ollama_embed(runtime, stream, &request.body);
+            Ok(())
+        }
+        ("POST", "/api/embeddings") => {
+            handle_ollama_embeddings_legacy(runtime, stream, &request.body);
             Ok(())
         }
         ("GET", "/control/status") => {
@@ -3589,6 +3601,356 @@ fn handle_ollama_chat(runtime: Arc<Runtime>, mut stream: TcpStream, body: &[u8])
     }
 }
 
+// ---- Embeddings: OpenAI /v1/embeddings + Ollama /api/embed & /api/embeddings ----
+
+const MAX_EMBED_BATCH: usize = 64;
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum EmbedInput {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl EmbedInput {
+    fn into_vec(self) -> Result<Vec<String>, ChineError> {
+        let items = match self {
+            Self::One(s) => vec![s],
+            Self::Many(v) => v,
+        };
+        if items.is_empty() {
+            return Err(ChineError::new(
+                ErrorCode::InvalidRequest,
+                "embedding input must be non-empty",
+            ));
+        }
+        if items.len() > MAX_EMBED_BATCH {
+            return Err(ChineError::new(
+                ErrorCode::InvalidRequest,
+                format!(
+                    "embedding batch of {} inputs exceeds cap {MAX_EMBED_BATCH}",
+                    items.len()
+                ),
+            ));
+        }
+        if items.iter().any(|s| s.is_empty()) {
+            return Err(ChineError::new(
+                ErrorCode::InvalidRequest,
+                "embedding inputs must be non-empty strings",
+            ));
+        }
+        Ok(items)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenAiEmbeddingsRequest {
+    model: String,
+    input: EmbedInput,
+    #[serde(default)]
+    encoding_format: Option<String>,
+    #[serde(default)]
+    dimensions: Option<usize>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    user: Option<String>,
+    #[serde(default)]
+    keep_alive: Option<serde_json::Value>,
+    #[serde(default)]
+    ttl: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaEmbedRequest {
+    model: String,
+    input: EmbedInput,
+    #[serde(default)]
+    #[allow(dead_code)]
+    truncate: Option<bool>,
+    #[serde(default)]
+    keep_alive: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaLegacyEmbeddingsRequest {
+    model: String,
+    prompt: String,
+    #[serde(default)]
+    keep_alive: Option<serde_json::Value>,
+}
+
+fn encode_f32_base64(values: &[f32]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bytes = Vec::with_capacity(values.len() * 4);
+    for &v in values {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn compute_embeddings_batch(
+    runtime: &Arc<Runtime>,
+    model: &str,
+    inputs: &[String],
+    keep_alive: Option<Option<Duration>>,
+) -> Result<(Vec<Vec<f32>>, u64, chine_manifest::records::EngineIdentity), ChineError> {
+    let (artifact, adapter) = runtime.resolve_artifact(model)?;
+    let bundle = runtime.open_bundle(&artifact)?;
+    let mut tokenized = Vec::with_capacity(inputs.len());
+    let mut total_tokens = 0u64;
+    {
+        let guard = bundle.lock().expect("bundle lock");
+        for text in inputs {
+            let toks = guard.encode(text, false)?;
+            if toks.is_empty() {
+                return Err(ChineError::new(
+                    ErrorCode::InvalidRequest,
+                    "embedding input produced zero tokens",
+                ));
+            }
+            if toks.len() as u64 > runtime.default_context {
+                return Err(ChineError::new(
+                    ErrorCode::ContextExceedsBudget,
+                    format!(
+                        "embedding input of {} tokens exceeds admitted context {} (inputs are never silently truncated)",
+                        toks.len(),
+                        runtime.default_context
+                    ),
+                ));
+            }
+            total_tokens = total_tokens.saturating_add(toks.len() as u64);
+            tokenized.push(toks);
+        }
+    }
+    let plan = runtime.plan_for(
+        &artifact,
+        &adapter,
+        runtime.default_budget,
+        runtime.default_context,
+        1,
+    )?;
+    runtime.plan_admitted(&plan)?;
+    runtime.admit_engine(&plan)?;
+    let artifact_ref = chine_backend::ArtifactRef::from_record(
+        &artifact,
+        &runtime.layout.artifact_payload_path(&artifact.artifact_id),
+    );
+    let mut out = Vec::with_capacity(tokenized.len());
+    let mut last_identity = runtime.declared_identity();
+    for toks in &tokenized {
+        let (vec, id) = runtime.embed(&plan, &artifact_ref, toks, true, keep_alive)?;
+        last_identity = id;
+        out.push(vec);
+    }
+    Ok((out, total_tokens, last_identity))
+}
+
+fn handle_openai_embeddings(runtime: Arc<Runtime>, mut stream: TcpStream, body: &[u8]) {
+    let req: OpenAiEmbeddingsRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => {
+            respond_error(
+                &mut stream,
+                &ChineError::new(
+                    ErrorCode::InvalidRequest,
+                    format!("invalid /v1/embeddings request: {e}"),
+                )
+                .with_action("Supported fields: model, input (string or array), encoding_format (float|base64), dimensions, user, keep_alive, ttl."),
+            );
+            return;
+        }
+    };
+    let encoding = req.encoding_format.as_deref().unwrap_or("float");
+    if !matches!(encoding, "float" | "base64") {
+        respond_error(
+            &mut stream,
+            &ChineError::new(
+                ErrorCode::InvalidRequest,
+                format!("unsupported encoding_format {encoding:?}; use \"float\" or \"base64\""),
+            ),
+        );
+        return;
+    }
+    let inputs = match req.input.into_vec() {
+        Ok(v) => v,
+        Err(e) => {
+            respond_error(&mut stream, &e);
+            return;
+        }
+    };
+    let keep_alive = match request_keep_alive(req.keep_alive.as_ref(), req.ttl.as_ref()) {
+        Ok(k) => k,
+        Err(e) => {
+            respond_error(&mut stream, &e);
+            return;
+        }
+    };
+    let (vectors, total_tokens, identity) =
+        match compute_embeddings_batch(&runtime, &req.model, &inputs, keep_alive) {
+            Ok(v) => v,
+            Err(e) => {
+                respond_error(&mut stream, &e);
+                return;
+            }
+        };
+    let dims = vectors.first().map(|v| v.len()).unwrap_or(0);
+    if let Some(requested_dims) = req.dimensions {
+        if requested_dims != dims {
+            respond_error(
+                &mut stream,
+                &ChineError::new(
+                    ErrorCode::InvalidRequest,
+                    format!(
+                        "requested dimensions {requested_dims} do not match the model's native hidden dimension {dims}; embeddings are never silently truncated"
+                    ),
+                ),
+            );
+            return;
+        }
+    }
+    let data: Vec<serde_json::Value> = vectors
+        .iter()
+        .enumerate()
+        .map(|(idx, vec)| {
+            let emb_val = if encoding == "base64" {
+                serde_json::Value::String(encode_f32_base64(vec))
+            } else {
+                serde_json::json!(vec)
+            };
+            serde_json::json!({
+                "object": "embedding",
+                "index": idx,
+                "embedding": emb_val,
+            })
+        })
+        .collect();
+    let resp = serde_json::json!({
+        "object": "list",
+        "data": data,
+        "model": req.model,
+        "usage": {
+            "prompt_tokens": total_tokens,
+            "total_tokens": total_tokens,
+        },
+        "chine": {
+            "backend": identity.engine,
+            "certified": identity.certified,
+            "pooling": "last-token-l2",
+            "dimensions": dims,
+            "synthetic_output": chine_backend::is_synthetic_engine(&identity.engine),
+        }
+    });
+    let _ = respond_json(&mut stream, 200, "OK", &resp);
+}
+
+fn handle_ollama_embed(runtime: Arc<Runtime>, mut stream: TcpStream, body: &[u8]) {
+    let req: OllamaEmbedRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => {
+            respond_error(
+                &mut stream,
+                &ChineError::new(
+                    ErrorCode::InvalidRequest,
+                    format!("invalid /api/embed request: {e}"),
+                ),
+            );
+            return;
+        }
+    };
+    let inputs = match req.input.into_vec() {
+        Ok(v) => v,
+        Err(e) => {
+            respond_error(&mut stream, &e);
+            return;
+        }
+    };
+    let keep_alive = match request_keep_alive(req.keep_alive.as_ref(), None) {
+        Ok(k) => k,
+        Err(e) => {
+            respond_error(&mut stream, &e);
+            return;
+        }
+    };
+    let started = std::time::Instant::now();
+    let (vectors, total_tokens, _identity) =
+        match compute_embeddings_batch(&runtime, &req.model, &inputs, keep_alive) {
+            Ok(v) => v,
+            Err(e) => {
+                respond_error(&mut stream, &e);
+                return;
+            }
+        };
+    let resp = serde_json::json!({
+        "model": req.model,
+        "embeddings": vectors,
+        "total_duration": started.elapsed().as_nanos() as u64,
+        "prompt_eval_count": total_tokens,
+    });
+    let _ = respond_json(&mut stream, 200, "OK", &resp);
+}
+
+fn handle_ollama_embeddings_legacy(runtime: Arc<Runtime>, mut stream: TcpStream, body: &[u8]) {
+    let req: OllamaLegacyEmbeddingsRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => {
+            respond_error(
+                &mut stream,
+                &ChineError::new(
+                    ErrorCode::InvalidRequest,
+                    format!("invalid /api/embeddings request: {e}"),
+                ),
+            );
+            return;
+        }
+    };
+    if req.prompt.is_empty() {
+        respond_error(
+            &mut stream,
+            &ChineError::new(ErrorCode::InvalidRequest, "prompt must be non-empty"),
+        );
+        return;
+    }
+    let keep_alive = match request_keep_alive(req.keep_alive.as_ref(), None) {
+        Ok(k) => k,
+        Err(e) => {
+            respond_error(&mut stream, &e);
+            return;
+        }
+    };
+    let (vectors, _total_tokens, _identity) =
+        match compute_embeddings_batch(&runtime, &req.model, &[req.prompt], keep_alive) {
+            Ok(v) => v,
+            Err(e) => {
+                respond_error(&mut stream, &e);
+                return;
+            }
+        };
+    let resp = serde_json::json!({
+        "embedding": vectors.into_iter().next().unwrap_or_default(),
+    });
+    let _ = respond_json(&mut stream, 200, "OK", &resp);
+}
+
 /// Format the token file path for display; the token value itself is never
 /// printed.
 pub fn token_file_path(runtime: &Runtime) -> PathBuf {
@@ -4658,6 +5020,33 @@ mod tests {
         );
         assert!(cmpl_sse.starts_with("HTTP/1.1 200"), "{cmpl_sse}");
         assert!(cmpl_sse.contains("data: [DONE]"), "{cmpl_sse}");
+
+        // Embeddings endpoints validate schemas and fail closed on the synthetic
+        // test engine (never fabricating fake embedding vectors).
+        let emb_oai = send(
+            "POST",
+            "/v1/embeddings",
+            true,
+            Some(serde_json::json!({"model": "local", "input": "hello"})),
+        );
+        assert!(emb_oai.contains("UNAVAILABLE"), "{emb_oai}");
+        let emb_ollama = send(
+            "POST",
+            "/api/embed",
+            true,
+            Some(serde_json::json!({"model": "local", "input": ["hello", "world"]})),
+        );
+        assert!(emb_ollama.contains("UNAVAILABLE"), "{emb_ollama}");
+        let emb_bad_fmt = send(
+            "POST",
+            "/v1/embeddings",
+            true,
+            Some(serde_json::json!({"model": "local", "input": "hi", "encoding_format": "int8"})),
+        );
+        assert!(emb_bad_fmt.contains("INVALID_REQUEST"), "{emb_bad_fmt}");
+
+        // Base64 helper round-trip sanity check.
+        assert_eq!(encode_f32_base64(&[1.0f32]), "AACAPw==");
 
         shutdown.store(true, Ordering::Relaxed);
         let _ = handle.join();

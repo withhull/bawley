@@ -25,11 +25,21 @@ trap cleanup EXIT
 
 export CHINE_DATA_DIR="$TMP"
 
-echo "=== 1. CLI catalog, import, list, chat (single-turn + multi-turn REPL) ==="
+echo "=== 1. CLI catalog, import, list, info/show, alias/cp, embed, chat ==="
 "$BIN" pull --list >/dev/null
 "$BIN" import "$MODEL" --alias test:model >/dev/null
 "$BIN" list | grep -q "test:model"
 echo "list OK"
+
+"$BIN" info test:model --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert "test:model" in d["aliases"] and d["artifact"]["file_bytes"] > 0, d; print("info OK:", d["artifact"]["arch_id"], d["chat_template"])'
+SHOW_OUT="$("$BIN" show test:model)"
+printf '%s\n' "$SHOW_OUT" | grep -q "artifact id:"
+"$BIN" alias test:model test:copy >/dev/null
+"$BIN" cp test:model test:copy2 >/dev/null
+"$BIN" info test:copy --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert set(["test:model","test:copy","test:copy2"]).issubset(set(d["aliases"])), d; print("alias/cp OK:", d["aliases"])'
+
+EMB_OUT="$("$BIN" embed test:model --memory-budget "$BUDGET" --context 2048 --input "Paris is the capital of France." --json)"
+echo "$EMB_OUT" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["dimensions"] > 0 and abs(d["l2_norm"] - 1.0) < 1e-4 and len(d["embedding"]) == d["dimensions"], d; print("chine embed OK: dim=%d, l2=%.6f, %dms" % (d["dimensions"], d["l2_norm"], d["elapsed_ms"]))'
 
 CHAT_OUT="$("$BIN" chat test:model --memory-budget "$BUDGET" --context 2048 --max-output 16 --message "Reply with only the word: Paris" --json)"
 echo "$CHAT_OUT" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["committed_tokens"] > 0, d; print("chat --message OK:", repr(d["reply"]))'
@@ -52,7 +62,7 @@ curl -fsS "http://127.0.0.1:${PORT}/" | grep -q "Chine is running"
 echo "GET / (Ollama liveness) OK"
 
 python3 - "$PORT" <<'PY'
-import json, sys, urllib.request
+import base64, json, math, struct, sys, urllib.request
 
 port = sys.argv[1]
 base = f"http://127.0.0.1:{port}"
@@ -152,11 +162,65 @@ st, _, b = req("POST", "/v1/messages", {
 d = json.loads(b)
 assert st == 200 and d["type"] == "message", d
 print("Anthropic /v1/messages (JSON) OK:", d["stop_reason"])
+
+# OpenAI: /v1/embeddings (float + base64 + semantic cosine similarity check)
+s1 = "Paris is the capital of France."
+s2 = "France's capital city is Paris."
+s3 = "Quantum mechanics describes subatomic particle wavefunctions."
+st, _, b = req("POST", "/v1/embeddings", {
+    "model": "test:model",
+    "input": [s1, s2, s3]
+})
+d = json.loads(b)
+assert st == 200 and d["object"] == "list" and len(d["data"]) == 3, d
+v1, v2, v3 = [row["embedding"] for row in d["data"]]
+dim = len(v1)
+assert dim > 0 and len(v2) == dim and len(v3) == dim
+dot = lambda a, b: sum(x * y for x, y in zip(a, b))
+n1 = math.sqrt(dot(v1, v1))
+assert abs(n1 - 1.0) < 1e-4, f"expected unit L2 norm, got {n1}"
+cos_sim = dot(v1, v2)
+cos_diff = dot(v1, v3)
+assert cos_sim > cos_diff, f"expected similar pair > dissimilar pair ({cos_sim:.4f} vs {cos_diff:.4f})"
+
+# Verify encoding_format="base64" decodes identically to float
+st, _, b = req("POST", "/v1/embeddings", {
+    "model": "test:model",
+    "input": s1,
+    "encoding_format": "base64"
+})
+d_b64 = json.loads(b)
+raw_bytes = base64.b64decode(d_b64["data"][0]["embedding"])
+v1_b64 = list(struct.unpack(f"<{dim}f", raw_bytes))
+max_b64_diff = max(abs(a - b) for a, b in zip(v1, v1_b64))
+assert max_b64_diff < 1e-6, f"base64 vs float mismatch: {max_b64_diff}"
+print(f"OpenAI /v1/embeddings (float + base64) OK: dim={dim}, cos_sim={cos_sim:.4f} > cos_diff={cos_diff:.4f}")
+
+# Ollama: /api/embed (batch) + /api/embeddings (legacy)
+st, _, b = req("POST", "/api/embed", {
+    "model": "test:model",
+    "input": [s1, s2]
+})
+d_oe = json.loads(b)
+assert st == 200 and len(d_oe["embeddings"]) == 2 and len(d_oe["embeddings"][0]) == dim, d_oe
+print("Ollama /api/embed (batch) OK:", len(d_oe["embeddings"]), "vectors")
+
+st, _, b = req("POST", "/api/embeddings", {
+    "model": "test:model",
+    "prompt": s1
+})
+d_leg = json.loads(b)
+assert st == 200 and len(d_leg["embedding"]) == dim, d_leg
+print("Ollama /api/embeddings (legacy) OK: dim =", len(d_leg["embedding"]))
 PY
 
-echo "=== 3. CLI ps + rm ==="
+echo "=== 3. CLI ps, unload/stop, rm ==="
 "$BIN" ps --port "$PORT" | grep -q "test:model"
 echo "chine ps OK"
+
+"$BIN" unload test:model --port "$PORT" --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["unloaded"] == 1, d; print("chine unload OK")'
+"$BIN" ps --port "$PORT" --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert len(d["loaded_models"]) == 0, d; print("chine ps after unload OK (0 loaded)")'
+"$BIN" stop --port "$PORT" --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["unloaded"] == 0, d; print("chine stop alias OK")'
 
 kill "$SERVER_PID"
 wait "$SERVER_PID" 2>/dev/null || true
