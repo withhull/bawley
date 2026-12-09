@@ -420,6 +420,12 @@ pub fn run_standard_bench(
                 .into(),
         );
     }
+    if runtime.execution_options().speculative_lookup == Some(true) {
+        caveats.push(
+            "ChineCore universal n-gram lookup speculative greedy decoding (ADR-014 item 3): output tokens are identical to plain greedy decoding; decode throughput depends on prompt/output n-gram reuse on this workload"
+                .into(),
+        );
+    }
     if options.ignore_eos {
         caveats.push(
             "ignore-EOS workload: the model's end-of-sequence token did not end generation, so every engine generated the full output count; decode throughput is comparable, output text past EOS is not meaningful"

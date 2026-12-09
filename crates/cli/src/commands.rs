@@ -70,6 +70,7 @@ pub fn dispatch(cmd: &Cmd, json: bool, data_dir: Option<&Path>) -> Result<ExitCo
             kernels,
             storage,
             speculative,
+            speculative_lookup,
         } => run(
             model,
             prompt.clone(),
@@ -83,6 +84,7 @@ pub fn dispatch(cmd: &Cmd, json: bool, data_dir: Option<&Path>) -> Result<ExitCo
             kernels.as_deref(),
             storage.as_deref(),
             *speculative,
+            *speculative_lookup,
             json,
             data_dir,
         ),
@@ -98,6 +100,7 @@ pub fn dispatch(cmd: &Cmd, json: bool, data_dir: Option<&Path>) -> Result<ExitCo
             kernels,
             storage,
             speculative,
+            speculative_lookup,
         } => serve(
             *port,
             *allow_test_engine,
@@ -110,6 +113,7 @@ pub fn dispatch(cmd: &Cmd, json: bool, data_dir: Option<&Path>) -> Result<ExitCo
             kernels.as_deref(),
             storage.as_deref(),
             *speculative,
+            *speculative_lookup,
             json,
             data_dir,
         ),
@@ -158,6 +162,7 @@ pub fn dispatch(cmd: &Cmd, json: bool, data_dir: Option<&Path>) -> Result<ExitCo
             kv_precision,
             ignore_eos,
             speculative,
+            speculative_lookup,
         } => bench(
             model,
             suite,
@@ -174,6 +179,7 @@ pub fn dispatch(cmd: &Cmd, json: bool, data_dir: Option<&Path>) -> Result<ExitCo
             kv_precision.as_deref(),
             *ignore_eos,
             *speculative,
+            *speculative_lookup,
             json,
             data_dir,
         ),
@@ -303,6 +309,7 @@ fn execution_options(
     kernels: Option<&str>,
     storage: Option<&str>,
     speculative: bool,
+    speculative_lookup: bool,
 ) -> Result<chine_supervisor::options::ExecutionOptions> {
     use chine_supervisor::options::ExecutionOptions;
     let (kind, _) = parse_engine(engine)?;
@@ -329,6 +336,7 @@ fn execution_options(
         storage,
         gpu_layers,
         speculative: speculative.then_some(true),
+        speculative_lookup: speculative_lookup.then_some(true),
         ..Default::default()
     };
     options.validate(kind)?;
@@ -872,6 +880,7 @@ fn run(
     kernels: Option<&str>,
     storage: Option<&str>,
     speculative: bool,
+    speculative_lookup: bool,
     json: bool,
     data_dir: Option<&Path>,
 ) -> Result<ExitCode> {
@@ -879,7 +888,14 @@ fn run(
         data_dir,
         engine,
         allow_test_engine,
-        execution_options(engine, gpu_layers, kernels, storage, speculative)?,
+        execution_options(
+            engine,
+            gpu_layers,
+            kernels,
+            storage,
+            speculative,
+            speculative_lookup,
+        )?,
     )?;
     let budget = resolve_budget(&runtime, memory_budget)?;
     let (artifact, adapter) = runtime.resolve_artifact(model)?;
@@ -1106,6 +1122,7 @@ fn serve(
     kernels: Option<&str>,
     storage: Option<&str>,
     speculative: bool,
+    speculative_lookup: bool,
     json: bool,
     data_dir: Option<&Path>,
 ) -> Result<ExitCode> {
@@ -1117,7 +1134,14 @@ fn serve(
         worker_exe: std::env::current_exe().ok(),
         queue_capacity: 4,
         allow_test_engine,
-        execution: execution_options(engine, gpu_layers, kernels, storage, speculative)?,
+        execution: execution_options(
+            engine,
+            gpu_layers,
+            kernels,
+            storage,
+            speculative,
+            speculative_lookup,
+        )?,
         keep_alive: parse_keep_alive(keep_alive)?,
         max_loaded_models,
         pressure_unload: !no_pressure_unload,
@@ -1212,6 +1236,7 @@ fn bench(
     kv_precision: Option<&str>,
     ignore_eos: bool,
     speculative: bool,
+    speculative_lookup: bool,
     json: bool,
     data_dir: Option<&Path>,
 ) -> Result<ExitCode> {
@@ -1221,7 +1246,14 @@ fn bench(
             format!("unknown suite {suite:?}; this build provides standard-v1"),
         ));
     }
-    let mut execution = execution_options(engine, gpu_layers, kernels, storage, speculative)?;
+    let mut execution = execution_options(
+        engine,
+        gpu_layers,
+        kernels,
+        storage,
+        speculative,
+        speculative_lookup,
+    )?;
     if let Some(kv) = kv_precision {
         if !matches!(kv, "f32" | "f16") {
             return Err(ChineError::new(
@@ -1297,7 +1329,7 @@ fn verify(
     json: bool,
     data_dir: Option<&Path>,
 ) -> Result<ExitCode> {
-    let selection = execution_options("chinecore", None, kernels, storage, false)?;
+    let selection = execution_options("chinecore", None, kernels, storage, false, false)?;
     let runtime = open_runtime_with_options(data_dir, "chinecore", false, selection.clone())?;
     let budget = resolve_budget(&runtime, memory_budget)?;
     let (artifact, adapter) = runtime.resolve_artifact(model)?;
@@ -1381,7 +1413,7 @@ fn stats(
     json: bool,
     data_dir: Option<&Path>,
 ) -> Result<ExitCode> {
-    let mut execution = execution_options(engine, None, kernels, storage, false)?;
+    let mut execution = execution_options(engine, None, kernels, storage, false, false)?;
     if !engine.starts_with("llama") {
         execution.profile = Some(true);
     }

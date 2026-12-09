@@ -150,6 +150,12 @@ enum Cmd {
         /// decoding; refused for artifacts without an MTP block.
         #[arg(long)]
         speculative: bool,
+        /// Universal drafter-free n-gram / prompt-lookup speculative greedy
+        /// decoding (ADR-014 item 3): works across every supported model
+        /// family and memory tier with zero extra weights; greedy output is
+        /// token-identical to plain decoding.
+        #[arg(long)]
+        speculative_lookup: bool,
     },
 
     /// Serve the local API on loopback.
@@ -195,6 +201,12 @@ enum Cmd {
         /// decoding; refused for artifacts without an MTP block.
         #[arg(long)]
         speculative: bool,
+        /// Universal drafter-free n-gram / prompt-lookup speculative greedy
+        /// decoding (ADR-014 item 3): works across every supported model
+        /// family and memory tier with zero extra weights; greedy output is
+        /// token-identical to plain decoding.
+        #[arg(long)]
+        speculative_lookup: bool,
     },
 
     /// Verify equivalence: identical token IDs through resident and
@@ -302,6 +314,12 @@ enum Cmd {
         /// decoding; refused for artifacts without an MTP block.
         #[arg(long)]
         speculative: bool,
+        /// Universal drafter-free n-gram / prompt-lookup speculative greedy
+        /// decoding (ADR-014 item 3): works across every supported model
+        /// family and memory tier with zero extra weights; greedy output is
+        /// token-identical to plain decoding.
+        #[arg(long)]
+        speculative_lookup: bool,
     },
 
     /// Show backend statistics and profile counters after a short probe run.

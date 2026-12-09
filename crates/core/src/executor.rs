@@ -82,6 +82,11 @@ struct ChineCoreOptions {
     /// decoding; refused for an artifact without an MTP block.
     #[serde(default)]
     speculative: Option<bool>,
+    /// Universal drafter-free n-gram / prompt-lookup speculative greedy
+    /// decoding (ADR-014 item 3); default off. Works on every Metal engine
+    /// model family with zero extra weights and token-identical greedy output.
+    #[serde(default)]
+    speculative_lookup: Option<bool>,
     /// Decode batch slots (ADR-014 item 1): the number of concurrent
     /// member sessions the engine holds state for — the per-slot KV
     /// planes and recurrent state are priced into the plan's kv_state
@@ -321,6 +326,18 @@ impl InferenceBackend for ChineCore {
             return Err(ChineError::new(
                 ErrorCode::InvalidRequest,
                 "prefill_batch applies only to the Metal kernel path; the resolved CPU kernels execute single-token steps and must not silently ignore it",
+            ));
+        }
+        if !metal_mode && opts.speculative_lookup == Some(true) {
+            return Err(ChineError::new(
+                ErrorCode::InvalidRequest,
+                "speculative_lookup applies only to the Metal kernel path; the resolved CPU kernels execute single-token steps and must not silently ignore it",
+            ));
+        }
+        if opts.speculative == Some(true) && opts.speculative_lookup == Some(true) {
+            return Err(ChineError::new(
+                ErrorCode::InvalidRequest,
+                "speculative (MTP) and speculative_lookup cannot be enabled together",
             ));
         }
         if metal_mode && storage_selection != StorageSelection::Auto {
@@ -946,6 +963,16 @@ fn run_session(
     // A token a speculative cycle already verified; the queue drains
     // the rest of the cycle's commits one per step.
     let mut verified: std::collections::VecDeque<u32> = Default::default();
+    // Universal n-gram lookup speculation history (prompt + emitted tokens).
+    let use_lookup = device_greedy
+        && engine
+            .engine_model()
+            .is_some_and(|m| m.can_lookup_speculate());
+    let mut lookup_history: Vec<u32> = if use_lookup {
+        req.prompt_tokens.clone()
+    } else {
+        Vec::new()
+    };
     let prompt_tokens = &req.prompt_tokens;
     let mut pos = spec.start;
     while pos < prompt_tokens.len() {
@@ -1099,11 +1126,14 @@ fn run_session(
                                 "generation cancelled at a token boundary",
                             ));
                         }
-                        // Speculative greedy (ADR-012 step 3): a cycle
-                        // commits 1..=drafts+1 tokens — the accepted
-                        // draft prefix plus the main model's own next —
-                        // each exactly the token plain greedy decoding
-                        // chooses; the queue drains them one per step.
+                        if use_lookup {
+                            lookup_history.push(token);
+                        }
+                        // Speculative greedy (ADR-012 step 3 / ADR-014 item 3):
+                        // a cycle commits 1..=drafts+1 tokens — the accepted
+                        // draft prefix plus the main model's own next — each
+                        // exactly the token plain greedy decoding chooses; the
+                        // queue drains them one per step.
                         if let Some(t) = verified.pop_front() {
                             next = Some(Some(t));
                             return Ok(());
@@ -1115,12 +1145,41 @@ fn run_session(
                             verified = it.collect::<std::collections::VecDeque<_>>();
                             return Ok(());
                         }
+                        let lookup_max = if use_lookup {
+                            let remaining = (req.max_output_tokens - (i + 1)) as usize;
+                            remaining.saturating_sub(1).min(model.lookup_draft_room())
+                        } else {
+                            0
+                        };
+                        if use_lookup && in_flight.is_none() && lookup_max > 0 {
+                            let drafts =
+                                engine_metal::ngram_lookup_draft(&lookup_history, lookup_max);
+                            if !drafts.is_empty() {
+                                let step = model.verify_drafts_greedy(token, &drafts)?;
+                                let mut it = step.tokens.into_iter();
+                                next = Some(Some(it.next().expect("a cycle commits a token")));
+                                verified = it.collect::<std::collections::VecDeque<_>>();
+                                return Ok(());
+                            }
+                        }
+                        let had_in_flight = in_flight.is_some();
                         let current = match in_flight.take() {
                             Some(p) => p,
                             None => model.submit_greedy(GreedyInput::Token(token))?,
                         };
                         if i + 2 < req.max_output_tokens {
-                            in_flight = Some(model.submit_greedy(GreedyInput::Previous(current))?);
+                            // On a lookup match while a pipelined step is
+                            // already in flight, drain the pipeline instead of
+                            // queueing another single-token step so the next
+                            // token enters verify_drafts_greedy immediately.
+                            let drain_for_lookup = use_lookup
+                                && had_in_flight
+                                && lookup_max > 0
+                                && !engine_metal::ngram_lookup_draft(&lookup_history, 1).is_empty();
+                            if !drain_for_lookup {
+                                in_flight =
+                                    Some(model.submit_greedy(GreedyInput::Previous(current))?);
+                            }
                         }
                         next = Some(model.collect_greedy(current)?);
                         Ok(())
@@ -1401,6 +1460,29 @@ fn engine_mtp_drafts() -> Result<usize> {
     Ok(drafts)
 }
 
+/// Explicit override for universal n-gram lookup verify drafts
+/// (`CHINE_LOOKUP_DRAFTS` in `1..=4`). When unset, `load_engine` picks the
+/// largest draft count in `1..=LOOKUP_DRAFTS` whose exact preflight fits the
+/// admitted `workspaces` reservation (greedy tokens never depend on it).
+fn engine_lookup_drafts_override() -> Result<Option<usize>> {
+    let Ok(raw) = std::env::var("CHINE_LOOKUP_DRAFTS") else {
+        return Ok(None);
+    };
+    let drafts = raw.parse::<usize>().map_err(|_| {
+        ChineError::new(
+            ErrorCode::InvalidRequest,
+            format!("CHINE_LOOKUP_DRAFTS={raw:?} is not a valid integer in 1..=4"),
+        )
+    })?;
+    if !(1..=4).contains(&drafts) {
+        return Err(ChineError::new(
+            ErrorCode::InvalidRequest,
+            "lookup speculative drafts per cycle must be 1..=4",
+        ));
+    }
+    Ok(Some(drafts))
+}
+
 fn check_resident_engine_options(plan: &ExecutionPlan, opts: &ChineCoreOptions) -> Result<()> {
     if plan.mode != ExecutionMode::Resident {
         return Err(ChineError::new(
@@ -1518,6 +1600,7 @@ impl ChineCore {
             KvCache::F16,
             opts.prefix_cache.unwrap_or(true),
             opts.speculative.unwrap_or(false),
+            opts.speculative_lookup.unwrap_or(false),
             opts.decode_slots.unwrap_or(1),
             engine_gemm_f16_operands(opts)?,
             &hybrid_kernel_id(insp),
@@ -1559,6 +1642,7 @@ impl ChineCore {
             kv,
             opts.prefix_cache.unwrap_or(true),
             opts.speculative.unwrap_or(false),
+            opts.speculative_lookup.unwrap_or(false),
             opts.decode_slots.unwrap_or(1),
             engine_gemm_f16_operands(opts)?,
             &qwen3_engine_kernel_id(insp),
@@ -1608,6 +1692,7 @@ impl ChineCore {
             kv,
             opts.prefix_cache.unwrap_or(true),
             opts.speculative.unwrap_or(false),
+            opts.speculative_lookup.unwrap_or(false),
             opts.decode_slots.unwrap_or(1),
             engine_gemm_f16_operands(opts)?,
             &gemma3_engine_kernel_id(insp),
@@ -1629,6 +1714,7 @@ impl ChineCore {
         kv: KvCache,
         prefix_cache: bool,
         speculative: bool,
+        speculative_lookup: bool,
         decode_slots: u32,
         gemm_f16_operands: bool,
         kernel_id: &str,
@@ -1641,14 +1727,48 @@ impl ChineCore {
             )
         })?;
         let arch = graph.architecture.clone();
-        let engine_opts = EngineOptions {
+        let reserved = &plan.budget.reservation_breakdown;
+        let base_opts = EngineOptions {
             kv,
             prefix_cache,
             mtp: speculative,
             mtp_drafts: if speculative { engine_mtp_drafts()? } else { 1 },
+            lookup_drafts: 0,
             gemm_f16_operands,
             decode_slots: decode_slots.max(1) as usize,
         };
+        let (engine_opts, alloc) = if speculative_lookup {
+            if let Some(explicit) = engine_lookup_drafts_override()? {
+                let opts = EngineOptions {
+                    lookup_drafts: explicit,
+                    ..base_opts
+                };
+                let alloc = engine_metal::alloc_plan_with(&graph, source, capacity, opts)?;
+                (opts, alloc)
+            } else {
+                // Tier-adaptive sizing: pick the largest draft count in
+                // 1..=LOOKUP_DRAFTS whose exact preflight fits the admitted
+                // workspaces reservation (dense models always get the full 3;
+                // hybrid GDN models adapt cleanly to context & budget).
+                let mut chosen = None;
+                for cand in (1..=engine_metal::LOOKUP_DRAFTS).rev() {
+                    let opts = EngineOptions {
+                        lookup_drafts: cand,
+                        ..base_opts
+                    };
+                    let alloc = engine_metal::alloc_plan_with(&graph, source, capacity, opts)?;
+                    if alloc.scratch <= reserved.workspaces.bytes() || cand == 1 {
+                        chosen = Some((opts, alloc));
+                        break;
+                    }
+                }
+                chosen.expect("1..=LOOKUP_DRAFTS is non-empty")
+            }
+        } else {
+            let alloc = engine_metal::alloc_plan_with(&graph, source, capacity, base_opts)?;
+            (base_opts, alloc)
+        };
+        let lookup_drafts = engine_opts.lookup_drafts;
         // The identity records the resolved GEMM operand profile, so every
         // later record is self-documenting (ADR-010).
         let kernel_id = format!(
@@ -1656,8 +1776,6 @@ impl ChineCore {
             if gemm_f16_operands { "f16op" } else { "f32op" }
         );
         let kernel_id = kernel_id.as_str();
-        let alloc = engine_metal::alloc_plan_with(&graph, source, capacity, engine_opts)?;
-        let reserved = &plan.budget.reservation_breakdown;
         for (class, need, have) in [
             ("weights", alloc.weights, reserved.weights.bytes()),
             ("kv_state", alloc.state, reserved.kv_state.bytes()),
@@ -1724,6 +1842,11 @@ impl ChineCore {
             note.push_str(
                 "; speculative greedy decoding with the artifact's MTP head (drafts verified with the decode arithmetic; output token-identical to plain greedy decoding)",
             );
+        }
+        if speculative_lookup {
+            note.push_str(&format!(
+                "; universal n-gram prompt-lookup speculative greedy decoding (up to {lookup_drafts} drafts verified per pass with the decode arithmetic; output token-identical to plain greedy decoding)"
+            ));
         }
         if let Some(extra) = tokenizer.pretokenizer_note() {
             note.push_str("; ");

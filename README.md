@@ -106,6 +106,16 @@ met. The remaining ~4% is the at-512 GEMM kernel deficit (FFN down
 
 **Beyond decode and prefill:**
 
+- **Universal prompt-lookup speculative greedy** (`--speculative-lookup`,
+  ADR-014 item 3): drafter-free n-gram suffix lookup + 1-pass verification
+  riding the 4×4 small-batch `mul_mv` kernels. Works across every Metal
+  engine family (`qwen35`, dense `qwen3`, `gemma3`) with zero extra
+  weights, tier-adaptive draft sizing, prefix-cache compatibility, and
+  100% token-identical greedy output. Locally-calibrated (M3 8 GB,
+  in-process release, 64 tokens): **1.09–3.48×** on copy/repeat workloads
+  (`Qwen3-1.7B-Q8_0` 3.48×, `Gemma 3 1B Q8_0` 3.00×, `Gemma 3 1B Q4_0`
+  2.09×, `Qwen3.5-0.8B-Q8_0` 1.69×, `Qwen3.5-2B-Q4_K_M` 1.09×) and
+  **0.97–1.52×** on novel prose.
 - **MTP speculative greedy** (`--speculative`, ADR-012): the artifact's
   own MTP head drafts one token, the engine verifies with its exact
   decode arithmetic, output is token-identical to plain greedy. 0.8B
@@ -137,7 +147,8 @@ chine inspect model.gguf                        # validate without loading weigh
 chine import model.gguf --alias my-model        # atomic, resumable, verified
 chine plan my-model                             # admission, mode, assumptions
 chine run my-model --prompt "..." --engine chinecore --kernels metal
-chine run my-model --prompt "..." --speculative     # MTP greedy, opt-in
+chine run my-model --prompt "..." --speculative        # MTP greedy, opt-in
+chine run my-model --prompt "..." --speculative-lookup # universal n-gram greedy, opt-in
 chine verify my-model --reference              # ChineCore vs llama.cpp logits
 chine bench my-model --engine chinecore          # labeled benchmark record
 chine serve --engine chinecore --kernels metal   # loopback API on 127.0.0.1:8378

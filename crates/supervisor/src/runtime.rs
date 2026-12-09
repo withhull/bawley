@@ -3057,6 +3057,7 @@ mod tests {
                 mtp_drafts: 1,
                 gemm_f16_operands: true,
                 decode_slots: 1,
+                lookup_drafts: 0,
             },
         )
         .unwrap();

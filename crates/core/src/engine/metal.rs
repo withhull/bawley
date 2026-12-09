@@ -47,6 +47,52 @@ pub const PREFILL_BATCH: usize = 512;
 /// for experiments. Served tokens never depend on it.
 pub const MTP_DRAFTS: usize = 1;
 
+/// Default maximum drafted tokens per cycle for universal drafter-free
+/// n-gram / prompt-lookup speculation (ADR-014 item 3): 3 drafts + 1 anchor
+/// token = 4 verify rows, matching one full 4x4 register-tiled small-batch
+/// `mul_mv` tile in a single weight pass. Overridable via
+/// `CHINE_LOOKUP_DRAFTS` (1..=4). Works on every supported model family and
+/// memory tier with zero extra weights.
+pub const LOOKUP_DRAFTS: usize = 3;
+
+/// Maximum tokens scanned backward by [`ngram_lookup_draft`] so lookup stays
+/// strictly O(1)-bounded even at 128K+ context on large-memory Macs.
+const NGRAM_MAX_SCAN: usize = 16_384;
+
+/// Universal drafter-free n-gram / prompt-lookup drafter (ADR-014 item 3):
+/// searches backward from the most recent tail of `history` (within the last
+/// [`NGRAM_MAX_SCAN`] tokens) for the longest matching suffix of length 4, 3,
+/// or 2 and returns up to `max_drafts` continuation tokens that immediately
+/// followed that match. Returns an empty `Vec` when no match exists so the
+/// caller falls back to zero-overhead pipelined single-token decode.
+pub fn ngram_lookup_draft(history: &[u32], max_drafts: usize) -> Vec<u32> {
+    if max_drafts == 0 || history.len() < 3 {
+        return Vec::new();
+    }
+    let len = history.len();
+    let window_start = len.saturating_sub(NGRAM_MAX_SCAN);
+    for n in [4usize, 3, 2] {
+        if len <= n {
+            continue;
+        }
+        let needle = &history[len - n..len];
+        // The match must end strictly before `len` so at least 1 continuation
+        // token exists at `pos + n < len` (and never self-matches `len - n`).
+        let last_start = len - n - 1;
+        if last_start < window_start {
+            continue;
+        }
+        for pos in (window_start..=last_start).rev() {
+            if &history[pos..pos + n] == needle {
+                let avail = len - (pos + n);
+                let take = avail.min(max_drafts);
+                return history[pos + n..pos + n + take].to_vec();
+            }
+        }
+    }
+    Vec::new()
+}
+
 /// Prefill chunks allowed in flight on the GPU at once. Each chunk is one
 /// command buffer of thousands of dispatches, and Metal backs its encoding
 /// with driver memory (~3 MB on the pinned 0.8B) that it then keeps
@@ -739,14 +785,13 @@ impl GdnBlock {
             p.state_f32(state);
             p.state_f32(hist);
         }
-        if opts.mtp {
+        let rollback_slots = opts.rollback_drafts();
+        if rollback_slots > 0 {
             // Rollback buffers: rewritten by every verify, so scratch. Each
-            // holds one snapshot per verify row — the multi-draft rollback
-            // point is only known after the argmaxes. The history side's
-            // slot r is the pre-chunk history shifted by rows 0..=r, built
-            // here (inside this block) where its own input rows are live.
-            p.scratch_f32(state * (opts.mtp_drafts + 1));
-            p.scratch_f32(hist * (opts.mtp_drafts + 1));
+            // holds one snapshot per reject depth (0..drafts); a full accept
+            // keeps the post-chunk state and reads no rollback slot.
+            p.scratch_f32(state * rollback_slots);
+            p.scratch_f32(hist * rollback_slots);
         }
         for elems in Self::scratch_elems(s) {
             p.scratch_f32(elems);
@@ -768,13 +813,13 @@ impl GdnBlock {
         } else {
             None
         };
-        // The rollback pair: one snapshot slot per verify row on each
-        // side (the multi-draft rollback point is only known after the
-        // argmaxes).
-        let rollback = if opts.mtp {
+        // The rollback pair: one snapshot slot per reject depth (0..drafts);
+        // a full accept keeps the post-chunk state and reads no slot.
+        let rollback_slots = opts.rollback_drafts();
+        let rollback = if rollback_slots > 0 {
             Some((
-                zeros(gpu, state * (opts.mtp_drafts + 1))?,
-                zeros(gpu, hist * (opts.mtp_drafts + 1))?,
+                zeros(gpu, state * rollback_slots)?,
+                zeros(gpu, hist * rollback_slots)?,
             ))
         } else {
             None
@@ -1040,6 +1085,12 @@ impl GdnBlock {
         let key = (spec.groups * spec.state_size) as u32;
         let value = (spec.head_v * spec.dt_rank) as u32;
         let rollback = if capture {
+            if nn < 2 {
+                return Err(ChineError::new(
+                    ErrorCode::Internal,
+                    "rollback capture requires at least 2 verify rows",
+                ));
+            }
             let Some(rb) = &self.rollback else {
                 return Err(ChineError::new(
                     ErrorCode::Internal,
@@ -1110,9 +1161,9 @@ impl GdnBlock {
                 &s.gbeta,
                 &self.states[slot as usize],
                 &s.gout,
-                // Every row's post-state lands in its snapshot slot; the
-                // accepted-depth rollback picks one after the argmaxes.
-                (&rb.0, nn - 1),
+                // Every reject depth (rows 0..=nn-2) lands in its snapshot
+                // slot; a full accept keeps the post-chunk state directly.
+                (&rb.0, nn - 2),
                 spec.groups as u32 * spec.state_size as u32 * spec.head_v as u32,
                 spec.groups as u32,
                 spec.state_size as u32,
@@ -2213,6 +2264,26 @@ pub struct EngineOptions {
     /// refuses speculation and prefix reuse (both are single-session in
     /// this build).
     pub decode_slots: usize,
+    /// Universal drafter-free n-gram / prompt-lookup speculation (ADR-014
+    /// item 3): max drafted tokens verified per cycle (0 = disabled,
+    /// 1..=4 = enabled). Works across every unified-engine family (Qwen3.5,
+    /// dense Qwen3, Gemma 3) and memory tier with zero extra weights;
+    /// allocates only verify logits/IDs plus per-layer GDN rollback
+    /// snapshots on hybrid graphs. Refused together with `mtp` or
+    /// `decode_slots > 1`.
+    pub lookup_drafts: usize,
+}
+
+impl EngineOptions {
+    /// Number of GDN rollback snapshot slots required by active speculation
+    /// (0 when neither MTP nor lookup speculation is enabled).
+    fn rollback_drafts(self) -> usize {
+        if self.mtp {
+            self.mtp_drafts
+        } else {
+            self.lookup_drafts
+        }
+    }
 }
 
 impl Default for EngineOptions {
@@ -2224,6 +2295,7 @@ impl Default for EngineOptions {
             mtp_drafts: 1,
             gemm_f16_operands: true,
             decode_slots: 1,
+            lookup_drafts: 0,
         }
     }
 }
@@ -2245,12 +2317,28 @@ pub fn alloc_plan_with(
         )
         .with_action("Batch width is bounded by the mid-batch GEMM kernels."));
     }
-    if opts.decode_slots > 1 && opts.mtp {
+    if opts.lookup_drafts > 4 {
+        return Err(ChineError::new(
+            ErrorCode::InvalidPlan,
+            format!("lookup_drafts {} is outside 0..=4", opts.lookup_drafts),
+        )
+        .with_action("Set CHINE_LOOKUP_DRAFTS in 1..=4 (default 3)."));
+    }
+    if opts.mtp && opts.lookup_drafts > 0 {
+        return Err(ChineError::new(
+            ErrorCode::InvalidPlan,
+            "cannot combine MTP speculative decoding and n-gram lookup speculation in one load",
+        )
+        .with_action("Choose one of --speculative (MTP head) or --speculative-lookup."));
+    }
+    if opts.decode_slots > 1 && (opts.mtp || opts.lookup_drafts > 0) {
         return Err(ChineError::new(
             ErrorCode::InvalidPlan,
             "speculative decoding is single-session; it cannot run inside a decode batch",
         )
-        .with_action("Serve with one of --speculative or batch members, not both."));
+        .with_action(
+            "Serve with one of --speculative / --speculative-lookup or batch members, not both.",
+        ));
     }
     if opts.decode_slots > 1 && opts.prefix_cache {
         return Err(ChineError::new(
@@ -2282,6 +2370,12 @@ pub fn alloc_plan_with(
     PrefillScratch::plan(graph, capacity, &mut p);
     if opts.mtp {
         MtpHead::plan(mtp_spec(graph)?, graph, src, capacity, opts, &mut p)?;
+    }
+    if opts.lookup_drafts > 0 {
+        // Verify logits and argmax ids for 1 anchor + up to `lookup_drafts`
+        // host-supplied drafts (zero extra weights, zero KV cache).
+        p.scratch_f32(graph.vocab * (opts.lookup_drafts + 1));
+        p.scratch_f32(opts.lookup_drafts + 1);
     }
     Ok(GpuAllocPlan {
         weights: p.weights,
@@ -2349,6 +2443,13 @@ pub struct EngineModel {
     mtp_convention: std::cell::Cell<MtpConvention>,
     /// Drafts per cycle (from [`EngineOptions::mtp_drafts`]).
     mtp_drafts: usize,
+    /// Universal lookup speculation verify buffers `(logits, ids)` when
+    /// [`EngineOptions::lookup_drafts`] > 0.
+    lookup_verify: Option<(MetalBuffer, MetalBuffer)>,
+    /// Max drafts per lookup-speculation verify cycle (0 = disabled).
+    lookup_drafts: usize,
+    /// True if any layer is a Gated DeltaNet block needing rollback on reject.
+    has_gdn: bool,
 }
 
 /// The prefix cache's host-side bookkeeping. The snapshot is valid only
@@ -2455,6 +2556,15 @@ impl EngineModel {
         } else {
             None
         };
+        let lookup_verify = if opts.lookup_drafts > 0 {
+            Some((
+                zeros(&gpu, graph.vocab * (opts.lookup_drafts + 1))?,
+                zeros(&gpu, opts.lookup_drafts + 1)?,
+            ))
+        } else {
+            None
+        };
+        let has_gdn = layers.iter().any(|l| matches!(l.mixer, Mixer::Gdn(_)));
         Ok(Self {
             gpu,
             layers,
@@ -2482,6 +2592,9 @@ impl EngineModel {
             mtp_pending: Default::default(),
             mtp_convention: Default::default(),
             mtp_drafts: opts.mtp_drafts,
+            lookup_verify,
+            lookup_drafts: opts.lookup_drafts,
+            has_gdn,
         })
     }
 
@@ -2665,6 +2778,135 @@ impl EngineModel {
         self.mtp_convention.set(conv);
     }
 
+    /// Whether this engine is loaded for universal drafter-free n-gram
+    /// lookup speculation and has room in the session's context for at least
+    /// one drafted token.
+    pub fn can_lookup_speculate(&self) -> bool {
+        self.lookup_verify.is_some()
+            && self.lookup_drafts > 0
+            && self.positions.borrow()[0] + 1 < self.capacity
+    }
+
+    /// Maximum drafts per universal lookup-speculation verify cycle (0 when
+    /// disabled).
+    pub fn lookup_drafts(&self) -> usize {
+        self.lookup_drafts
+    }
+
+    /// Remaining context slots available for drafted tokens after the anchor
+    /// token at `positions[0]`.
+    pub fn lookup_draft_room(&self) -> usize {
+        self.capacity
+            .saturating_sub(self.positions.borrow()[0] + 1)
+            .min(self.lookup_drafts)
+    }
+
+    /// Verify 1..=`lookup_drafts` host-supplied draft tokens after `token` in
+    /// one weight pass using the exact decode arithmetic (ADR-014 item 3).
+    /// Works across every unified-engine family (Qwen3.5 hybrid, dense Qwen3,
+    /// Gemma 3) with zero draft-head weights: commits the longest accepted
+    /// draft prefix plus the main model's own next token (1..=drafts.len()+1
+    /// tokens), rolls back GDN recurrent/conv state on hybrid models when a
+    /// tail is rejected, and leaves attention-only KV planes ready to
+    /// overwrite on the next step. Output is token-identical to plain greedy
+    /// decoding.
+    pub fn verify_drafts_greedy(&self, token: u32, drafts: &[u32]) -> Result<SpecStep> {
+        self.ensure_valid()?;
+        let Some((verify_logits, verify_ids)) = &self.lookup_verify else {
+            return Err(ChineError::new(
+                ErrorCode::InvalidRequest,
+                "lookup speculation verify called on an engine loaded without lookup_drafts",
+            ));
+        };
+        let k = drafts.len();
+        if k == 0 || k > self.lookup_drafts {
+            return Err(ChineError::new(
+                ErrorCode::InvalidRequest,
+                format!(
+                    "lookup draft count {k} is outside 1..={}",
+                    self.lookup_drafts
+                ),
+            ));
+        }
+        let result = (|| {
+            let mut verify_tokens = Vec::with_capacity(k + 1);
+            verify_tokens.push(token);
+            verify_tokens.extend_from_slice(drafts);
+            let p = self.check_tokens(&verify_tokens)?;
+            let (hidden, eps) = (self.graph.hidden, self.graph.eps);
+            let hh = hidden as u32;
+            let vocab = self.graph.vocab as u32;
+            let nn = (k + 1) as u32;
+            let s = &self.prefill;
+            let ctx = self.gpu.context();
+            let encode = || -> Result<()> {
+                for (j, &tok) in verify_tokens.iter().enumerate() {
+                    self.embedding
+                        .row_into(&self.gpu, tok, &s.x, j as u32 * hh)?;
+                }
+                self.scale_embeddings(&s.x, nn * hh)?;
+                let mode = ChunkMode {
+                    chunk_core: true,
+                    exact: true,
+                    capture: self.has_gdn,
+                };
+                for layer in &self.layers {
+                    layer.prefill(&self.gpu, s, nn as usize, p as u32, 0, hidden, eps, mode)?;
+                }
+                ctx.rmsnorm(&s.x, &self.final_norm, &s.h, nn, hh, eps)?;
+                self.head().gemm(&self.gpu, &s.h, verify_logits, nn, true)?;
+                for r in 0..nn {
+                    ctx.argmax_f32_off(
+                        verify_logits,
+                        r * vocab,
+                        vocab,
+                        &self.argmax_partial,
+                        verify_ids,
+                        r,
+                    )?;
+                }
+                Ok(())
+            };
+            if self.grouped.get() {
+                self.gpu.grouped(encode)?;
+            } else {
+                encode()?;
+            }
+            let mut b = vec![0u8; 4 * (k + 1)];
+            verify_ids.download(0, &mut b)?;
+            let mut truth = Vec::with_capacity(k + 1);
+            for r in 0..=k {
+                let v = u32::from_le_bytes([b[4 * r], b[4 * r + 1], b[4 * r + 2], b[4 * r + 3]]);
+                if v == ARGMAX_NONE {
+                    return Err(ChineError::new(
+                        ErrorCode::Internal,
+                        "lookup speculative verify produced a NaN argmax; the session is discarded",
+                    ));
+                }
+                truth.push(v);
+            }
+            let a = (0..k).take_while(|&j| drafts[j] == truth[j]).count();
+            let tokens: Vec<u32> = truth.into_iter().take(a + 1).collect();
+            self.positions.borrow_mut()[0] = p + a + 1;
+            if a < k && self.has_gdn {
+                self.gpu.grouped(|| {
+                    for layer in &self.layers {
+                        layer.roll_back(&self.gpu, a as u32)?;
+                    }
+                    Ok(())
+                })?;
+            }
+            Ok(SpecStep {
+                tokens,
+                accepted: a,
+            })
+        })();
+        if result.is_err() {
+            self.session_valid.set(false);
+        }
+        result
+    }
+
     /// One speculative greedy cycle (ADR-012 step 3, the multi-token
     /// form) after `token`, the last token this session produced. The
     /// MTP head first consumes the pending rows and drafts the token
@@ -2830,9 +3072,9 @@ impl EngineModel {
                 ctx.rmsnorm(&s.x, &self.final_norm, &s.h, nn, hh, eps)?;
                 self.head().gemm(&self.gpu, &s.h, &mtp.logits, nn, true)?;
                 for r in 0..nn {
-                    ctx.copy_f32(&mtp.logits, r * vocab, &self.logits_buf, 0, vocab)?;
-                    ctx.argmax_f32(
-                        &self.logits_buf,
+                    ctx.argmax_f32_off(
+                        &mtp.logits,
+                        r * vocab,
                         vocab,
                         &self.argmax_partial,
                         &mtp.ids,
@@ -3772,6 +4014,7 @@ mod oracle_tests {
             mtp_drafts: 1,
             gemm_f16_operands,
             decode_slots: 1,
+            lookup_drafts: 0,
         };
         let source = crate::qwen35_forward::ArtifactTensorSource::open(&path).unwrap();
         // Dominant weight bytes over the served tensors: the drift
@@ -4734,6 +4977,7 @@ mod chunk_core_tests {
             mtp_drafts: 1,
             gemm_f16_operands,
             decode_slots: 1,
+            lookup_drafts: 0,
         };
         let reg_bound = if gemm_f16_operands { 2e-2 } else { 2e-3 };
         let graph = crate::engine::adapters::qwen35(src.config(), src.layout());
@@ -4915,6 +5159,7 @@ mod qwen3_tests {
                     mtp_drafts: 1,
                     gemm_f16_operands: false,
                     decode_slots: 1,
+                    lookup_drafts: 0,
                 },
             )
             .unwrap();
@@ -4938,6 +5183,7 @@ mod qwen3_tests {
                     mtp_drafts: 1,
                     gemm_f16_operands: false,
                     decode_slots: 1,
+                    lookup_drafts: 0,
                 },
             )
             .unwrap();
@@ -5024,6 +5270,7 @@ mod qwen3_real_tests {
             mtp_drafts: 1,
             gemm_f16_operands: true,
             decode_slots: 1,
+            lookup_drafts: 0,
         };
         let plan = alloc_plan_with(&graph, &source, capacity, engine_opts).unwrap();
         let model = EngineModel::load_with(
@@ -5161,6 +5408,7 @@ mod prefix_cache_tests {
             mtp_drafts: 1,
             gemm_f16_operands: false,
             decode_slots: 1,
+            lookup_drafts: 0,
         };
         let plan = alloc_plan_with(&graph, source, capacity, on).unwrap();
         let off_plan = alloc_plan_with(&graph, source, capacity, EngineOptions::default()).unwrap();
@@ -6078,6 +6326,7 @@ mod batch_real_tests {
             mtp_drafts: 1,
             gemm_f16_operands: true,
             decode_slots: load_slots,
+            lookup_drafts: 0,
         };
         let plan = alloc_plan_with(&qwen35_graph(&source), &source, capacity, opts).unwrap();
         let model = EngineModel::load_with(
@@ -6314,6 +6563,7 @@ mod batch_real_tests {
             mtp_drafts: 1,
             gemm_f16_operands: true,
             decode_slots: members.max(2),
+            lookup_drafts: 0,
         };
         let plan = alloc_plan_with(&qwen35_graph(&source), &source, capacity, opts).unwrap();
         let model = EngineModel::load_with(
@@ -6438,6 +6688,683 @@ mod batch_real_tests {
                 100.0 * *nanos as f64 / total.max(1) as f64,
                 *count as f64 / per
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod lookup_tests {
+    use super::*;
+    use crate::engine::GgufWeights;
+    use crate::qwen35_forward::TensorSource;
+    use chine_manifest::testing::{write_synthetic, SyntheticConfig};
+
+    fn gpu_or_skip() -> bool {
+        if chine_metal::probe().available {
+            return true;
+        }
+        assert!(
+            std::env::var("CHINE_REQUIRE_METAL").is_err(),
+            "CHINE_REQUIRE_METAL is set but no Metal device is available"
+        );
+        eprintln!("skipping: no Metal device");
+        false
+    }
+
+    #[test]
+    fn ngram_lookup_draft_matches_longest_most_recent_suffix() {
+        assert!(ngram_lookup_draft(&[], 3).is_empty());
+        assert!(ngram_lookup_draft(&[42], 3).is_empty());
+        assert!(ngram_lookup_draft(&[1, 2, 3, 4], 3).is_empty());
+        assert!(ngram_lookup_draft(&[1, 2, 3, 1, 2], 0).is_empty());
+
+        // Basic 2-gram match.
+        assert_eq!(
+            ngram_lookup_draft(&[10, 20, 30, 40, 10, 20], 3),
+            vec![30, 40, 10]
+        );
+
+        // Longer n-gram (4-gram) wins over a more recent shorter match (2-gram).
+        let hist = vec![1, 2, 3, 4, 99, 100, 3, 4, 55, 66, 1, 2, 3, 4];
+        assert_eq!(ngram_lookup_draft(&hist, 3), vec![99, 100, 3]);
+        assert_eq!(ngram_lookup_draft(&hist, 2), vec![99, 100]);
+
+        // Among matches of equal n-gram length, the most recent wins.
+        let hist = vec![5, 6, 7, 8, 100, 5, 6, 7, 8, 200, 5, 6, 7, 8];
+        assert_eq!(ngram_lookup_draft(&hist, 3), vec![200, 5, 6]);
+
+        // Match beyond NGRAM_MAX_SCAN is ignored (bounded O(NGRAM_MAX_SCAN) work).
+        let mut long = vec![7, 8, 9, 10, 777];
+        long.resize(NGRAM_MAX_SCAN + 16, 1);
+        long.extend_from_slice(&[7, 8, 9, 10]);
+        assert!(ngram_lookup_draft(&long, 3).is_empty());
+    }
+
+    #[test]
+    fn lookup_speculation_contracts_refuse_before_allocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let q35_path = dir.path().join("q35.gguf");
+        write_synthetic(&q35_path, &SyntheticConfig::tiny_qwen35()).unwrap();
+        let q35_src = crate::qwen35_forward::ArtifactTensorSource::open(&q35_path).unwrap();
+        let q35_graph = crate::engine::adapters::qwen35(q35_src.config(), q35_src.layout());
+
+        // > 4 drafts refused.
+        let err = alloc_plan_with(
+            &q35_graph,
+            &q35_src,
+            32,
+            EngineOptions {
+                lookup_drafts: 5,
+                ..EngineOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.message().contains("0..=4"));
+
+        // Mutually exclusive with MTP.
+        let err = alloc_plan_with(
+            &q35_graph,
+            &q35_src,
+            32,
+            EngineOptions {
+                mtp: true,
+                lookup_drafts: 3,
+                ..EngineOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.message().contains("cannot combine"));
+
+        // Mutually exclusive with decode_slots > 1.
+        let err = alloc_plan_with(
+            &q35_graph,
+            &q35_src,
+            32,
+            EngineOptions {
+                decode_slots: 4,
+                lookup_drafts: 3,
+                ..EngineOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.message().contains("single-session"));
+
+        // Valid on qwen35 with prefix_cache: true; prices rollback + verify scratch.
+        let plain = alloc_plan_with(&q35_graph, &q35_src, 32, EngineOptions::default()).unwrap();
+        let lookup = alloc_plan_with(
+            &q35_graph,
+            &q35_src,
+            32,
+            EngineOptions {
+                prefix_cache: true,
+                lookup_drafts: 3,
+                ..EngineOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(lookup.scratch > plain.scratch);
+
+        // Dense graph (gemma3) adds ONLY lookup_verify bytes (zero GDN rollback).
+        let g3_path = dir.path().join("g3.gguf");
+        write_synthetic(&g3_path, &SyntheticConfig::tiny_gemma3()).unwrap();
+        let g3_insp = chine_manifest::gguf::inspect(&g3_path, &Default::default()).unwrap();
+        let g3_file = std::fs::File::open(&g3_path).unwrap();
+        let g3_src = GgufWeights::with_inspection(&g3_file, &g3_insp).unwrap();
+        let g3_graph = crate::engine::adapters::gemma3(&g3_insp).unwrap();
+        let g3_plain = alloc_plan_with(&g3_graph, &g3_src, 32, EngineOptions::default()).unwrap();
+        let g3_lookup = alloc_plan_with(
+            &g3_graph,
+            &g3_src,
+            32,
+            EngineOptions {
+                lookup_drafts: 3,
+                ..EngineOptions::default()
+            },
+        )
+        .unwrap();
+        let expected_extra = ((3 + 1) * (g3_graph.vocab * 4 + 4)) as u64;
+        assert_eq!(g3_lookup.scratch - g3_plain.scratch, expected_extra);
+        assert_eq!(g3_lookup.state, g3_plain.state);
+        assert_eq!(g3_lookup.weights, g3_plain.weights);
+    }
+
+    fn verify_family_token_identity(label: &str, graph: ModelGraph, src: &dyn WeightSource) {
+        let vocab = graph.vocab as u32;
+        let capacity = PREFILL_BATCH + 32;
+        let opts = EngineOptions {
+            kv: KvCache::F16,
+            prefix_cache: true,
+            mtp: false,
+            mtp_drafts: 1,
+            lookup_drafts: 3,
+            gemm_f16_operands: true,
+            decode_slots: 1,
+        };
+        let plan = alloc_plan_with(&graph, src, capacity, opts).unwrap();
+        let model = EngineModel::load_with(
+            Qwen35Gpu::open().unwrap(),
+            graph,
+            src,
+            capacity,
+            plan.total(),
+            opts,
+        )
+        .unwrap();
+        assert_eq!(
+            model.allocated_bytes(),
+            plan.total(),
+            "{label}: ledger == plan"
+        );
+        assert!(model.can_lookup_speculate(), "{label}: lookup enabled");
+
+        let prompt: Vec<u32> = (0..12u32).map(|i| (i * 17 + 3) % vocab).collect();
+        // 1. Reference plain greedy sequence (16 tokens after prompt).
+        model.reset().unwrap();
+        let first = model.prefill_chunk_greedy(&prompt).unwrap().unwrap();
+        let mut expected = vec![first];
+        for _ in 0..15 {
+            let prev = *expected.last().unwrap();
+            expected.push(model.forward_token_greedy(prev).unwrap().unwrap());
+        }
+
+        // 2. Exercise every accept depth (0, 1, 2, 3) with verify_drafts_greedy,
+        //    plus a plain single-token step after each rollback, asserting exact
+        //    token identity and exact session position after every step.
+        model.reset().unwrap();
+        let got_first = model.prefill_chunk_greedy(&prompt).unwrap().unwrap();
+        assert_eq!(got_first, expected[0], "{label}: first token");
+        let mut got = vec![got_first];
+
+        // Helper: fabricate a wrong token != t.
+        let wrong = |t: u32| (t + 1) % vocab;
+
+        // Depth 0 (all 3 drafts wrong -> full rollback to pos + 1).
+        let anchor = *got.last().unwrap();
+        let step0 = model
+            .verify_drafts_greedy(
+                anchor,
+                &[wrong(expected[1]), wrong(expected[2]), wrong(expected[3])],
+            )
+            .unwrap();
+        assert_eq!(step0.accepted, 0, "{label}: depth 0 accepted");
+        assert_eq!(step0.tokens, vec![expected[1]], "{label}: depth 0 token");
+        got.extend_from_slice(&step0.tokens);
+        assert_eq!(
+            model.positions(),
+            prompt.len() + 1,
+            "{label}: pos after depth 0"
+        );
+
+        // Follow immediately with a plain step to verify rolled-back state is clean.
+        let plain_after_0 = model
+            .forward_token_greedy(*got.last().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            plain_after_0, expected[2],
+            "{label}: plain step after depth 0 rollback"
+        );
+        got.push(plain_after_0);
+
+        // Depth 1 (1st draft right, 2nd wrong -> partial rollback).
+        let idx = got.len(); // next token index to produce (3)
+        let step1 = model
+            .verify_drafts_greedy(
+                *got.last().unwrap(),
+                &[
+                    expected[idx],
+                    wrong(expected[idx + 1]),
+                    wrong(expected[idx + 2]),
+                ],
+            )
+            .unwrap();
+        assert_eq!(step1.accepted, 1, "{label}: depth 1 accepted");
+        assert_eq!(
+            step1.tokens,
+            vec![expected[idx], expected[idx + 1]],
+            "{label}: depth 1 tokens"
+        );
+        got.extend_from_slice(&step1.tokens);
+
+        // Depth 2 (2 drafts right, 3rd wrong -> partial rollback).
+        let idx = got.len();
+        let step2 = model
+            .verify_drafts_greedy(
+                *got.last().unwrap(),
+                &[expected[idx], expected[idx + 1], wrong(expected[idx + 2])],
+            )
+            .unwrap();
+        assert_eq!(step2.accepted, 2, "{label}: depth 2 accepted");
+        assert_eq!(
+            step2.tokens,
+            vec![expected[idx], expected[idx + 1], expected[idx + 2]],
+            "{label}: depth 2 tokens"
+        );
+        got.extend_from_slice(&step2.tokens);
+
+        // Depth 3 (all 3 drafts right -> full accept, no rollback).
+        let idx = got.len();
+        let step3 = model
+            .verify_drafts_greedy(
+                *got.last().unwrap(),
+                &[expected[idx], expected[idx + 1], expected[idx + 2]],
+            )
+            .unwrap();
+        assert_eq!(step3.accepted, 3, "{label}: depth 3 accepted");
+        assert_eq!(
+            step3.tokens,
+            vec![
+                expected[idx],
+                expected[idx + 1],
+                expected[idx + 2],
+                expected[idx + 3]
+            ],
+            "{label}: depth 3 tokens"
+        );
+        got.extend_from_slice(&step3.tokens);
+
+        // Finish remaining tokens via plain decode to ensure state stays identical.
+        while got.len() < expected.len() {
+            let t = model
+                .forward_token_greedy(*got.last().unwrap())
+                .unwrap()
+                .unwrap();
+            got.push(t);
+        }
+        assert_eq!(got, expected, "{label}: full sequence matches plain greedy");
+
+        // 3. Prefix-cache compatibility: extend a prompt past PREFILL_BATCH so
+        //    a prefix snapshot is taken, hit the snapshot on turn 2, then run
+        //    verify_drafts_greedy and confirm identity with cold decode.
+        let p1: Vec<u32> = (0..(PREFILL_BATCH + 4) as u32)
+            .map(|i| (i * 11 + 2) % vocab)
+            .collect();
+        let mut p2 = p1[..PREFILL_BATCH].to_vec();
+        p2.extend_from_slice(&[5 % vocab, 7 % vocab, 9 % vocab]);
+
+        // Cold reference for p2.
+        model.reset().unwrap();
+        let mut cold_first = None;
+        for chunk in p2.chunks(PREFILL_BATCH) {
+            let last = model.positions() + chunk.len() == p2.len();
+            if last {
+                cold_first = model.prefill_chunk_greedy(chunk).unwrap();
+            } else {
+                model.prefill_chunk(chunk, false, &mut Vec::new()).unwrap();
+            }
+        }
+        let mut cold = vec![cold_first.unwrap()];
+        for _ in 0..4 {
+            cold.push(
+                model
+                    .forward_token_greedy(*cold.last().unwrap())
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+
+        // Warm prefix-cache hit: prefill p1 (snapshots at PREFILL_BATCH), then begin_request(p2).
+        model.reset().unwrap();
+        let s1 = model.begin_request(&p1).unwrap();
+        assert_eq!(s1, 0);
+        for chunk in p1.chunks(PREFILL_BATCH) {
+            let last = model.positions() + chunk.len() == p1.len();
+            if last {
+                model.prefill_chunk_greedy(chunk).unwrap();
+            } else {
+                model.prefill_chunk(chunk, false, &mut Vec::new()).unwrap();
+            }
+        }
+        let hit = model.begin_request(&p2).unwrap();
+        assert_eq!(hit, PREFILL_BATCH, "{label}: prefix cache hit");
+        let warm_first = model.prefill_chunk_greedy(&p2[hit..]).unwrap().unwrap();
+        assert_eq!(warm_first, cold[0], "{label}: warm first token");
+        let warm_step = model
+            .verify_drafts_greedy(warm_first, &[cold[1], wrong(cold[2]), cold[3]])
+            .unwrap();
+        assert_eq!(warm_step.accepted, 1);
+        assert_eq!(
+            warm_step.tokens,
+            vec![cold[1], cold[2]],
+            "{label}: warm verify"
+        );
+        let after = model.forward_token_greedy(cold[2]).unwrap().unwrap();
+        assert_eq!(after, cold[3], "{label}: post-warm-verify token");
+    }
+
+    #[test]
+    fn lookup_verify_is_token_identical_across_all_three_families() {
+        if !gpu_or_skip() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Qwen3.5 (hybrid Gated DeltaNet + attention).
+        let q35_path = dir.path().join("q35.gguf");
+        write_synthetic(&q35_path, &SyntheticConfig::tiny_qwen35()).unwrap();
+        let q35_src = crate::qwen35_forward::ArtifactTensorSource::open(&q35_path).unwrap();
+        let q35_graph = crate::engine::adapters::qwen35(q35_src.config(), q35_src.layout());
+        verify_family_token_identity("qwen35", q35_graph, &q35_src);
+
+        // 2. Qwen3 (dense attention).
+        let q3_path = dir.path().join("q3.gguf");
+        write_synthetic(&q3_path, &SyntheticConfig::tiny_qwen3()).unwrap();
+        let q3_insp = chine_manifest::gguf::inspect(&q3_path, &Default::default()).unwrap();
+        let q3_file = std::fs::File::open(&q3_path).unwrap();
+        let registry = chine_manifest::adapter::AdapterRegistry::builtin().unwrap();
+        let (q3_cfg, _) = crate::model::resolve(&q3_insp, &registry).unwrap();
+        let mut q3_names = crate::model::TensorNames::for_layers(q3_cfg.layers);
+        q3_names.resolve(&q3_insp).unwrap();
+        let q3_graph = crate::engine::adapters::qwen3(&q3_cfg, &q3_names, &q3_insp).unwrap();
+        let q3_src = GgufWeights::with_inspection(&q3_file, &q3_insp).unwrap();
+        verify_family_token_identity("qwen3", q3_graph, &q3_src);
+
+        // 3. Gemma 3 (sliding-window + global attention + GeGLU).
+        let g3_path = dir.path().join("g3.gguf");
+        write_synthetic(&g3_path, &SyntheticConfig::tiny_gemma3()).unwrap();
+        let g3_insp = chine_manifest::gguf::inspect(&g3_path, &Default::default()).unwrap();
+        let g3_file = std::fs::File::open(&g3_path).unwrap();
+        let g3_graph = crate::engine::adapters::gemma3(&g3_insp).unwrap();
+        let g3_src = GgufWeights::with_inspection(&g3_file, &g3_insp).unwrap();
+        verify_family_token_identity("gemma3", g3_graph, &g3_src);
+    }
+
+    fn run_plain_pipelined(
+        model: &EngineModel,
+        prompt: &[u32],
+        n_tokens: usize,
+    ) -> (Vec<u32>, f64) {
+        model.reset().unwrap();
+        let chunks: Vec<&[u32]> = prompt.chunks(PREFILL_BATCH).collect();
+        let mut next_tok = None;
+        for (idx, chunk) in chunks.iter().enumerate() {
+            if idx + 1 == chunks.len() {
+                next_tok = model.prefill_chunk_greedy(chunk).unwrap();
+            } else {
+                model.prefill_chunk(chunk, false, &mut Vec::new()).unwrap();
+            }
+        }
+        let t0 = std::time::Instant::now();
+        let mut out = Vec::with_capacity(n_tokens);
+        let mut in_flight: Option<PendingToken> = None;
+        for i in 0..n_tokens {
+            let tok = next_tok.take().unwrap();
+            out.push(tok);
+            if i + 1 < n_tokens {
+                let current = match in_flight.take() {
+                    Some(p) => p,
+                    None => model.submit_greedy(GreedyInput::Token(tok)).unwrap(),
+                };
+                if i + 2 < n_tokens {
+                    in_flight = Some(model.submit_greedy(GreedyInput::Previous(current)).unwrap());
+                }
+                next_tok = model.collect_greedy(current).unwrap();
+            }
+        }
+        model.drain().unwrap();
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        (out, ms)
+    }
+
+    fn run_lookup_pipelined(
+        model: &EngineModel,
+        prompt: &[u32],
+        n_tokens: usize,
+    ) -> (Vec<u32>, f64, usize, usize, usize) {
+        model.reset().unwrap();
+        let chunks: Vec<&[u32]> = prompt.chunks(PREFILL_BATCH).collect();
+        let mut next_tok = None;
+        for (idx, chunk) in chunks.iter().enumerate() {
+            if idx + 1 == chunks.len() {
+                next_tok = model.prefill_chunk_greedy(chunk).unwrap();
+            } else {
+                model.prefill_chunk(chunk, false, &mut Vec::new()).unwrap();
+            }
+        }
+        let t0 = std::time::Instant::now();
+        let mut out = Vec::with_capacity(n_tokens);
+        let mut history = prompt.to_vec();
+        let mut in_flight: Option<PendingToken> = None;
+        let mut verified: std::collections::VecDeque<u32> = Default::default();
+        let mut cycles = 0usize;
+        let mut proposed = 0usize;
+        let mut accepted = 0usize;
+
+        for i in 0..n_tokens {
+            let tok = next_tok.take().unwrap();
+            out.push(tok);
+            if i + 1 < n_tokens {
+                history.push(tok);
+                if let Some(t) = verified.pop_front() {
+                    next_tok = Some(t);
+                    continue;
+                }
+                let remaining = n_tokens - (i + 1);
+                let lookup_max = remaining.saturating_sub(1).min(model.lookup_draft_room());
+                if in_flight.is_none() && lookup_max > 0 {
+                    let drafts = ngram_lookup_draft(&history, lookup_max);
+                    if !drafts.is_empty() {
+                        cycles += 1;
+                        proposed += drafts.len();
+                        let step = model.verify_drafts_greedy(tok, &drafts).unwrap();
+                        accepted += step.accepted;
+                        let mut it = step.tokens.into_iter();
+                        next_tok = Some(it.next().unwrap());
+                        verified = it.collect();
+                        continue;
+                    }
+                }
+                let had_in_flight = in_flight.is_some();
+                let current = match in_flight.take() {
+                    Some(p) => p,
+                    None => model.submit_greedy(GreedyInput::Token(tok)).unwrap(),
+                };
+                if i + 2 < n_tokens {
+                    let drain_for_lookup = had_in_flight
+                        && lookup_max > 0
+                        && !ngram_lookup_draft(&history, 1).is_empty();
+                    if !drain_for_lookup {
+                        in_flight =
+                            Some(model.submit_greedy(GreedyInput::Previous(current)).unwrap());
+                    }
+                }
+                next_tok = model.collect_greedy(current).unwrap();
+            }
+        }
+        model.drain().unwrap();
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        (out, ms, cycles, proposed, accepted)
+    }
+
+    fn bench_real_artifact_lookup(label: &str, path: &std::path::Path) {
+        let insp = chine_manifest::gguf::inspect(path, &Default::default()).unwrap();
+        let file = std::fs::File::open(path).unwrap();
+        let vocab = crate::tokenizer::DecodeVocab::from_gguf(&insp).unwrap();
+        let arch = insp.arch_id().unwrap_or_default();
+        let capacity = 512usize;
+        let opts = EngineOptions {
+            kv: KvCache::F16,
+            prefix_cache: false,
+            mtp: false,
+            mtp_drafts: 1,
+            lookup_drafts: LOOKUP_DRAFTS,
+            gemm_f16_operands: true,
+            decode_slots: 1,
+        };
+        let (model, plan) = if arch == "qwen35" {
+            let src =
+                crate::qwen35_forward::ArtifactTensorSource::with_inspection(&file, &insp).unwrap();
+            let graph = crate::engine::adapters::qwen35(src.config(), src.layout());
+            let plan = alloc_plan_with(&graph, &src, capacity, opts).unwrap();
+            let model = EngineModel::load_with(
+                Qwen35Gpu::open().unwrap(),
+                graph,
+                &src,
+                capacity,
+                plan.total(),
+                opts,
+            )
+            .unwrap();
+            (model, plan)
+        } else if arch == "gemma3" {
+            let graph = crate::engine::adapters::gemma3(&insp).unwrap();
+            let src = GgufWeights::with_inspection(&file, &insp).unwrap();
+            let plan = alloc_plan_with(&graph, &src, capacity, opts).unwrap();
+            let model = EngineModel::load_with(
+                Qwen35Gpu::open().unwrap(),
+                graph,
+                &src,
+                capacity,
+                plan.total(),
+                opts,
+            )
+            .unwrap();
+            (model, plan)
+        } else {
+            let registry = chine_manifest::adapter::AdapterRegistry::builtin().unwrap();
+            let (cfg, _) = crate::model::resolve(&insp, &registry).unwrap();
+            let mut names = crate::model::TensorNames::for_layers(cfg.layers);
+            names.resolve(&insp).unwrap();
+            let graph = crate::engine::adapters::qwen3(&cfg, &names, &insp).unwrap();
+            let src = GgufWeights::with_inspection(&file, &insp).unwrap();
+            let plan = alloc_plan_with(&graph, &src, capacity, opts).unwrap();
+            let model = EngineModel::load_with(
+                Qwen35Gpu::open().unwrap(),
+                graph,
+                &src,
+                capacity,
+                plan.total(),
+                opts,
+            )
+            .unwrap();
+            (model, plan)
+        };
+        assert_eq!(
+            model.allocated_bytes(),
+            plan.total(),
+            "{label}: ledger == plan"
+        );
+        eprintln!(
+            "[{label}] loaded arch={arch} scratch={:.1} MiB (total={:.1} MiB) lookup_drafts={}",
+            plan.scratch as f64 / (1024.0 * 1024.0),
+            plan.total() as f64 / (1024.0 * 1024.0),
+            model.lookup_drafts()
+        );
+
+        // Build genuine vocabulary token sequences without requiring external
+        // pre-tokenizers: look up exact piece bytes in the artifact's own vocab.
+        let find_tok = |needle: &[u8]| -> u32 {
+            (0..model.graph().vocab as u32)
+                .find(|&id| vocab.contains(id) && vocab.token_bytes(id) == needle)
+                .unwrap_or(100)
+        };
+        let encode_pieces = |pieces: &[&str]| -> Vec<u32> {
+            pieces.iter().map(|s| find_tok(s.as_bytes())).collect()
+        };
+        let copy_prompt = encode_pieces(&[
+            "Repeat",
+            " the",
+            " following",
+            " line",
+            ":\n",
+            "The",
+            " quick",
+            " brown",
+            " fox",
+            " jumps",
+            " over",
+            " the",
+            " lazy",
+            " dog",
+            ".\n",
+            "The",
+            " quick",
+            " brown",
+            " fox",
+            " jumps",
+            " over",
+            " the",
+            " lazy",
+            " dog",
+            ".\n",
+            "The",
+            " quick",
+            " brown",
+            " fox",
+            " jumps",
+            " over",
+            " the",
+            " lazy",
+            " dog",
+            ".\n",
+            "The",
+            " quick",
+        ]);
+        let novel_prompt = encode_pieces(&[
+            "Write",
+            " a",
+            " short",
+            " explanation",
+            " of",
+            " how",
+            " mountain",
+            " rivers",
+            " carve",
+            " deep",
+            " valleys",
+            " over",
+            " millions",
+            " of",
+            " years",
+            ":\n",
+        ]);
+
+        const GEN: usize = 64;
+        for (name, prompt) in [("copy/repeat", copy_prompt), ("novel/prose", novel_prompt)] {
+            // Warm up once before timing.
+            let _ = run_plain_pipelined(&model, &prompt, 8);
+            let (plain_ids, plain_ms) = run_plain_pipelined(&model, &prompt, GEN);
+            let (lookup_ids, lookup_ms, cycles, proposed, accepted) =
+                run_lookup_pipelined(&model, &prompt, GEN);
+            assert_eq!(
+                lookup_ids, plain_ids,
+                "[{label} {name}] lookup speculative greedy tokens must be 100% identical to plain greedy"
+            );
+            let plain_tps = (GEN.saturating_sub(1) as f64) * 1e3 / plain_ms;
+            let lookup_tps = (GEN.saturating_sub(1) as f64) * 1e3 / lookup_ms;
+            let speedup = plain_ms / lookup_ms;
+            let acc_pct = if proposed > 0 {
+                100.0 * accepted as f64 / proposed as f64
+            } else {
+                0.0
+            };
+            eprintln!(
+                "[{label} {name:<11}] IDENTICAL ({GEN} tok) | plain {plain_tps:6.1} tok/s ({plain_ms:5.1} ms) | lookup {lookup_tps:6.1} tok/s ({lookup_ms:5.1} ms) | {speedup:.2}x | cycles={cycles} acc={accepted}/{proposed} ({acc_pct:.0}%)"
+            );
+        }
+    }
+
+    #[test]
+    fn real_artifact_lookup_speculation_when_available() {
+        if !gpu_or_skip() {
+            return;
+        }
+        let mut ran = 0usize;
+        for (env_var, label) in [
+            ("CHINE_QWEN35_GGUF", "qwen35"),
+            ("CHINE_QWEN3_GGUF", "qwen3"),
+            ("CHINE_GEMMA3_GGUF", "gemma3"),
+        ] {
+            if let Ok(p) = std::env::var(env_var) {
+                let path = std::path::PathBuf::from(p);
+                if path.exists() {
+                    bench_real_artifact_lookup(label, &path);
+                    ran += 1;
+                }
+            }
+        }
+        if ran == 0 {
+            eprintln!("skipping: set CHINE_QWEN35_GGUF / CHINE_QWEN3_GGUF / CHINE_GEMMA3_GGUF");
         }
     }
 }

@@ -48,6 +48,12 @@ pub struct ExecutionOptions {
     /// token-identical to plain decoding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speculative: Option<bool>,
+    /// Universal drafter-free n-gram / prompt-lookup speculative greedy
+    /// decoding (ADR-014 item 3; engine default off). Works across every
+    /// unified-engine model family and memory tier with zero extra weights;
+    /// greedy output is token-identical to plain decoding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speculative_lookup: Option<bool>,
     /// ChineCore decode batch slots (ADR-014 item 1): the number of
     /// concurrent member sessions the engine holds state for. The
     /// per-slot KV planes and recurrent state are priced into the plan
@@ -73,6 +79,12 @@ impl ExecutionOptions {
                     return Err(ChineError::new(
                         ErrorCode::InvalidRequest,
                         "per-token delay is a reference-test-engine test aid; real engines never simulate slowness",
+                    ));
+                }
+                if self.speculative == Some(true) && self.speculative_lookup == Some(true) {
+                    return Err(ChineError::new(
+                        ErrorCode::InvalidRequest,
+                        "--speculative (MTP head) and --speculative-lookup (n-gram) cannot both be enabled",
                     ));
                 }
                 Ok(())
@@ -106,6 +118,12 @@ impl ExecutionOptions {
                     return Err(ChineError::new(
                         ErrorCode::InvalidRequest,
                         "--speculative applies to the chinecore engine (MTP speculative decoding)",
+                    ));
+                }
+                if self.speculative_lookup.is_some() {
+                    return Err(ChineError::new(
+                        ErrorCode::InvalidRequest,
+                        "--speculative-lookup applies to the chinecore engine (n-gram lookup speculation)",
                     ));
                 }
                 if self.decode_slots.is_some() {
@@ -171,6 +189,9 @@ impl ExecutionOptions {
                 }
                 if let Some(v) = self.speculative {
                     obj.insert("speculative".into(), Value::from(v));
+                }
+                if let Some(v) = self.speculative_lookup {
+                    obj.insert("speculative_lookup".into(), Value::from(v));
                 }
                 if let Some(v) = self.decode_slots {
                     obj.insert("decode_slots".into(), Value::from(v));
@@ -362,6 +383,33 @@ mod tests {
         let parsed: std::result::Result<ExecutionOptions, _> =
             serde_json::from_value(serde_json::json!({"kernels": "metal", "prefill_batch": 4}));
         assert!(parsed.is_err());
+    }
+
+    #[test]
+    fn speculative_lookup_and_decode_slots_validation_contracts() {
+        let lookup = ExecutionOptions {
+            speculative_lookup: Some(true),
+            ..Default::default()
+        };
+        lookup.validate(EngineKind::ChineCore).unwrap();
+        let json = lookup.load_json(EngineKind::ChineCore).unwrap();
+        assert_eq!(json["speculative_lookup"], serde_json::json!(true));
+        assert!(lookup.validate(EngineKind::LlamaCpp).is_err());
+        assert!(lookup.validate(EngineKind::ReferenceTest).is_err());
+
+        let both_spec = ExecutionOptions {
+            speculative: Some(true),
+            speculative_lookup: Some(true),
+            ..Default::default()
+        };
+        assert!(both_spec.validate(EngineKind::ChineCore).is_err());
+
+        let batch = ExecutionOptions {
+            decode_slots: Some(4),
+            ..Default::default()
+        };
+        batch.validate(EngineKind::ChineCore).unwrap();
+        assert!(batch.validate(EngineKind::LlamaCpp).is_err());
     }
 }
 
