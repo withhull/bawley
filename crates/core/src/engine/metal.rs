@@ -2453,15 +2453,28 @@ pub struct EngineModel {
     has_gdn: bool,
 }
 
-/// The prefix cache's host-side bookkeeping. The snapshot is valid only
-/// while the session's KV rows below its boundary still hold exactly
-/// `tokens`; every [`EngineModel::reset`] invalidates it.
+/// The prefix cache's host-side bookkeeping (ADR-012 step 2 + ADR-014 item 2).
+/// Tracks both:
+/// - `live_tokens`: the exact token sequence currently resident in live slot 0
+///   (positions `0..positions[0]`), enabling multi-turn continuation (all
+///   families) and arbitrary partial-prefix LCP reuse (dense/windowed families)
+///   at zero extra GPU memory;
+/// - `tokens`/`valid`: the GDN/MTP device snapshot at the last chunk boundary
+///   (used when a hybrid prompt branches before `live_tokens.len()`).
+///
+/// Every [`EngineModel::reset`] invalidates both.
 #[derive(Default)]
 struct PrefixState {
     /// Tokens of the snapshotted prefix (its length is the boundary, a
     /// multiple of [`PREFILL_BATCH`]); valid only when `valid`.
     tokens: Vec<u32>,
     valid: bool,
+    /// Exact token sequence currently held in live slot 0 (`0..positions[0]`,
+    /// minus at most one pipelined `Previous` token still in `pending_token_slot`).
+    live_tokens: Vec<u32>,
+    /// Token-id slot of an in-flight pipelined `GreedyInput::Previous` step
+    /// whose embedded token has not yet been read back to the host.
+    pending_token_slot: Option<u32>,
     /// The boundary this request's prefill snapshots at, with its tokens.
     planned: Option<Vec<u32>>,
     /// Positions of `planned` already confirmed written by this request's
@@ -2676,51 +2689,118 @@ impl EngineModel {
         Ok(())
     }
 
-    /// Start a request for `prompt` (ADR-012 step 2). With the prefix cache,
-    /// a prompt that strictly extends the snapshotted prefix resumes from
-    /// the snapshot: the Gated DeltaNet state is restored on the device,
-    /// attention KV rows below the boundary are kept, and the returned
-    /// count of positions is already in the session. Otherwise the session
-    /// is reset and 0 is returned. Either way this prompt's prefill will
-    /// snapshot at its last chunk boundary below its length, so prefill
-    /// chunks from the returned position are exactly those a cold prefill
-    /// would run (bit-identical results by construction).
+    /// Start a request for `prompt` (ADR-012 step 2 + ADR-014 item 2).
+    /// Picks the deepest exact cache hit available:
+    /// 1. **Live multi-turn continuation** (all families, zero GPU copy): when
+    ///    `prompt` strictly extends the live session (`live_tokens`), resume
+    ///    directly at `live_tokens.len()` (reusing both the prior prompt and
+    ///    generated assistant tokens).
+    /// 2. **Partial-prefix LCP reuse** (dense/windowed families without GDN,
+    ///    zero GPU copy): rewind `positions[0]` to the longest common prefix
+    ///    `lcp < prompt.len()`, keeping KV rows `0..lcp` intact.
+    /// 3. **GDN/MTP snapshot restore** (hybrid `qwen35` or MTP): when `prompt`
+    ///    strictly extends the snapshotted boundary `tokens`, restore the
+    ///    device snapshot and resume at `tokens.len()` (bit-identical to cold).
+    ///
+    /// Otherwise the session is reset and `0` is returned.
     pub fn begin_request(&self, prompt: &[u32]) -> Result<usize> {
         if !self.prefix_cache || prompt.is_empty() {
             self.reset()?;
             return Ok(0);
         }
-        let hit = {
+        // Complete any trailing pipelined `Previous` step before inspecting
+        // `live_tokens` so `live_tokens.len() == positions[0]` holds strictly.
+        let pending_slot = self.prefix.borrow_mut().pending_token_slot.take();
+        if let Some(slot) = pending_slot {
+            self.drain()?;
+            match self.read_token(slot, None)? {
+                Some(tok) => self.prefix.borrow_mut().live_tokens.push(tok),
+                None => self.prefix.borrow_mut().live_tokens.clear(),
+            }
+        }
+        let pos0 = self.positions.borrow()[0];
+        if self.prefix.borrow().live_tokens.len() != pos0 {
+            self.prefix.borrow_mut().live_tokens.clear();
+        }
+
+        enum HitKind {
+            LiveContinuation(usize),
+            DenseLcp(usize),
+            Snapshot(usize),
+            Miss,
+        }
+
+        let hit_kind = {
             let p = self.prefix.borrow();
-            if p.valid
-                && self.session_valid.get()
-                && prompt.len() > p.tokens.len()
-                && prompt.starts_with(&p.tokens)
+            if !self.session_valid.get() {
+                HitKind::Miss
+            } else if self.mtp.is_none()
+                && !p.live_tokens.is_empty()
+                && prompt.len() > p.live_tokens.len()
+                && prompt.starts_with(&p.live_tokens)
             {
-                p.tokens.len()
+                HitKind::LiveContinuation(p.live_tokens.len())
+            } else if !self.has_gdn && self.mtp.is_none() && !p.live_tokens.is_empty() {
+                let lcp = p
+                    .live_tokens
+                    .iter()
+                    .zip(prompt.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count()
+                    .min(prompt.len() - 1);
+                if lcp > 0 {
+                    HitKind::DenseLcp(lcp)
+                } else {
+                    HitKind::Miss
+                }
+            } else if p.valid && prompt.len() > p.tokens.len() && prompt.starts_with(&p.tokens) {
+                HitKind::Snapshot(p.tokens.len())
             } else {
+                HitKind::Miss
+            }
+        };
+
+        let hit = match hit_kind {
+            HitKind::LiveContinuation(n) => {
+                self.drain()?;
+                self.prefill_in_flight.borrow_mut().clear();
+                self.mtp_pending.borrow_mut().clear();
+                n
+            }
+            HitKind::DenseLcp(n) => {
+                self.drain()?;
+                self.prefill_in_flight.borrow_mut().clear();
+                self.mtp_pending.borrow_mut().clear();
+                self.positions.borrow_mut()[0] = n;
+                self.prefix.borrow_mut().live_tokens.truncate(n);
+                n
+            }
+            HitKind::Snapshot(n) => {
+                self.drain()?;
+                self.prefill_in_flight.borrow_mut().clear();
+                self.mtp_pending.borrow_mut().clear();
+                let restore = || -> Result<()> {
+                    for layer in &self.layers {
+                        layer.copy_snapshot(&self.gpu, false)?;
+                    }
+                    self.mtp_snapshot(false)
+                };
+                if let Err(e) = self.gpu.grouped(restore) {
+                    self.session_valid.set(false);
+                    *self.prefix.borrow_mut() = PrefixState::default();
+                    return Err(e);
+                }
+                self.positions.borrow_mut()[0] = n;
+                let mut p = self.prefix.borrow_mut();
+                p.live_tokens = p.tokens.clone();
+                n
+            }
+            HitKind::Miss => {
+                self.reset()?;
                 0
             }
         };
-        if hit == 0 {
-            self.reset()?;
-        } else {
-            self.drain()?;
-            self.prefill_in_flight.borrow_mut().clear();
-            self.mtp_pending.borrow_mut().clear();
-            let restore = || -> Result<()> {
-                for layer in &self.layers {
-                    layer.copy_snapshot(&self.gpu, false)?;
-                }
-                self.mtp_snapshot(false)
-            };
-            if let Err(e) = self.gpu.grouped(restore) {
-                self.session_valid.set(false);
-                *self.prefix.borrow_mut() = PrefixState::default();
-                return Err(e);
-            }
-            self.positions.borrow_mut()[0] = hit;
-        }
+
         let boundary = (prompt.len() - 1) / PREFILL_BATCH * PREFILL_BATCH;
         let mut p = self.prefix.borrow_mut();
         p.planned = if boundary > hit {
@@ -2894,6 +2974,15 @@ impl EngineModel {
             let a = (0..k).take_while(|&j| drafts[j] == truth[j]).count();
             let tokens: Vec<u32> = truth.into_iter().take(a + 1).collect();
             self.positions.borrow_mut()[0] = p + a + 1;
+            if self.prefix_cache {
+                let mut pref = self.prefix.borrow_mut();
+                if pref.live_tokens.len() == p {
+                    pref.live_tokens.push(token);
+                    pref.live_tokens.extend_from_slice(&drafts[..a]);
+                } else {
+                    pref.live_tokens.clear();
+                }
+            }
             if a < k && self.has_gdn {
                 self.gpu.grouped(|| {
                     for layer in &self.layers {
@@ -3349,6 +3438,27 @@ impl EngineModel {
                 encode()?;
             }
             self.positions.borrow_mut()[0] = pos + 1;
+            if self.prefix_cache {
+                let mut pref = self.prefix.borrow_mut();
+                match input {
+                    GreedyInput::Token(t) => {
+                        if pref.pending_token_slot.is_none() && pref.live_tokens.len() == pos {
+                            pref.live_tokens.push(t);
+                        } else {
+                            pref.live_tokens.clear();
+                            pref.pending_token_slot = None;
+                        }
+                    }
+                    GreedyInput::Previous(prev) => {
+                        if pref.pending_token_slot.is_none() && pref.live_tokens.len() == pos {
+                            pref.pending_token_slot = Some(prev.slot);
+                        } else {
+                            pref.live_tokens.clear();
+                            pref.pending_token_slot = None;
+                        }
+                    }
+                }
+            }
             Ok(PendingToken {
                 commit: self.gpu.context().committed_dispatches(),
                 slot,
@@ -3363,7 +3473,18 @@ impl EngineModel {
     /// Wait for a submitted step only (not for later ones) and read its
     /// greedy token; `None` means every logit was NaN.
     pub fn collect_greedy(&self, pending: PendingToken) -> Result<Option<u32>> {
-        self.read_token(pending.slot, Some(pending.commit))
+        let tok = self.read_token(pending.slot, Some(pending.commit))?;
+        if self.prefix_cache {
+            let mut pref = self.prefix.borrow_mut();
+            if pref.pending_token_slot == Some(pending.slot) {
+                pref.pending_token_slot = None;
+                match tok {
+                    Some(t) => pref.live_tokens.push(t),
+                    None => pref.live_tokens.clear(),
+                }
+            }
+        }
+        Ok(tok)
     }
 
     /// Wait for all submitted work (before a reset or the next session).
@@ -3413,6 +3534,14 @@ impl EngineModel {
             }
             self.deliver(out, pos)?;
             self.positions.borrow_mut()[0] = pos + 1;
+            if self.prefix_cache {
+                let mut pref = self.prefix.borrow_mut();
+                if pref.pending_token_slot.is_none() && pref.live_tokens.len() == pos {
+                    pref.live_tokens.push(token);
+                } else {
+                    pref.live_tokens.clear();
+                }
+            }
             Ok(())
         })();
         self.finish(result)
@@ -3774,6 +3903,14 @@ impl EngineModel {
                     .push_back(self.gpu.context().committed_dispatches());
             }
             self.positions.borrow_mut()[slot as usize] = pos + n;
+            if self.prefix_cache && slot == 0 {
+                let mut pref = self.prefix.borrow_mut();
+                if pref.pending_token_slot.is_none() && pref.live_tokens.len() == pos {
+                    pref.live_tokens.extend_from_slice(tokens);
+                } else {
+                    pref.live_tokens.clear();
+                }
+            }
             {
                 let mut pending = self.mtp_pending.borrow_mut();
                 pending.clear();
@@ -5534,6 +5671,204 @@ mod prefix_cache_tests {
         }
         let source = ArtifactTensorSource::open(&path).unwrap();
         check(&source, 90_000, 1000);
+    }
+
+    fn check_multi_turn_family(
+        label: &str,
+        graph: ModelGraph,
+        src: &dyn WeightSource,
+        is_hybrid: bool,
+    ) {
+        let vocab = graph.vocab as u32;
+        let capacity = PREFILL_BATCH + 128;
+        let opts = EngineOptions {
+            kv: KvCache::F16,
+            prefix_cache: true,
+            mtp: false,
+            mtp_drafts: 1,
+            lookup_drafts: 0,
+            gemm_f16_operands: false,
+            decode_slots: 1,
+        };
+        let plan = alloc_plan_with(&graph, src, capacity, opts).unwrap();
+        let model = EngineModel::load_with(
+            Qwen35Gpu::open().unwrap(),
+            graph,
+            src,
+            capacity,
+            plan.total(),
+            opts,
+        )
+        .unwrap();
+        assert_eq!(
+            model.allocated_bytes(),
+            plan.total(),
+            "{label}: ledger == plan"
+        );
+
+        let run_greedy_pipelined = |prompt: &[u32], start: usize, gen: usize| -> Vec<u32> {
+            assert_eq!(model.positions(), start);
+            let mut pos = start;
+            let mut next_tok = None;
+            while pos < prompt.len() {
+                let next_boundary = (pos / PREFILL_BATCH + 1) * PREFILL_BATCH;
+                let take = PREFILL_BATCH
+                    .min(prompt.len() - pos)
+                    .min(next_boundary - pos);
+                let last = pos + take == prompt.len();
+                let chunk = &prompt[pos..pos + take];
+                if last {
+                    next_tok = model.prefill_chunk_greedy(chunk).unwrap();
+                } else {
+                    model.prefill_chunk(chunk, false, &mut Vec::new()).unwrap();
+                }
+                pos += take;
+            }
+            let mut out = Vec::with_capacity(gen);
+            let mut in_flight: Option<PendingToken> = None;
+            for i in 0..gen {
+                let t = next_tok.take().unwrap();
+                out.push(t);
+                if i + 1 < gen {
+                    let cur = match in_flight.take() {
+                        Some(p) => p,
+                        None => model.submit_greedy(GreedyInput::Token(t)).unwrap(),
+                    };
+                    if i + 2 < gen {
+                        in_flight = Some(model.submit_greedy(GreedyInput::Previous(cur)).unwrap());
+                    }
+                    next_tok = model.collect_greedy(cur).unwrap();
+                }
+            }
+            out
+        };
+
+        // Turn 1: 24 prompt tokens + 8 pipelined generated tokens.
+        // The last generated token (out[7]) was NOT fed back into the model,
+        // so live_tokens holds 24 + 7 = 31 tokens.
+        let turn1: Vec<u32> = (0..24u32).map(|i| (i * 19 + 5) % vocab).collect();
+        assert_eq!(
+            model.begin_request(&turn1).unwrap(),
+            0,
+            "{label}: turn1 cold"
+        );
+        let reply1 = run_greedy_pipelined(&turn1, 0, 8);
+        assert_eq!(model.positions(), 24 + 7, "{label}: turn1 live positions");
+
+        // Turn 2: multi-turn continuation (turn1 + full reply1 + 6 new user tokens).
+        let mut turn2 = turn1.clone();
+        turn2.extend_from_slice(&reply1);
+        turn2.extend((0..6u32).map(|i| (i * 29 + 7) % vocab));
+        let hit2 = model.begin_request(&turn2).unwrap();
+        assert_eq!(
+            hit2,
+            24 + 7,
+            "{label}: Turn 2 hits entire Turn 1 prompt + generated reply (non-512 boundary!)"
+        );
+        let warm_reply2 = run_greedy_pipelined(&turn2, hit2, 6);
+
+        // Compare Turn 2 warm multi-turn output against cold prefill.
+        model.reset().unwrap();
+        let cold_reply2 = run_greedy_pipelined(&turn2, 0, 6);
+        assert_eq!(
+            warm_reply2, cold_reply2,
+            "{label}: Turn 2 multi-turn cache hit must match cold greedy output"
+        );
+
+        // Re-establish Turn 2 live state, then test branching (Turn 3 shares first 16 tokens).
+        model.reset().unwrap();
+        assert_eq!(model.begin_request(&turn2).unwrap(), 0);
+        let _ = run_greedy_pipelined(&turn2, 0, 4);
+        let mut turn3 = turn2[..16].to_vec();
+        turn3.extend((0..12u32).map(|i| (i * 41 + 11) % vocab));
+        // Ensure token 16 genuinely diverges.
+        turn3[16] = (turn2[16] + 1) % vocab;
+        let hit3 = model.begin_request(&turn3).unwrap();
+        if is_hybrid {
+            assert_eq!(
+                hit3, 0,
+                "{label}: hybrid GDN safely misses when branching before any snapshot"
+            );
+        } else {
+            assert_eq!(
+                hit3, 16,
+                "{label}: dense/windowed family reuses arbitrary partial prefix (LCP = 16)"
+            );
+            let warm_reply3 = run_greedy_pipelined(&turn3, hit3, 6);
+            model.reset().unwrap();
+            let cold_reply3 = run_greedy_pipelined(&turn3, 0, 6);
+            assert_eq!(
+                warm_reply3, cold_reply3,
+                "{label}: dense/windowed partial-prefix LCP hit must match cold greedy output"
+            );
+        }
+
+        // Hybrid GDN: crossing PREFILL_BATCH after a Tier-1 hit refreshes the
+        // 512-token snapshot so a subsequent branch past 512 hits cleanly at 512.
+        if is_hybrid {
+            let short_t1: Vec<u32> = (0..40u32).map(|i| (i * 13 + 3) % vocab).collect();
+            assert_eq!(model.begin_request(&short_t1).unwrap(), 0);
+            let r1 = run_greedy_pipelined(&short_t1, 0, 4);
+            let mut long_t2 = short_t1.clone();
+            long_t2.extend_from_slice(&r1);
+            while long_t2.len() < PREFILL_BATCH + 24 {
+                let idx = long_t2.len() as u32;
+                long_t2.push((idx * 23 + 9) % vocab);
+            }
+            let h_t2 = model.begin_request(&long_t2).unwrap();
+            assert_eq!(h_t2, 40 + 3, "{label}: Tier-1 hit before crossing 512");
+            let _ = run_greedy_pipelined(&long_t2, h_t2, 2);
+
+            let mut branch_past_512 = long_t2[..PREFILL_BATCH].to_vec();
+            branch_past_512.extend((0..16u32).map(|i| (i * 53 + 17) % vocab));
+            branch_past_512[PREFILL_BATCH] = (long_t2[PREFILL_BATCH] + 1) % vocab;
+            let h_branch = model.begin_request(&branch_past_512).unwrap();
+            assert_eq!(
+                h_branch, PREFILL_BATCH,
+                "{label}: 512-token snapshot refreshed during Tier-1 continuation"
+            );
+            let warm_b = run_greedy_pipelined(&branch_past_512, h_branch, 4);
+            model.reset().unwrap();
+            let cold_b = run_greedy_pipelined(&branch_past_512, 0, 4);
+            assert_eq!(warm_b, cold_b, "{label}: refreshed snapshot matches cold");
+        }
+    }
+
+    #[test]
+    fn multi_turn_and_partial_prefix_cache_across_all_three_families() {
+        if !gpu_or_skip() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Qwen3.5 (hybrid GDN).
+        let q35_path = dir.path().join("q35.gguf");
+        write_synthetic(&q35_path, &SyntheticConfig::tiny_qwen35()).unwrap();
+        let q35_src = ArtifactTensorSource::open(&q35_path).unwrap();
+        let q35_graph = crate::engine::adapters::qwen35(q35_src.config(), q35_src.layout());
+        check_multi_turn_family("qwen35", q35_graph, &q35_src, true);
+
+        // 2. Qwen3 (dense attention).
+        let q3_path = dir.path().join("q3.gguf");
+        write_synthetic(&q3_path, &SyntheticConfig::tiny_qwen3()).unwrap();
+        let q3_insp = chine_manifest::gguf::inspect(&q3_path, &Default::default()).unwrap();
+        let q3_file = std::fs::File::open(&q3_path).unwrap();
+        let registry = chine_manifest::adapter::AdapterRegistry::builtin().unwrap();
+        let (q3_cfg, _) = crate::model::resolve(&q3_insp, &registry).unwrap();
+        let mut q3_names = crate::model::TensorNames::for_layers(q3_cfg.layers);
+        q3_names.resolve(&q3_insp).unwrap();
+        let q3_graph = crate::engine::adapters::qwen3(&q3_cfg, &q3_names, &q3_insp).unwrap();
+        let q3_src = crate::engine::GgufWeights::with_inspection(&q3_file, &q3_insp).unwrap();
+        check_multi_turn_family("qwen3", q3_graph, &q3_src, false);
+
+        // 3. Gemma 3 (sliding-window + global attention).
+        let g3_path = dir.path().join("g3.gguf");
+        write_synthetic(&g3_path, &SyntheticConfig::tiny_gemma3()).unwrap();
+        let g3_insp = chine_manifest::gguf::inspect(&g3_path, &Default::default()).unwrap();
+        let g3_file = std::fs::File::open(&g3_path).unwrap();
+        let g3_graph = crate::engine::adapters::gemma3(&g3_insp).unwrap();
+        let g3_src = crate::engine::GgufWeights::with_inspection(&g3_file, &g3_insp).unwrap();
+        check_multi_turn_family("gemma3", g3_graph, &g3_src, false);
     }
 }
 

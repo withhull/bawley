@@ -131,10 +131,16 @@ met. The remaining ~4% is the at-512 GEMM kernel deficit (FFN down
   decode arithmetic, output is token-identical to plain greedy. 0.8B
   decode 98–101 vs 76–78 tok/s plain, TTFT +4% (indicative). The 2B has
   no MTP block and is refused.
-- **Prefix cache** (ADR-012): a request that extends the previous
-  request's prefix resumes from a snapshot at a chunk boundary,
-  bit-identical to a cold prefill. A 984-token chat: 0.87–0.93 s cold vs
-  0.33–0.37 s on a hit (0.8B, indicative). Off in `bench`.
+- **Multi-turn & partial-prefix cache** (ADR-012 step 2 + ADR-014 item 2):
+  zero-extra-memory live multi-turn continuation (all three families: reuses
+  prior prompt + generated assistant tokens), arbitrary partial-prefix LCP
+  reuse at any token count (dense `qwen3`, sliding-window `gemma3`), and
+  bit-identical 512-token GDN snapshot restore (`qwen35`). End-to-end HTTP
+  `/v1/chat/completions` (~1,150-token context, M3 8 GB, release,
+  `1st-tok EXACT`): **20.14×** on `Qwen3-0.6B-Q8_0` (`735 → 36.5 ms`),
+  **16.83×** on `Gemma 3 1B Q4_0` (`782 → 46.5 ms`), **5.95×** on
+  `Qwen3.5-2B-Q4_K_M` (`1,540 → 259 ms`), and **5.77×** on
+  `Qwen3.5-0.8B-Q8_0` (`652 → 113 ms`). Off in `bench`.
 - **Cold first request** (worker start, full-payload identity check, GPU
   upload, first prefill): 1.13–1.26 s vs llama.cpp's 0.75–1.40 s in the
   same harness (0.8B).

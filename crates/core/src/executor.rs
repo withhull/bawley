@@ -1093,7 +1093,10 @@ fn run_session(
     let prompt_tokens = &req.prompt_tokens;
     let mut pos = spec.start;
     while pos < prompt_tokens.len() {
-        let take = prefill_batch.min(prompt_tokens.len() - pos);
+        let next_boundary = (pos / prefill_batch + 1) * prefill_batch;
+        let take = prefill_batch
+            .min(prompt_tokens.len() - pos)
+            .min(next_boundary - pos);
         let want = pos + take == prompt_tokens.len();
         pause_loop(ctl, Duration::ZERO)?;
         let chunk = &prompt_tokens[pos..pos + take];
