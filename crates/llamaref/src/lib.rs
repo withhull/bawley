@@ -837,8 +837,14 @@ impl InferenceBackend for LlamaRef {
             // Expanded as adapters are validated: the Qwen3 dense family,
             // and Qwen3.5 hybrid (qwen35), whose adapter was qualified
             // against this pinned revision (teacher-forced logits, Q35-1D).
-            architectures: vec!["qwen3".to_string(), "qwen35".to_string(), "gemma3".to_string()],
-            moe: false,
+            architectures: vec![
+                "qwen3".to_string(),
+                "qwen35".to_string(),
+                "gemma3".to_string(),
+                "llama".to_string(),
+                "qwen3moe".to_string(),
+            ],
+            moe: true,
             hybrid: true,
             ternary: false,
             requires_gpu: false,

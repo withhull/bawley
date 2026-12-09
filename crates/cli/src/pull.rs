@@ -34,6 +34,67 @@ pub struct PullArgs<'a> {
     pub json: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct CatalogEntry {
+    pub tag: &'static str,
+    pub repo: &'static str,
+    pub quant: &'static str,
+    pub notes: &'static str,
+}
+
+/// Built-in verified short-name catalog for `chine pull <tag>`. Every pull
+/// still resolves live Hugging Face LFS SHA-256 metadata and verifies the full
+/// file digest before atomic import.
+pub const CATALOG: &[CatalogEntry] = &[
+    CatalogEntry {
+        tag: "qwen3:0.6b",
+        repo: "Qwen/Qwen3-0.6B-GGUF",
+        quant: "Q8_0",
+        notes: "Dense Qwen3 0.6B (Q8_0, ~610 MiB)",
+    },
+    CatalogEntry {
+        tag: "qwen3:1.7b",
+        repo: "Qwen/Qwen3-1.7B-GGUF",
+        quant: "Q8_0",
+        notes: "Dense Qwen3 1.7B (Q8_0, ~1.7 GiB)",
+    },
+    CatalogEntry {
+        tag: "qwen3.5:0.8b",
+        repo: "unsloth/Qwen3.5-0.8B-GGUF",
+        quant: "Q4_K_M",
+        notes: "Hybrid Qwen3.5 0.8B (Q4_K_M, ~524 MiB)",
+    },
+    CatalogEntry {
+        tag: "qwen3.5:2b",
+        repo: "unsloth/Qwen3.5-2B-GGUF",
+        quant: "Q4_K_M",
+        notes: "Hybrid Qwen3.5 2B (Q4_K_M, ~1.2 GiB)",
+    },
+    CatalogEntry {
+        tag: "gemma3:1b",
+        repo: "unsloth/gemma-3-1b-it-GGUF",
+        quant: "Q4_0",
+        notes: "Gemma 3 1B Instruct (Q4_0, ~688 MiB)",
+    },
+    CatalogEntry {
+        tag: "llama3.2:1b",
+        repo: "bartowski/Llama-3.2-1B-Instruct-GGUF",
+        quant: "Q4_K_M",
+        notes: "Llama 3.2 1B Instruct (Q4_K_M, ~770 MiB)",
+    },
+    CatalogEntry {
+        tag: "llama3.2:3b",
+        repo: "bartowski/Llama-3.2-3B-Instruct-GGUF",
+        quant: "Q4_K_M",
+        notes: "Llama 3.2 3B Instruct (Q4_K_M, ~1.9 GiB)",
+    },
+];
+
+pub fn lookup_catalog(raw: &str) -> Option<&'static CatalogEntry> {
+    let trimmed = raw.trim();
+    CATALOG.iter().find(|e| e.tag.eq_ignore_ascii_case(trimmed))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PullSource {
     HuggingFace { repo: String, file: Option<String> },
@@ -42,6 +103,7 @@ pub enum PullSource {
 }
 
 /// Parse a user-supplied pull reference:
+/// - catalog tag (`qwen3.5:2b`, `llama3.2:1b`, `gemma3:1b`, etc.)
 /// - `hf://org/repo/file.gguf` or `hf://org/repo:file.gguf` or `hf://org/repo`
 /// - `org/repo:file.gguf` or `org/repo/file.gguf` or `org/repo`
 /// - `http://...` / `https://...`
@@ -53,6 +115,12 @@ pub fn parse_pull_ref(raw: &str) -> Result<PullSource> {
             ErrorCode::InvalidRequest,
             "pull reference cannot be empty",
         ));
+    }
+    if let Some(entry) = lookup_catalog(trimmed) {
+        return Ok(PullSource::HuggingFace {
+            repo: entry.repo.to_string(),
+            file: None,
+        });
     }
     if let Some(rest) = trimmed.strip_prefix("file://") {
         let p = PathBuf::from(rest);
@@ -391,10 +459,12 @@ fn sanitize_download_name(name: &str) -> String {
 }
 
 pub fn run_pull(layout: &StoreLayout, args: &PullArgs<'_>) -> Result<serde_json::Value> {
+    let catalog = lookup_catalog(args.reference);
     let source = parse_pull_ref(args.reference)?;
     let env_token = std::env::var("HF_TOKEN").ok();
     let token = args.token.or(env_token.as_deref());
     let expected_override = args.expected_sha256.map(validate_sha256_hex).transpose()?;
+    let effective_quant = args.quant.or_else(|| catalog.map(|c| c.quant));
 
     let (download_url, filename, expected_sha256, expected_size, source_uri, local_direct) =
         match source {
@@ -425,7 +495,7 @@ pub fn run_pull(layout: &StoreLayout, args: &PullArgs<'_>) -> Result<serde_json:
                     )
                 })?;
                 let hint = args.file.or(file.as_deref());
-                let entry = select_hf_gguf(&entries, &repo, hint, args.quant)?;
+                let entry = select_hf_gguf(&entries, &repo, hint, effective_quant)?;
                 let lfs_oid = entry
                     .lfs
                     .as_ref()
@@ -508,6 +578,7 @@ pub fn run_pull(layout: &StoreLayout, args: &PullArgs<'_>) -> Result<serde_json:
     let alias = args
         .alias
         .clone()
+        .or_else(|| catalog.map(|c| c.tag.to_string()))
         .unwrap_or_else(|| default_alias_for_filename(&filename));
     let registry = AdapterRegistry::builtin()?;
     let outcome = import_local(

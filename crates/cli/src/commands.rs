@@ -45,6 +45,7 @@ pub fn dispatch(cmd: &Cmd, json: bool, data_dir: Option<&Path>) -> Result<ExitCo
         ),
         Cmd::Pull {
             reference,
+            list,
             alias,
             file,
             quant,
@@ -53,7 +54,8 @@ pub fn dispatch(cmd: &Cmd, json: bool, data_dir: Option<&Path>) -> Result<ExitCo
             token,
             quiet,
         } => pull_cmd(
-            reference,
+            reference.as_deref(),
+            *list,
             alias.clone(),
             file.as_deref(),
             quant.as_deref(),
@@ -61,6 +63,42 @@ pub fn dispatch(cmd: &Cmd, json: bool, data_dir: Option<&Path>) -> Result<ExitCo
             sha256.as_deref(),
             token.as_deref(),
             *quiet,
+            json,
+            data_dir,
+        ),
+        Cmd::List => list_models_cmd(json, data_dir),
+        Cmd::Rm { model } => rm_model_cmd(model, json, data_dir),
+        Cmd::Ps { port } => ps_cmd(*port, json, data_dir),
+        Cmd::Chat {
+            model,
+            system,
+            message,
+            temperature,
+            top_p,
+            memory_budget,
+            context,
+            max_output,
+            allow_test_engine,
+            engine,
+            kernels,
+            speculative,
+            speculative_lookup,
+            kv_precision,
+        } => chat_cmd(
+            model,
+            system.as_deref(),
+            message.as_deref(),
+            *temperature,
+            *top_p,
+            memory_budget.as_deref(),
+            *context,
+            *max_output,
+            *allow_test_engine,
+            engine.as_deref(),
+            kernels.as_deref(),
+            *speculative,
+            *speculative_lookup,
+            kv_precision.as_deref(),
             json,
             data_dir,
         ),
@@ -128,6 +166,7 @@ pub fn dispatch(cmd: &Cmd, json: bool, data_dir: Option<&Path>) -> Result<ExitCo
             memory_budget,
             context,
             kv_precision,
+            no_auth,
         } => serve(
             *port,
             *allow_test_engine,
@@ -145,6 +184,7 @@ pub fn dispatch(cmd: &Cmd, json: bool, data_dir: Option<&Path>) -> Result<ExitCo
             memory_budget.as_deref(),
             *context,
             kv_precision.as_deref(),
+            *no_auth,
             json,
             data_dir,
         ),
@@ -728,7 +768,8 @@ fn resolve_or_import_artifact(
 
 #[allow(clippy::too_many_arguments)]
 fn pull_cmd(
-    reference: &str,
+    reference: Option<&str>,
+    list: bool,
     alias: Option<String>,
     file: Option<&str>,
     quant: Option<&str>,
@@ -739,6 +780,44 @@ fn pull_cmd(
     json: bool,
     data_dir: Option<&Path>,
 ) -> Result<ExitCode> {
+    if list {
+        if json {
+            let entries: Vec<serde_json::Value> = crate::pull::CATALOG
+                .iter()
+                .map(|e| {
+                    serde_json::json!({
+                        "tag": e.tag,
+                        "repo": e.repo,
+                        "quant": e.quant,
+                        "notes": e.notes,
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({"catalog": entries})).map_err(
+                    |e| chine_manifest::error::json_error(e, ErrorCode::Internal, "json")
+                )?
+            );
+        } else {
+            println!(
+                "{:<16} {:<38} {:<8} NOTES",
+                "TAG", "HUGGING FACE REPO", "QUANT"
+            );
+            for e in crate::pull::CATALOG {
+                println!("{:<16} {:<38} {:<8} {}", e.tag, e.repo, e.quant, e.notes);
+            }
+            println!("\nPull any tag with: chine pull <tag>  (or any hf://org/repo:FILE.gguf)");
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    let Some(reference) = reference else {
+        return Err(ChineError::new(
+            ErrorCode::InvalidRequest,
+            "missing pull reference",
+        )
+        .with_action("Pass a catalog tag (`chine pull --list`), `org/repo:FILE.gguf`, or an https:// URL."));
+    };
     let layout = open_layout(data_dir)?;
     let out = crate::pull::run_pull(
         &layout,
@@ -1277,6 +1356,7 @@ fn serve(
     memory_budget: Option<&str>,
     context: u64,
     kv_precision: Option<&str>,
+    no_auth: bool,
     json: bool,
     data_dir: Option<&Path>,
 ) -> Result<ExitCode> {
@@ -1323,7 +1403,8 @@ fn serve(
         pressure_unload: !no_pressure_unload,
         ..Default::default()
     })?;
-    let server = chine_supervisor::api::ApiServer::bind(runtime.clone(), port, None)?;
+    let server =
+        chine_supervisor::api::ApiServer::bind_with_auth(runtime.clone(), port, None, !no_auth)?;
     let addr = server.local_addr();
     let token_file = chine_supervisor::api::token_file_path(&runtime);
 
@@ -1334,6 +1415,7 @@ fn serve(
             serde_json::to_string_pretty(&serde_json::json!({
                 "listening": addr.to_string(),
                 "token_file": token_file.display().to_string(),
+                "auth_required": !no_auth,
                 "allow_test_engine": allow_test_engine,
                 "engine_mode": runtime.engine_mode_label_str(),
                 "backend": identity.engine,
@@ -1348,11 +1430,19 @@ fn serve(
         );
     } else {
         println!("chine serve: listening on http://{addr}");
-        println!(
-            "token file: {} (Authorization: Bearer <token>)",
-            token_file.display()
-        );
-        println!("routes: GET /healthz, GET /v1/models, POST /v1/chat/completions, POST /v1/messages, GET /control/status, POST /control/cancel, GET /control/bench/latest");
+        if no_auth {
+            println!("auth: DISABLED (--no-auth, loopback 127.0.0.1 only)");
+        } else {
+            println!(
+                "token file: {} (Authorization: Bearer <token> or x-api-key: <token>)",
+                token_file.display()
+            );
+        }
+        println!("routes:");
+        println!("  OpenAI:    GET /v1/models, POST /v1/chat/completions, POST /v1/completions");
+        println!("  Anthropic: POST /v1/messages");
+        println!("  Ollama:    GET /, GET /api/version, GET /api/tags, GET /api/ps, POST /api/show, POST /api/generate, POST /api/chat");
+        println!("  Control:   GET /healthz, GET /control/status, POST /control/load, POST /control/unload, POST /control/cancel");
         println!(
             "engine: {} ({}) | test-engine accepted: {}",
             identity.engine,
@@ -1363,15 +1453,20 @@ fn serve(
                 "no"
             }
         );
-        if !chine_backend::is_synthetic_engine(&identity.engine) {
-            println!(
-                "note: experimental backend — real weights, scalar reference kernels, uncertified"
-            );
-        }
         println!(
-            "default request budget: {} (hardware-adaptive; override per request)",
+            "default request budget: {} (hardware-adaptive; override via --memory-budget)",
             runtime.default_budget
         );
+        if no_auth {
+            println!("connect: OLLAMA_HOST=http://{addr}  OPENAI_BASE_URL=http://{addr}/v1  ANTHROPIC_BASE_URL=http://{addr}");
+        } else {
+            println!(
+                "connect: export CHINE_TOKEN=$(cat \"{}\")",
+                token_file.display()
+            );
+            println!("         OPENAI_BASE_URL=http://{addr}/v1 OPENAI_API_KEY=$CHINE_TOKEN");
+            println!("         ANTHROPIC_BASE_URL=http://{addr} ANTHROPIC_AUTH_TOKEN=$CHINE_TOKEN");
+        }
         println!("press ctrl-c to stop");
     }
 
@@ -1820,6 +1915,419 @@ fn cache_prune(dry_run: bool, json: bool, data_dir: Option<&Path>) -> Result<Exi
             report.skipped_active
         );
     }
+    Ok(ExitCode::SUCCESS)
+}
+
+// ---------------- list / rm / ps / chat ----------------
+
+fn list_models_cmd(json: bool, data_dir: Option<&Path>) -> Result<ExitCode> {
+    let layout = open_layout(data_dir)?;
+    let reg = aliases::AliasRegistry::load(&layout)?;
+    let mut rev: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for (alias, id) in &reg.aliases {
+        rev.entry(id.as_str().to_string())
+            .or_default()
+            .push(alias.clone());
+    }
+    let manifests = aliases::list_manifests(&layout)?;
+    if json {
+        let rows: Vec<serde_json::Value> = manifests
+            .iter()
+            .map(|m| {
+                let id = m.artifact_id.as_str();
+                serde_json::json!({
+                    "aliases": rev.get(id).cloned().unwrap_or_default(),
+                    "artifact_id": id,
+                    "arch_id": m.arch_id,
+                    "quant_label": m.quant_label,
+                    "file_bytes": m.file_bytes,
+                    "context_length": m.advertised_context_length,
+                    "file_name": m.file_name,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({"models": rows})).map_err(|e| {
+                chine_manifest::error::json_error(e, ErrorCode::Internal, "json")
+            })?
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    if manifests.is_empty() {
+        println!("no models installed yet. Pull one with: chine pull --list");
+        return Ok(ExitCode::SUCCESS);
+    }
+    println!(
+        "{:<24} {:<14} {:<10} {:<8} {:<10} CONTEXT",
+        "NAME", "ID", "ARCH", "QUANT", "SIZE"
+    );
+    for m in &manifests {
+        let id = m.artifact_id.as_str();
+        let name = rev
+            .get(id)
+            .and_then(|v| v.first())
+            .cloned()
+            .unwrap_or_else(|| m.file_name.clone());
+        let short_id = &id[..id.len().min(12)];
+        let arch = m.arch_id.as_deref().unwrap_or("unknown");
+        let quant = m.quant_label.as_deref().unwrap_or("unknown");
+        let ctx = m
+            .advertised_context_length
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "-".into());
+        println!(
+            "{:<24} {:<14} {:<10} {:<8} {:<10} {}",
+            name,
+            short_id,
+            arch,
+            quant,
+            Bytes(m.file_bytes),
+            ctx
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn rm_model_cmd(model: &str, json: bool, data_dir: Option<&Path>) -> Result<ExitCode> {
+    let layout = open_layout(data_dir)?;
+    let report = aliases::remove_model(&layout, model)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| {
+                chine_manifest::error::json_error(e, ErrorCode::Internal, "json")
+            })?
+        );
+    } else {
+        println!(
+            "removed {} (reclaimed {}, aliases removed: {})",
+            report.artifact_id,
+            Bytes(report.reclaimed_bytes),
+            if report.removed_aliases.is_empty() {
+                "none".to_string()
+            } else {
+                report.removed_aliases.join(", ")
+            }
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn ps_cmd(port: u16, json: bool, data_dir: Option<&Path>) -> Result<ExitCode> {
+    let layout = open_layout(data_dir)?;
+    let token_path = layout.control_dir().join("api-token");
+    let token = std::fs::read_to_string(&token_path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).map_err(|e| {
+        ChineError::new(
+            ErrorCode::Unavailable,
+            format!("no local chine server listening on 127.0.0.1:{port}: {e}"),
+        )
+        .with_action("Start one with `chine serve` (or pass `--port` if running on another port).")
+    })?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let auth_hdr = token
+        .as_deref()
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
+    let req = format!(
+        "GET /control/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth_hdr}Connection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).map_err(ChineError::from)?;
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).map_err(ChineError::from)?;
+    let body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or(&raw);
+    let val: serde_json::Value = serde_json::from_str(body).map_err(|e| {
+        chine_manifest::error::json_error(e, ErrorCode::Internal, "control/status response")
+    })?;
+    if !raw.starts_with("HTTP/1.1 200") {
+        let msg = val["error"]["message"]
+            .as_str()
+            .unwrap_or("server rejected /control/status");
+        return Err(ChineError::new(ErrorCode::Unavailable, msg.to_string()));
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&val).map_err(|e| {
+                chine_manifest::error::json_error(e, ErrorCode::Internal, "json")
+            })?
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    let reg = aliases::AliasRegistry::load(&layout).unwrap_or_default();
+    let rev: std::collections::BTreeMap<&str, &str> = reg
+        .aliases
+        .iter()
+        .map(|(a, id)| (id.as_str(), a.as_str()))
+        .collect();
+    let loaded = val["loaded_models"].as_array().cloned().unwrap_or_default();
+    if loaded.is_empty() {
+        println!(
+            "chine serve on 127.0.0.1:{port}: no models currently loaded (governor: {})",
+            val["governor_state"].as_str().unwrap_or("unknown")
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    println!(
+        "{:<24} {:<14} {:<12} {:<10} EXPIRES",
+        "NAME", "ID", "MEMORY", "IDLE"
+    );
+    for m in &loaded {
+        let id = m["artifact_id"].as_str().unwrap_or("");
+        let name = rev.get(id).copied().unwrap_or(&id[..id.len().min(12)]);
+        let bytes = m["charged_bytes"].as_u64().unwrap_or(0);
+        let idle_s = m["idle_ms"].as_u64().unwrap_or(0) / 1000;
+        let exp = match m["expires_in_ms"].as_u64() {
+            Some(ms) => format!("{}s", ms / 1000),
+            None => "forever".into(),
+        };
+        println!(
+            "{:<24} {:<14} {:<12} {:<10} {}",
+            name,
+            &id[..id.len().min(12)],
+            Bytes(bytes),
+            format!("{idle_s}s"),
+            exp
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn chat_cmd(
+    model: &str,
+    system: Option<&str>,
+    single_message: Option<&str>,
+    temperature: f32,
+    top_p: Option<f32>,
+    memory_budget: Option<&str>,
+    context: u64,
+    max_output: u64,
+    allow_test_engine: bool,
+    engine: Option<&str>,
+    kernels: Option<&str>,
+    speculative: bool,
+    speculative_lookup: bool,
+    kv_precision: Option<&str>,
+    json: bool,
+    data_dir: Option<&Path>,
+) -> Result<ExitCode> {
+    use chine_supervisor::bundle::{ChatMessageSpec, ChatRole, RequestSpec};
+    use std::io::BufRead;
+
+    let (engine, kernels) =
+        resolve_cli_engine_and_kernels(engine, kernels, None, allow_test_engine);
+    let (engine_kind, engine_mode) = parse_engine(engine)?;
+    let mut execution =
+        execution_options(engine, None, kernels, None, speculative, speculative_lookup)?;
+    if let Some(kv) = kv_precision {
+        if !matches!(kv, "f32" | "f16" | "q8_0") {
+            return Err(ChineError::new(
+                ErrorCode::InvalidRequest,
+                format!("unknown --kv-precision {kv:?}; use f32, f16, or q8_0"),
+            ));
+        }
+        execution.kv_precision = Some(kv.to_string());
+    }
+    let runtime = Runtime::open(RuntimeOptions {
+        data_dir: data_dir.map(|d| d.to_path_buf()),
+        engine_mode,
+        engine_kind,
+        worker_exe: std::env::current_exe().ok(),
+        allow_test_engine,
+        execution,
+        default_context: context,
+        default_max_output: max_output,
+        ..Default::default()
+    })?;
+    let budget = resolve_budget(&runtime, memory_budget)?;
+    let (artifact, adapter) = resolve_or_import_artifact(&runtime, model)?;
+    let plan = runtime.plan_for(&artifact, &adapter, budget, context, max_output)?;
+    runtime.plan_admitted(&plan)?;
+    runtime.admit_engine(&plan)?;
+    let bundle = runtime.open_bundle(&artifact)?;
+    let artifact_ref = chine_backend::ArtifactRef::from_record(
+        &artifact,
+        &runtime.layout.artifact_payload_path(&artifact.artifact_id),
+    );
+    let sampling = chine_backend::SamplingPolicy { temperature, top_p };
+    sampling.validate()?;
+
+    let mut history: Vec<ChatMessageSpec> = Vec::new();
+    if let Some(sys) = system {
+        if !sys.trim().is_empty() {
+            history.push(ChatMessageSpec::text(ChatRole::System, sys));
+        }
+    }
+
+    let run_turn = |user_text: &str,
+                    history: &mut Vec<ChatMessageSpec>|
+     -> Result<(String, u64, u64, Duration)> {
+        history.push(ChatMessageSpec::text(ChatRole::User, user_text));
+        let seed = chine_manifest::ids::now_unix_ms();
+        let spec = {
+            let guard = bundle.lock().expect("bundle lock");
+            RequestSpec::chat_with_options(
+                &guard,
+                history.clone(),
+                &[],
+                None,
+                max_output,
+                Vec::new(),
+                seed,
+                sampling,
+                !json,
+                context,
+            )?
+        };
+        let prompt_tokens = spec.prompt_tokens.len() as u64;
+        let ticket = runtime.submit()?;
+        let started = Instant::now();
+        let active = runtime.start_run(
+            &ticket,
+            plan.clone(),
+            artifact_ref.clone(),
+            chine_supervisor::runtime::RunRequest {
+                prompt_tokens: spec.prompt_tokens,
+                max_output_tokens: spec.max_output_tokens,
+                stop: spec.stop,
+                seed: spec.seed,
+                sampling: spec.sampling,
+                ignore_eos: false,
+                keep_alive: None,
+                response_format: None,
+            },
+        )?;
+        let mut reply = String::new();
+        let mut committed = 0u64;
+        let stdout = std::io::stdout();
+        let mut out_handle = stdout.lock();
+        loop {
+            if INTERRUPTED.load(Ordering::SeqCst) {
+                active.request_cancel();
+                break;
+            }
+            match active.events.recv_timeout(Duration::from_millis(50)) {
+                Ok(RunEvent::Token { text, .. }) => {
+                    reply.push_str(&text);
+                    if !json {
+                        let _ = out_handle.write_all(text.as_bytes());
+                        let _ = out_handle.flush();
+                    }
+                }
+                Ok(RunEvent::State(_)) => {}
+                Ok(RunEvent::Done { committed: c, .. }) => {
+                    committed = c;
+                    break;
+                }
+                Ok(RunEvent::Error {
+                    code,
+                    message,
+                    action,
+                }) => {
+                    history.pop();
+                    return Err(ChineError::new(
+                        serde_json::from_value::<ErrorCode>(serde_json::Value::String(code))
+                            .unwrap_or(ErrorCode::WorkerFailed),
+                        message,
+                    )
+                    .with_action(action));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        if !json {
+            let _ = writeln!(out_handle);
+        }
+        history.push(ChatMessageSpec::text(ChatRole::Assistant, reply.clone()));
+        Ok((reply, prompt_tokens, committed, started.elapsed()))
+    };
+
+    if let Some(msg) = single_message {
+        let (reply, prompt_tokens, committed, elapsed) = run_turn(msg, &mut history)?;
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "model": model,
+                    "reply": reply,
+                    "prompt_tokens": prompt_tokens,
+                    "committed_tokens": committed,
+                    "elapsed_ms": elapsed.as_millis() as u64,
+                }))
+                .map_err(|e| chine_manifest::error::json_error(
+                    e,
+                    ErrorCode::Internal,
+                    "json"
+                ))?
+            );
+        } else {
+            let tps = committed as f64 / elapsed.as_secs_f64().max(1e-9);
+            eprintln!(
+                "[{prompt_tokens} prompt + {committed} output tok in {:.2}s ({tps:.1} tok/s)]",
+                elapsed.as_secs_f64()
+            );
+        }
+        runtime.shutdown();
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    eprintln!(
+        "chine chat: {model} (mode {}, budget {}, ctx {context}). Commands: /clear, /help, /exit",
+        plan.mode.as_str(),
+        budget
+    );
+    let stdin = std::io::stdin();
+    let mut reader = stdin.lock();
+    let mut line = String::new();
+    loop {
+        if INTERRUPTED.load(Ordering::SeqCst) {
+            break;
+        }
+        eprint!(">>> ");
+        let _ = std::io::stderr().flush();
+        line.clear();
+        let n = reader.read_line(&mut line).map_err(ChineError::from)?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match trimmed {
+            "/exit" | "/quit" => break,
+            "/clear" => {
+                history.retain(|m| m.role == ChatRole::System);
+                eprintln!("(conversation cleared)");
+                continue;
+            }
+            "/help" => {
+                eprintln!("Commands: /clear (reset history), /exit or /quit (exit), Ctrl-D (EOF)");
+                continue;
+            }
+            _ => {}
+        }
+        match run_turn(trimmed, &mut history) {
+            Ok((_reply, prompt_tokens, committed, elapsed)) => {
+                let tps = committed as f64 / elapsed.as_secs_f64().max(1e-9);
+                eprintln!(
+                    "[{prompt_tokens} prompt + {committed} output tok in {:.2}s ({tps:.1} tok/s)]",
+                    elapsed.as_secs_f64()
+                );
+            }
+            Err(e) => {
+                eprintln!("error[{}]: {}", e.code(), e.message());
+            }
+        }
+    }
+    runtime.shutdown();
     Ok(ExitCode::SUCCESS)
 }
 

@@ -86,10 +86,13 @@ enum Cmd {
     /// Pull a GGUF artifact from Hugging Face (or URL) with resumable download
     /// and SHA-256 verification before atomic import (ADR-014 item 8).
     Pull {
-        /// Reference: hf://org/repo[:file.gguf], org/repo[:file.gguf],
-        /// org/repo/file.gguf, https://..., or file:///...
-        reference: String,
-        /// Register an alias for the pulled artifact (defaults to file stem).
+        /// Catalog tag (e.g. qwen3.5:2b, llama3.2:1b, gemma3:1b),
+        /// hf://org/repo[:file.gguf], org/repo[:file.gguf], https://..., or file:///...
+        reference: Option<String>,
+        /// List built-in verified catalog tags and exit.
+        #[arg(long)]
+        list: bool,
+        /// Register an alias for the pulled artifact (defaults to catalog tag or file stem).
         #[arg(long)]
         alias: Option<String>,
         /// Exact filename (or substring) to select when pulling a Hugging Face repo.
@@ -111,6 +114,68 @@ enum Cmd {
         /// Suppress download progress output on stderr.
         #[arg(long)]
         quiet: bool,
+    },
+
+    /// List installed models in the local store.
+    #[command(visible_alias = "ls")]
+    List,
+
+    /// Remove an installed model from the local store (never deletes external source files).
+    Rm {
+        /// Alias or artifact id.
+        model: String,
+    },
+
+    /// Show currently loaded models on a running local `chine serve` daemon.
+    Ps {
+        /// Loopback port of the running `chine serve` instance.
+        #[arg(long, default_value_t = chine_supervisor::api::DEFAULT_PORT)]
+        port: u16,
+    },
+
+    /// Interactive multi-turn terminal chat (prefix-cached across turns).
+    Chat {
+        /// Alias, artifact id, or direct path to a local .gguf file.
+        model: String,
+        /// Optional system prompt prepended to the conversation.
+        #[arg(long)]
+        system: Option<String>,
+        /// Optional single user message (non-interactive one-shot chat turn).
+        #[arg(long)]
+        message: Option<String>,
+        /// Sampling temperature (0.0 = deterministic greedy).
+        #[arg(long, default_value_t = 0.0)]
+        temperature: f32,
+        /// Optional nucleus top-p threshold in (0, 1].
+        #[arg(long)]
+        top_p: Option<f32>,
+        /// Requested process budget (binary units, e.g. 2GiB).
+        #[arg(long)]
+        memory_budget: Option<String>,
+        /// Total sequence allowance in tokens, including output.
+        #[arg(long, default_value_t = 4096)]
+        context: u64,
+        /// Maximum output tokens per turn.
+        #[arg(long, default_value_t = 512)]
+        max_output: u64,
+        /// Accept the reference test engine (synthetic output).
+        #[arg(long)]
+        allow_test_engine: bool,
+        /// Backend: chinecore (default; Metal on Apple Silicon), llama, or reference-test.
+        #[arg(long)]
+        engine: Option<String>,
+        /// Kernel implementation for chinecore: auto, scalar, neon, metal.
+        #[arg(long)]
+        kernels: Option<String>,
+        /// ChineCore speculative greedy decoding with the artifact's MTP head.
+        #[arg(long)]
+        speculative: bool,
+        /// Universal drafter-free n-gram prompt-lookup speculative greedy decoding.
+        #[arg(long)]
+        speculative_lookup: bool,
+        /// Declared KV cache precision (f16, f32, or q8_0 on Metal).
+        #[arg(long)]
+        kv_precision: Option<String>,
     },
 
     /// Pack an imported artifact into the bounded, layout-preserving format.
@@ -263,6 +328,11 @@ enum Cmd {
         /// item 4). q8_0 cuts KV memory by ~47% for long contexts (16K–64K).
         #[arg(long)]
         kv_precision: Option<String>,
+        /// Disable bearer/API-key authentication on loopback (127.0.0.1 only)
+        /// so local Ollama clients, Open WebUI, or Continue.dev can connect
+        /// without configuring an API token. Host/Origin validation stays on.
+        #[arg(long)]
+        no_auth: bool,
     },
 
     /// Verify equivalence: identical token IDs through resident and

@@ -30,9 +30,11 @@ impl Default for AliasRegistry {
 pub fn valid_alias(alias: &str) -> bool {
     !alias.is_empty()
         && alias.len() <= 64
+        && !alias.starts_with(':')
+        && !alias.ends_with(':')
         && alias
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
 }
 
 impl AliasRegistry {
@@ -68,7 +70,7 @@ impl AliasRegistry {
             return Err(ChineError::new(
                 ErrorCode::InvalidRequest,
                 format!(
-                    "alias {alias:?} is invalid: use 1-64 characters of ASCII letters, digits, '-', '_' or '.'"
+                    "alias {alias:?} is invalid: use 1-64 characters of ASCII letters, digits, '-', '_', '.', or ':' (not leading/trailing)"
                 ),
             ));
         }
@@ -190,6 +192,59 @@ pub fn ensure_alias_free(aliases: &AliasRegistry, alias: &str, id: &Id) -> Resul
     Ok(())
 }
 
+/// Summary returned by [`remove_model`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoveReport {
+    pub artifact_id: Id,
+    pub removed_aliases: Vec<String>,
+    pub reclaimed_bytes: u64,
+}
+
+fn dir_size(path: &std::path::Path) -> u64 {
+    let mut total = 0u64;
+    if let Ok(entries) = std::fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                total = total.saturating_add(dir_size(&p));
+            } else if let Ok(meta) = entry.metadata() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+/// Remove an installed model artifact and all store aliases pointing to it.
+/// Never touches original user files outside the managed store.
+pub fn remove_model(layout: &StoreLayout, reference: &str) -> Result<RemoveReport> {
+    let id = resolve_reference(layout, reference)?;
+    let mut aliases = AliasRegistry::load(layout)?;
+    let removed_aliases: Vec<String> = aliases
+        .aliases
+        .iter()
+        .filter_map(|(k, v)| if v == &id { Some(k.clone()) } else { None })
+        .collect();
+    for a in &removed_aliases {
+        aliases.remove(a);
+    }
+    aliases.save(layout)?;
+
+    let dir = layout.artifact_dir(&id);
+    let reclaimed_bytes = if dir.exists() {
+        let sz = dir_size(&dir);
+        std::fs::remove_dir_all(&dir).map_err(ChineError::from)?;
+        sz
+    } else {
+        0
+    };
+    Ok(RemoveReport {
+        artifact_id: id,
+        removed_aliases,
+        reclaimed_bytes,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,8 +252,12 @@ mod tests {
     #[test]
     fn alias_validation() {
         assert!(valid_alias("qwen3-0.6b"));
+        assert!(valid_alias("qwen3.5:2b"));
+        assert!(valid_alias("llama3.2:1b"));
         assert!(valid_alias("model.v2_test"));
         assert!(!valid_alias(""));
+        assert!(!valid_alias(":leading"));
+        assert!(!valid_alias("trailing:"));
         assert!(!valid_alias("has space"));
         assert!(!valid_alias("slash/name"));
         assert!(!valid_alias(&"a".repeat(65)));

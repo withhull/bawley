@@ -723,6 +723,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 pub struct ApiServer {
     runtime: Arc<Runtime>,
     token: String,
+    require_auth: bool,
     listener: TcpListener,
     conn_count: Arc<AtomicU64>,
 }
@@ -732,6 +733,19 @@ impl ApiServer {
         runtime: Arc<Runtime>,
         port: u16,
         token: Option<String>,
+    ) -> Result<Self, ChineError> {
+        Self::bind_with_auth(runtime, port, token, true)
+    }
+
+    /// Bind on `127.0.0.1:port` (always loopback-only). When `require_auth` is
+    /// `false` (explicit user opt-in via `chine serve --no-auth`), local
+    /// harnesses such as Ollama clients or Open WebUI can connect without
+    /// presenting a bearer credential while Host/Origin checks remain enforced.
+    pub fn bind_with_auth(
+        runtime: Arc<Runtime>,
+        port: u16,
+        token: Option<String>,
+        require_auth: bool,
     ) -> Result<Self, ChineError> {
         let token = match token {
             Some(t) => t,
@@ -748,6 +762,7 @@ impl ApiServer {
         Ok(Self {
             runtime,
             token,
+            require_auth,
             listener,
             conn_count: Arc::new(AtomicU64::new(0)),
         })
@@ -786,13 +801,14 @@ impl ApiServer {
                     }
                     let runtime = self.runtime.clone();
                     let token = self.token.clone();
+                    let require_auth = self.require_auth;
                     let count = self.conn_count.clone();
                     count.fetch_add(1, Ordering::Relaxed);
                     std::thread::Builder::new()
                         .name("chine-http".into())
                         .spawn(move || {
                             let _guard = ConnGuard(count);
-                            let _ = handle_connection(runtime, token, stream);
+                            let _ = handle_connection(runtime, token, require_auth, stream);
                         })
                         .map_err(ChineError::from)?;
                 }
@@ -828,6 +844,7 @@ impl Drop for ConnGuard {
 fn handle_connection(
     runtime: Arc<Runtime>,
     token: String,
+    require_auth: bool,
     stream: TcpStream,
 ) -> Result<(), ChineError> {
     stream
@@ -883,43 +900,58 @@ fn handle_connection(
 
     let path = request.path.split('?').next().unwrap_or("").to_string();
 
-    // Public health probe (no auth, no data).
+    // Public health probes (no auth, no data). `GET /` matches Ollama's
+    // liveness probe (`"Chine is running"`).
     if request.method == "GET" && path == "/healthz" {
         let _ = respond_json(&mut stream, 200, "OK", &serde_json::json!({"status":"ok"}));
+        return Ok(());
+    }
+    if request.method == "GET" && path == "/" {
+        let body = b"Chine is running";
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(body);
+        let _ = stream.flush();
         return Ok(());
     }
 
     // Everything else requires the local API token via either
     // `Authorization: Bearer <token>` (OpenAI/control) or `x-api-key: <token>`
-    // (Anthropic / Claude Code).
-    let bearer_ok = request
-        .headers
-        .get("authorization")
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(|presented| constant_time_eq(presented.as_bytes(), token.as_bytes()))
-        .unwrap_or(false);
-    let x_api_key_ok = request
-        .headers
-        .get("x-api-key")
-        .map(|presented| constant_time_eq(presented.as_bytes(), token.as_bytes()))
-        .unwrap_or(false);
-    let authorized = bearer_ok || x_api_key_ok;
-    if !authorized {
-        let _ = respond_json(
-            &mut stream,
-            401,
-            "Unauthorized",
-            &serde_json::json!({
-                "type": "error",
-                "error": {
-                    "type": "authentication_error",
-                    "code": "UNAUTHORIZED",
-                    "message": "missing or invalid API token",
-                    "action": "Pass Authorization: Bearer <token> or x-api-key: <token> from the control directory api-token file."
-                }
-            }),
-        );
-        return Ok(());
+    // (Anthropic / Claude Code), unless explicitly started with `--no-auth`
+    // on loopback.
+    if require_auth {
+        let bearer_ok = request
+            .headers
+            .get("authorization")
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(|presented| constant_time_eq(presented.as_bytes(), token.as_bytes()))
+            .unwrap_or(false);
+        let x_api_key_ok = request
+            .headers
+            .get("x-api-key")
+            .map(|presented| constant_time_eq(presented.as_bytes(), token.as_bytes()))
+            .unwrap_or(false);
+        let authorized = bearer_ok || x_api_key_ok;
+        if !authorized {
+            let _ = respond_json(
+                &mut stream,
+                401,
+                "Unauthorized",
+                &serde_json::json!({
+                    "type": "error",
+                    "error": {
+                        "type": "authentication_error",
+                        "code": "UNAUTHORIZED",
+                        "message": "missing or invalid API token",
+                        "action": "Pass Authorization: Bearer <token> or x-api-key: <token> from the control directory api-token file."
+                    }
+                }),
+            );
+            return Ok(());
+        }
     }
 
     match (request.method.as_str(), path.as_str()) {
@@ -928,12 +960,52 @@ fn handle_connection(
             let _ = respond_json(&mut stream, 200, "OK", &models);
             Ok(())
         }
+        ("POST", "/v1/completions") => {
+            handle_openai_completions(runtime, stream, &request.body);
+            Ok(())
+        }
         ("POST", "/v1/chat/completions") => {
             handle_chat_completions(runtime, stream, &request.body);
             Ok(())
         }
         ("POST", "/v1/messages") => {
             handle_anthropic_messages(runtime, stream, &request.body);
+            Ok(())
+        }
+        ("GET", "/api/version") => {
+            let _ = respond_json(
+                &mut stream,
+                200,
+                "OK",
+                &serde_json::json!({"version": env!("CARGO_PKG_VERSION")}),
+            );
+            Ok(())
+        }
+        ("GET", "/api/tags") => {
+            let tags = ollama_tags(&runtime);
+            let _ = respond_json(&mut stream, 200, "OK", &tags);
+            Ok(())
+        }
+        ("GET", "/api/ps") => {
+            let ps = ollama_ps(&runtime);
+            let _ = respond_json(&mut stream, 200, "OK", &ps);
+            Ok(())
+        }
+        ("POST", "/api/show") => {
+            match ollama_show(&runtime, &request.body) {
+                Ok(v) => {
+                    let _ = respond_json(&mut stream, 200, "OK", &v);
+                }
+                Err(e) => respond_error(&mut stream, &e),
+            }
+            Ok(())
+        }
+        ("POST", "/api/generate") => {
+            handle_ollama_generate(runtime, stream, &request.body);
+            Ok(())
+        }
+        ("POST", "/api/chat") => {
+            handle_ollama_chat(runtime, stream, &request.body);
             Ok(())
         }
         ("GET", "/control/status") => {
@@ -2441,6 +2513,1082 @@ fn stream_anthropic_sse(
     }
 }
 
+// ---- OpenAI /v1/completions (raw text completions for eval harnesses) ----
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenAiCompletionRequest {
+    model: String,
+    prompt: String,
+    #[serde(default)]
+    stream: bool,
+    #[serde(default)]
+    max_tokens: Option<u64>,
+    #[serde(default)]
+    temperature: Option<f64>,
+    #[serde(default)]
+    top_p: Option<f64>,
+    #[serde(default)]
+    stop: Option<OpenAiStop>,
+    #[serde(default)]
+    seed: Option<u64>,
+    #[serde(default)]
+    keep_alive: Option<serde_json::Value>,
+    #[serde(default)]
+    ttl: Option<serde_json::Value>,
+}
+
+fn handle_openai_completions(runtime: Arc<Runtime>, mut stream: TcpStream, body: &[u8]) {
+    let request: OpenAiCompletionRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => {
+            respond_error(
+                &mut stream,
+                &ChineError::new(
+                    ErrorCode::InvalidRequest,
+                    format!("request does not match the supported /v1/completions subset: {e}"),
+                )
+                .with_action(
+                    "Supported fields: model, prompt, stream, max_tokens, temperature, top_p, stop, seed, keep_alive, ttl.",
+                ),
+            );
+            return;
+        }
+    };
+    if request.prompt.is_empty() {
+        respond_error(
+            &mut stream,
+            &ChineError::new(ErrorCode::InvalidRequest, "prompt must be non-empty"),
+        );
+        return;
+    }
+    let keep_alive = match request_keep_alive(request.keep_alive.as_ref(), request.ttl.as_ref()) {
+        Ok(k) => k,
+        Err(e) => {
+            respond_error(&mut stream, &e);
+            return;
+        }
+    };
+    let (artifact, adapter) = match runtime.resolve_artifact(&request.model) {
+        Ok(v) => v,
+        Err(e) => {
+            respond_error(&mut stream, &e);
+            return;
+        }
+    };
+    let bundle = match runtime.open_bundle(&artifact) {
+        Ok(b) => b,
+        Err(e) => {
+            respond_error(&mut stream, &e);
+            return;
+        }
+    };
+    let max_tokens = request.max_tokens.unwrap_or(runtime.default_max_output);
+    let sampling = chine_backend::SamplingPolicy {
+        temperature: request.temperature.unwrap_or(0.0) as f32,
+        top_p: request.top_p.map(|p| p as f32),
+    };
+    let stop = match &request.stop {
+        None => Vec::new(),
+        Some(OpenAiStop::One(s)) => vec![s.clone()],
+        Some(OpenAiStop::Many(v)) => v.clone(),
+    };
+    let seed = request.seed.unwrap_or_else(now_unix_ms);
+    let spec = {
+        let guard = bundle.lock().expect("bundle lock");
+        match RequestSpec::raw(
+            &guard,
+            request.prompt.clone(),
+            max_tokens,
+            stop,
+            seed,
+            sampling,
+            request.stream,
+            runtime.default_context,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                respond_error(&mut stream, &e);
+                return;
+            }
+        }
+    };
+    let plan = match runtime.plan_for(
+        &artifact,
+        &adapter,
+        runtime.default_budget,
+        runtime.default_context,
+        max_tokens,
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            respond_error(&mut stream, &e);
+            return;
+        }
+    };
+    if let Err(e) = runtime
+        .plan_admitted(&plan)
+        .and_then(|_| runtime.admit_engine(&plan))
+    {
+        respond_error(&mut stream, &e);
+        return;
+    }
+    let ticket = match runtime.submit() {
+        Ok(t) => t,
+        Err(e) => {
+            respond_error(&mut stream, &e);
+            return;
+        }
+    };
+    let artifact_ref = chine_backend::ArtifactRef::from_record(
+        &artifact,
+        &runtime.layout.artifact_payload_path(&artifact.artifact_id),
+    );
+    let run = match runtime.start_run(
+        &ticket,
+        plan.clone(),
+        artifact_ref,
+        crate::runtime::RunRequest {
+            prompt_tokens: spec.prompt_tokens.clone(),
+            max_output_tokens: spec.max_output_tokens,
+            stop: spec.stop.clone(),
+            seed: spec.seed,
+            sampling: spec.sampling,
+            ignore_eos: false,
+            keep_alive,
+            response_format: None,
+        },
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            respond_error(&mut stream, &e);
+            return;
+        }
+    };
+    let completion_id = format!("cmpl-{}", &run.request_id[4..]);
+    let created = now_unix_ms() / 1000;
+    let prompt_tokens = spec.prompt_tokens.len() as u64;
+    if request.stream {
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n";
+        if stream.write_all(head.as_bytes()).is_err() {
+            run.request_cancel();
+            return;
+        }
+        let _ = stream.flush();
+        loop {
+            match run.events.recv() {
+                Ok(RunEvent::Token { text, .. }) => {
+                    let chunk = serde_json::json!({
+                        "id": completion_id,
+                        "object": "text_completion",
+                        "created": created,
+                        "model": request.model,
+                        "choices": [{"text": text, "index": 0, "finish_reason": serde_json::Value::Null}],
+                    });
+                    if write_sse(&mut stream, &chunk.to_string()).is_err() {
+                        run.request_cancel();
+                        return;
+                    }
+                }
+                Ok(RunEvent::State(_)) => {}
+                Ok(RunEvent::Done {
+                    reason, committed, ..
+                }) => {
+                    let final_chunk = serde_json::json!({
+                        "id": completion_id,
+                        "object": "text_completion",
+                        "created": created,
+                        "model": request.model,
+                        "choices": [{"text": "", "index": 0, "finish_reason": normalize_finish(&reason)}],
+                        "usage": {
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": committed,
+                            "total_tokens": prompt_tokens + committed,
+                        }
+                    });
+                    let _ = write_sse(&mut stream, &final_chunk.to_string());
+                    let _ = write_sse(&mut stream, "[DONE]");
+                    return;
+                }
+                Ok(RunEvent::Error {
+                    code,
+                    message,
+                    action,
+                }) => {
+                    let err = serde_json::json!({"error": {"code": code, "message": message, "action": action}});
+                    let _ = write_sse(&mut stream, &err.to_string());
+                    return;
+                }
+                Err(_) => return,
+            }
+        }
+    } else {
+        let mut text = String::new();
+        loop {
+            match run.events.recv() {
+                Ok(RunEvent::Token { text: t, .. }) => text.push_str(&t),
+                Ok(RunEvent::State(_)) => {}
+                Ok(RunEvent::Done {
+                    reason, committed, ..
+                }) => {
+                    let body = serde_json::json!({
+                        "id": completion_id,
+                        "object": "text_completion",
+                        "created": created,
+                        "model": request.model,
+                        "choices": [{
+                            "text": text,
+                            "index": 0,
+                            "finish_reason": normalize_finish(&reason),
+                        }],
+                        "usage": {
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": committed,
+                            "total_tokens": prompt_tokens + committed,
+                        }
+                    });
+                    let _ = respond_json(&mut stream, 200, "OK", &body);
+                    return;
+                }
+                Ok(RunEvent::Error {
+                    code,
+                    message,
+                    action,
+                }) => {
+                    let err = ChineError::new(
+                        serde_json::from_value::<ErrorCode>(serde_json::Value::String(code))
+                            .unwrap_or(ErrorCode::WorkerFailed),
+                        message,
+                    )
+                    .with_action(action);
+                    respond_error(&mut stream, &err);
+                    return;
+                }
+                Err(_) => {
+                    respond_error(
+                        &mut stream,
+                        &ChineError::new(
+                            ErrorCode::WorkerFailed,
+                            "run event stream closed unexpectedly",
+                        ),
+                    );
+                    return;
+                }
+            }
+        }
+    }
+}
+
+// ---- Ollama-compatible HTTP API (/api/tags, /api/ps, /api/show, /api/generate, /api/chat) ----
+
+fn ollama_timestamp(unix_ms: u64) -> String {
+    let secs = (unix_ms / 1000) as libc::time_t;
+    let nanos = (unix_ms % 1000) * 1_000_000;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: `secs` and `tm` are valid stack locals passed to POSIX `gmtime_r`.
+    let ok = unsafe { !libc::gmtime_r(&secs, &mut tm).is_null() };
+    if ok {
+        format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:09}Z",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec,
+            nanos
+        )
+    } else {
+        "1970-01-01T00:00:00Z".to_string()
+    }
+}
+
+fn ollama_tags(runtime: &Runtime) -> serde_json::Value {
+    let aliases = chine_store::aliases::AliasRegistry::load(&runtime.layout).unwrap_or_default();
+    let mut reverse: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (alias, id) in &aliases.aliases {
+        reverse.entry(id.as_str()).or_default().push(alias.as_str());
+    }
+    let mut models = Vec::new();
+    if let Ok(manifests) = chine_store::aliases::list_manifests(&runtime.layout) {
+        for m in manifests {
+            let id = m.artifact_id.as_str();
+            let names: Vec<String> = match reverse.get(id) {
+                Some(list) if !list.is_empty() => list.iter().map(|s| (*s).to_string()).collect(),
+                _ => vec![id.to_string()],
+            };
+            let family = m.arch_id.clone().unwrap_or_else(|| "unknown".into());
+            let quant = m.quant_label.clone().unwrap_or_else(|| "unknown".into());
+            let modified = ollama_timestamp(m.created_unix_ms);
+            for name in names {
+                models.push(serde_json::json!({
+                    "name": name,
+                    "model": name,
+                    "modified_at": modified,
+                    "size": m.file_bytes,
+                    "digest": id,
+                    "details": {
+                        "parent_model": "",
+                        "format": format!("{:?}", m.format).to_ascii_lowercase(),
+                        "family": family,
+                        "families": [family],
+                        "parameter_size": "",
+                        "quantization_level": quant,
+                    }
+                }));
+            }
+        }
+    }
+    serde_json::json!({"models": models})
+}
+
+fn ollama_ps(runtime: &Runtime) -> serde_json::Value {
+    let aliases = chine_store::aliases::AliasRegistry::load(&runtime.layout).unwrap_or_default();
+    let reverse: BTreeMap<&str, &str> = aliases
+        .aliases
+        .iter()
+        .map(|(a, id)| (id.as_str(), a.as_str()))
+        .collect();
+    let status = runtime.status();
+    let models: Vec<serde_json::Value> = status
+        .loaded_models
+        .into_iter()
+        .map(|m| {
+            let name = reverse
+                .get(m.artifact_id.as_str())
+                .copied()
+                .unwrap_or(&m.artifact_id);
+            let expires = m
+                .expires_in_ms
+                .map(|rem| ollama_timestamp(now_unix_ms().saturating_add(rem)))
+                .unwrap_or_else(|| "0001-01-01T00:00:00Z".into());
+            serde_json::json!({
+                "name": name,
+                "model": name,
+                "size": m.charged_bytes,
+                "digest": m.artifact_id,
+                "size_vram": m.charged_bytes,
+                "expires_at": expires,
+            })
+        })
+        .collect();
+    serde_json::json!({"models": models})
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaShowRequest {
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+fn ollama_show(runtime: &Runtime, body: &[u8]) -> Result<serde_json::Value, ChineError> {
+    let req: OllamaShowRequest = serde_json::from_slice(body).map_err(|e| {
+        ChineError::new(
+            ErrorCode::InvalidRequest,
+            format!("invalid /api/show request: {e}"),
+        )
+    })?;
+    let target = req
+        .model
+        .or(req.name)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| ChineError::new(ErrorCode::InvalidRequest, "/api/show requires 'model'"))?;
+    let (artifact, adapter) = runtime.resolve_artifact(&target)?;
+    let family = artifact.arch_id.clone().unwrap_or_else(|| "unknown".into());
+    let quant = artifact
+        .quant_label
+        .clone()
+        .unwrap_or_else(|| "unknown".into());
+    Ok(serde_json::json!({
+        "modelfile": format!("FROM {}", target),
+        "details": {
+            "parent_model": "",
+            "format": format!("{:?}", artifact.format).to_ascii_lowercase(),
+            "family": family,
+            "families": [family],
+            "quantization_level": quant,
+        },
+        "model_info": {
+            "general.architecture": family,
+            "chine.artifact_id": artifact.artifact_id.as_str(),
+            "chine.file_bytes": artifact.file_bytes,
+            "chine.context_length": artifact.advertised_context_length,
+            "chine.adapter_certification": adapter.certification_state(),
+        },
+    }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OllamaOptions {
+    #[serde(default)]
+    temperature: Option<f64>,
+    #[serde(default)]
+    top_p: Option<f64>,
+    #[serde(default)]
+    num_predict: Option<i64>,
+    #[serde(default)]
+    seed: Option<u64>,
+    #[serde(default)]
+    stop: Option<OpenAiStop>,
+}
+
+fn parse_ollama_format(
+    format: Option<&serde_json::Value>,
+) -> Result<Option<ResponseFormat>, ChineError> {
+    match format {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) if s.is_empty() => Ok(None),
+        Some(serde_json::Value::String(s)) if s == "json" => Ok(Some(ResponseFormat::JsonObject)),
+        Some(serde_json::Value::Object(_)) => Ok(Some(ResponseFormat::JsonSchema {
+            name: "ollama_schema".into(),
+            schema: format.unwrap().clone(),
+            strict: true,
+        })),
+        Some(other) => Err(ChineError::new(
+            ErrorCode::InvalidRequest,
+            format!("unsupported Ollama format {other}; expected \"json\" or a JSON Schema object"),
+        )),
+    }
+}
+
+fn ollama_default_stream() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaGenerateRequest {
+    model: String,
+    prompt: String,
+    #[serde(default = "ollama_default_stream")]
+    stream: bool,
+    #[serde(default)]
+    format: Option<serde_json::Value>,
+    #[serde(default)]
+    options: Option<OllamaOptions>,
+    #[serde(default)]
+    keep_alive: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaChatMessage {
+    role: String,
+    #[serde(default)]
+    content: String,
+    #[serde(default)]
+    tool_calls: Option<Vec<OllamaToolCall>>,
+    #[serde(default)]
+    tool_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaToolCall {
+    function: OpenAiToolCallFunction,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaChatRequest {
+    model: String,
+    messages: Vec<OllamaChatMessage>,
+    #[serde(default = "ollama_default_stream")]
+    stream: bool,
+    #[serde(default)]
+    tools: Option<Vec<OpenAiTool>>,
+    #[serde(default)]
+    format: Option<serde_json::Value>,
+    #[serde(default)]
+    options: Option<OllamaOptions>,
+    #[serde(default)]
+    keep_alive: Option<serde_json::Value>,
+}
+
+fn write_ndjson_line(stream: &mut TcpStream, value: &serde_json::Value) -> std::io::Result<()> {
+    let mut line = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+    line.push(b'\n');
+    stream.write_all(&line)?;
+    stream.flush()
+}
+
+fn handle_ollama_generate(runtime: Arc<Runtime>, mut stream: TcpStream, body: &[u8]) {
+    let req: OllamaGenerateRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => {
+            respond_error(
+                &mut stream,
+                &ChineError::new(
+                    ErrorCode::InvalidRequest,
+                    format!("invalid /api/generate request: {e}"),
+                ),
+            );
+            return;
+        }
+    };
+    if req.prompt.is_empty() {
+        respond_error(
+            &mut stream,
+            &ChineError::new(ErrorCode::InvalidRequest, "prompt must be non-empty"),
+        );
+        return;
+    }
+    let response_format = match parse_ollama_format(req.format.as_ref()) {
+        Ok(rf) => rf,
+        Err(e) => {
+            respond_error(&mut stream, &e);
+            return;
+        }
+    };
+    let keep_alive = match request_keep_alive(req.keep_alive.as_ref(), None) {
+        Ok(k) => k,
+        Err(e) => {
+            respond_error(&mut stream, &e);
+            return;
+        }
+    };
+    let opts = req.options.unwrap_or_default();
+    let max_tokens = match opts.num_predict {
+        Some(n) if n > 0 => n as u64,
+        _ => runtime.default_max_output,
+    };
+    let sampling = chine_backend::SamplingPolicy {
+        temperature: opts.temperature.unwrap_or(0.0) as f32,
+        top_p: opts.top_p.map(|p| p as f32),
+    };
+    let stop = match opts.stop {
+        None => Vec::new(),
+        Some(OpenAiStop::One(s)) => vec![s],
+        Some(OpenAiStop::Many(v)) => v,
+    };
+    let seed = opts.seed.unwrap_or_else(now_unix_ms);
+    let (artifact, adapter) = match runtime.resolve_artifact(&req.model) {
+        Ok(v) => v,
+        Err(e) => {
+            respond_error(&mut stream, &e);
+            return;
+        }
+    };
+    let bundle = match runtime.open_bundle(&artifact) {
+        Ok(b) => b,
+        Err(e) => {
+            respond_error(&mut stream, &e);
+            return;
+        }
+    };
+    let mut spec = {
+        let guard = bundle.lock().expect("bundle lock");
+        match RequestSpec::raw(
+            &guard,
+            req.prompt,
+            max_tokens,
+            stop,
+            seed,
+            sampling,
+            req.stream,
+            runtime.default_context,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                respond_error(&mut stream, &e);
+                return;
+            }
+        }
+    };
+    spec.response_format = response_format;
+    let plan = match runtime.plan_for(
+        &artifact,
+        &adapter,
+        runtime.default_budget,
+        runtime.default_context,
+        max_tokens,
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            respond_error(&mut stream, &e);
+            return;
+        }
+    };
+    if let Err(e) = runtime
+        .plan_admitted(&plan)
+        .and_then(|_| runtime.admit_engine(&plan))
+    {
+        respond_error(&mut stream, &e);
+        return;
+    }
+    let ticket = match runtime.submit() {
+        Ok(t) => t,
+        Err(e) => {
+            respond_error(&mut stream, &e);
+            return;
+        }
+    };
+    let artifact_ref = chine_backend::ArtifactRef::from_record(
+        &artifact,
+        &runtime.layout.artifact_payload_path(&artifact.artifact_id),
+    );
+    let started = std::time::Instant::now();
+    let run = match runtime.start_run(
+        &ticket,
+        plan,
+        artifact_ref,
+        crate::runtime::RunRequest {
+            prompt_tokens: spec.prompt_tokens.clone(),
+            max_output_tokens: spec.max_output_tokens,
+            stop: spec.stop.clone(),
+            seed: spec.seed,
+            sampling: spec.sampling,
+            ignore_eos: false,
+            keep_alive,
+            response_format: spec.response_format.clone(),
+        },
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            respond_error(&mut stream, &e);
+            return;
+        }
+    };
+    let prompt_tokens = spec.prompt_tokens.len() as u64;
+    if req.stream {
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+        if stream.write_all(head.as_bytes()).is_err() {
+            run.request_cancel();
+            return;
+        }
+        let _ = stream.flush();
+        loop {
+            match run.events.recv() {
+                Ok(RunEvent::Token { text, .. }) => {
+                    let line = serde_json::json!({
+                        "model": req.model,
+                        "created_at": ollama_timestamp(now_unix_ms()),
+                        "response": text,
+                        "done": false,
+                    });
+                    if write_ndjson_line(&mut stream, &line).is_err() {
+                        run.request_cancel();
+                        return;
+                    }
+                }
+                Ok(RunEvent::State(_)) => {}
+                Ok(RunEvent::Done {
+                    reason, committed, ..
+                }) => {
+                    let line = serde_json::json!({
+                        "model": req.model,
+                        "created_at": ollama_timestamp(now_unix_ms()),
+                        "response": "",
+                        "done": true,
+                        "done_reason": normalize_finish(&reason),
+                        "total_duration": started.elapsed().as_nanos() as u64,
+                        "prompt_eval_count": prompt_tokens,
+                        "eval_count": committed,
+                    });
+                    let _ = write_ndjson_line(&mut stream, &line);
+                    return;
+                }
+                Ok(RunEvent::Error {
+                    code,
+                    message,
+                    action,
+                }) => {
+                    let _ = write_ndjson_line(
+                        &mut stream,
+                        &serde_json::json!({"error": format!("{code}: {message} ({action})")}),
+                    );
+                    return;
+                }
+                Err(_) => return,
+            }
+        }
+    } else {
+        let mut text = String::new();
+        loop {
+            match run.events.recv() {
+                Ok(RunEvent::Token { text: t, .. }) => text.push_str(&t),
+                Ok(RunEvent::State(_)) => {}
+                Ok(RunEvent::Done {
+                    reason, committed, ..
+                }) => {
+                    let body = serde_json::json!({
+                        "model": req.model,
+                        "created_at": ollama_timestamp(now_unix_ms()),
+                        "response": text,
+                        "done": true,
+                        "done_reason": normalize_finish(&reason),
+                        "total_duration": started.elapsed().as_nanos() as u64,
+                        "prompt_eval_count": prompt_tokens,
+                        "eval_count": committed,
+                    });
+                    let _ = respond_json(&mut stream, 200, "OK", &body);
+                    return;
+                }
+                Ok(RunEvent::Error {
+                    code,
+                    message,
+                    action,
+                }) => {
+                    let err = ChineError::new(
+                        serde_json::from_value::<ErrorCode>(serde_json::Value::String(code))
+                            .unwrap_or(ErrorCode::WorkerFailed),
+                        message,
+                    )
+                    .with_action(action);
+                    respond_error(&mut stream, &err);
+                    return;
+                }
+                Err(_) => {
+                    respond_error(
+                        &mut stream,
+                        &ChineError::new(
+                            ErrorCode::WorkerFailed,
+                            "run event stream closed unexpectedly",
+                        ),
+                    );
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn handle_ollama_chat(runtime: Arc<Runtime>, mut stream: TcpStream, body: &[u8]) {
+    let req: OllamaChatRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => {
+            respond_error(
+                &mut stream,
+                &ChineError::new(
+                    ErrorCode::InvalidRequest,
+                    format!("invalid /api/chat request: {e}"),
+                ),
+            );
+            return;
+        }
+    };
+    if req.messages.is_empty() {
+        respond_error(
+            &mut stream,
+            &ChineError::new(ErrorCode::InvalidRequest, "messages must be non-empty"),
+        );
+        return;
+    }
+    let tools = match resolve_openai_tools(req.tools.as_deref(), None) {
+        Ok(t) => t,
+        Err(e) => {
+            respond_error(&mut stream, &e);
+            return;
+        }
+    };
+    let response_format = match parse_ollama_format(req.format.as_ref()) {
+        Ok(rf) => rf,
+        Err(e) => {
+            respond_error(&mut stream, &e);
+            return;
+        }
+    };
+    let keep_alive = match request_keep_alive(req.keep_alive.as_ref(), None) {
+        Ok(k) => k,
+        Err(e) => {
+            respond_error(&mut stream, &e);
+            return;
+        }
+    };
+    let opts = req.options.unwrap_or_default();
+    let max_tokens = match opts.num_predict {
+        Some(n) if n > 0 => n as u64,
+        _ => runtime.default_max_output,
+    };
+    let sampling = chine_backend::SamplingPolicy {
+        temperature: opts.temperature.unwrap_or(0.0) as f32,
+        top_p: opts.top_p.map(|p| p as f32),
+    };
+    let stop = match opts.stop {
+        None => Vec::new(),
+        Some(OpenAiStop::One(s)) => vec![s],
+        Some(OpenAiStop::Many(v)) => v,
+    };
+    let seed = opts.seed.unwrap_or_else(now_unix_ms);
+    let mut messages = Vec::with_capacity(req.messages.len());
+    for m in &req.messages {
+        let Some(role) = ChatRole::parse(&m.role) else {
+            respond_error(
+                &mut stream,
+                &ChineError::new(
+                    ErrorCode::InvalidRequest,
+                    format!("unsupported message role {:?}", m.role),
+                ),
+            );
+            return;
+        };
+        let tool_calls = m
+            .tool_calls
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .enumerate()
+            .map(|(idx, tc)| ToolCallSpec {
+                id: format!("ollama_call_{idx}"),
+                name: tc.function.name.clone(),
+                arguments: tc.function.arguments.clone(),
+            })
+            .collect();
+        messages.push(ChatMessageSpec {
+            role,
+            content: m.content.clone(),
+            tool_calls,
+            tool_call_id: None,
+            name: m.tool_name.clone(),
+        });
+    }
+    let (artifact, adapter) = match runtime.resolve_artifact(&req.model) {
+        Ok(v) => v,
+        Err(e) => {
+            respond_error(&mut stream, &e);
+            return;
+        }
+    };
+    let bundle = match runtime.open_bundle(&artifact) {
+        Ok(b) => b,
+        Err(e) => {
+            respond_error(&mut stream, &e);
+            return;
+        }
+    };
+    let spec = {
+        let guard = bundle.lock().expect("bundle lock");
+        match RequestSpec::chat_with_options(
+            &guard,
+            messages,
+            &tools,
+            response_format,
+            max_tokens,
+            stop,
+            seed,
+            sampling,
+            req.stream,
+            runtime.default_context,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                respond_error(&mut stream, &e);
+                return;
+            }
+        }
+    };
+    let plan = match runtime.plan_for(
+        &artifact,
+        &adapter,
+        runtime.default_budget,
+        runtime.default_context,
+        max_tokens,
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            respond_error(&mut stream, &e);
+            return;
+        }
+    };
+    if let Err(e) = runtime
+        .plan_admitted(&plan)
+        .and_then(|_| runtime.admit_engine(&plan))
+    {
+        respond_error(&mut stream, &e);
+        return;
+    }
+    let ticket = match runtime.submit() {
+        Ok(t) => t,
+        Err(e) => {
+            respond_error(&mut stream, &e);
+            return;
+        }
+    };
+    let artifact_ref = chine_backend::ArtifactRef::from_record(
+        &artifact,
+        &runtime.layout.artifact_payload_path(&artifact.artifact_id),
+    );
+    let started = std::time::Instant::now();
+    let run = match runtime.start_run(
+        &ticket,
+        plan,
+        artifact_ref,
+        crate::runtime::RunRequest {
+            prompt_tokens: spec.prompt_tokens.clone(),
+            max_output_tokens: spec.max_output_tokens,
+            stop: spec.stop.clone(),
+            seed: spec.seed,
+            sampling: spec.sampling,
+            ignore_eos: false,
+            keep_alive,
+            response_format: spec.response_format.clone(),
+        },
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            respond_error(&mut stream, &e);
+            return;
+        }
+    };
+    let prompt_tokens = spec.prompt_tokens.len() as u64;
+    if req.stream && !spec.tools_enabled {
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+        if stream.write_all(head.as_bytes()).is_err() {
+            run.request_cancel();
+            return;
+        }
+        let _ = stream.flush();
+        loop {
+            match run.events.recv() {
+                Ok(RunEvent::Token { text, .. }) => {
+                    let line = serde_json::json!({
+                        "model": req.model,
+                        "created_at": ollama_timestamp(now_unix_ms()),
+                        "message": {"role": "assistant", "content": text},
+                        "done": false,
+                    });
+                    if write_ndjson_line(&mut stream, &line).is_err() {
+                        run.request_cancel();
+                        return;
+                    }
+                }
+                Ok(RunEvent::State(_)) => {}
+                Ok(RunEvent::Done {
+                    reason, committed, ..
+                }) => {
+                    let line = serde_json::json!({
+                        "model": req.model,
+                        "created_at": ollama_timestamp(now_unix_ms()),
+                        "message": {"role": "assistant", "content": ""},
+                        "done": true,
+                        "done_reason": normalize_finish(&reason),
+                        "total_duration": started.elapsed().as_nanos() as u64,
+                        "prompt_eval_count": prompt_tokens,
+                        "eval_count": committed,
+                    });
+                    let _ = write_ndjson_line(&mut stream, &line);
+                    return;
+                }
+                Ok(RunEvent::Error {
+                    code,
+                    message,
+                    action,
+                }) => {
+                    let _ = write_ndjson_line(
+                        &mut stream,
+                        &serde_json::json!({"error": format!("{code}: {message} ({action})")}),
+                    );
+                    return;
+                }
+                Err(_) => return,
+            }
+        }
+    } else {
+        // Non-streaming or tool-enabled streaming: collect full output so
+        // structured tool_calls are parsed cleanly before emitting.
+        let mut text = String::new();
+        loop {
+            match run.events.recv() {
+                Ok(RunEvent::Token { text: t, .. }) => text.push_str(&t),
+                Ok(RunEvent::State(_)) => {}
+                Ok(RunEvent::Done {
+                    reason, committed, ..
+                }) => {
+                    let msg = if spec.tools_enabled {
+                        let parsed = parse_tool_calls(&text, "call", &run.request_id[4..]);
+                        if !parsed.tool_calls.is_empty() {
+                            let tc: Vec<serde_json::Value> = parsed
+                                .tool_calls
+                                .iter()
+                                .map(|c| {
+                                    serde_json::json!({
+                                        "function": {
+                                            "name": c.name,
+                                            "arguments": c.arguments,
+                                        }
+                                    })
+                                })
+                                .collect();
+                            serde_json::json!({
+                                "role": "assistant",
+                                "content": parsed.text,
+                                "tool_calls": tc,
+                            })
+                        } else {
+                            serde_json::json!({"role": "assistant", "content": text})
+                        }
+                    } else {
+                        serde_json::json!({"role": "assistant", "content": text})
+                    };
+                    if req.stream {
+                        let head = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                        if stream.write_all(head.as_bytes()).is_err() {
+                            return;
+                        }
+                        let _ = write_ndjson_line(
+                            &mut stream,
+                            &serde_json::json!({
+                                "model": req.model,
+                                "created_at": ollama_timestamp(now_unix_ms()),
+                                "message": msg,
+                                "done": false,
+                            }),
+                        );
+                        let _ = write_ndjson_line(
+                            &mut stream,
+                            &serde_json::json!({
+                                "model": req.model,
+                                "created_at": ollama_timestamp(now_unix_ms()),
+                                "message": {"role": "assistant", "content": ""},
+                                "done": true,
+                                "done_reason": normalize_finish(&reason),
+                                "total_duration": started.elapsed().as_nanos() as u64,
+                                "prompt_eval_count": prompt_tokens,
+                                "eval_count": committed,
+                            }),
+                        );
+                    } else {
+                        let body = serde_json::json!({
+                            "model": req.model,
+                            "created_at": ollama_timestamp(now_unix_ms()),
+                            "message": msg,
+                            "done": true,
+                            "done_reason": normalize_finish(&reason),
+                            "total_duration": started.elapsed().as_nanos() as u64,
+                            "prompt_eval_count": prompt_tokens,
+                            "eval_count": committed,
+                        });
+                        let _ = respond_json(&mut stream, 200, "OK", &body);
+                    }
+                    return;
+                }
+                Ok(RunEvent::Error {
+                    code,
+                    message,
+                    action,
+                }) => {
+                    let err = ChineError::new(
+                        serde_json::from_value::<ErrorCode>(serde_json::Value::String(code))
+                            .unwrap_or(ErrorCode::WorkerFailed),
+                        message,
+                    )
+                    .with_action(action);
+                    respond_error(&mut stream, &err);
+                    return;
+                }
+                Err(_) => {
+                    respond_error(
+                        &mut stream,
+                        &ChineError::new(
+                            ErrorCode::WorkerFailed,
+                            "run event stream closed unexpectedly",
+                        ),
+                    );
+                    return;
+                }
+            }
+        }
+    }
+}
+
 /// Format the token file path for display; the token value itself is never
 /// printed.
 pub fn token_file_path(runtime: &Runtime) -> PathBuf {
@@ -3356,6 +4504,160 @@ mod tests {
         );
         assert!(resp.contains("400"), "{resp}");
         assert!(resp.contains("INVALID_REQUEST"), "{resp}");
+
+        shutdown.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+        runtime.shutdown();
+    }
+
+    #[test]
+    fn ollama_and_openai_completions_endpoints_work_end_to_end() {
+        let (_dir, runtime, server, token) = test_server();
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let s2 = shutdown.clone();
+        let handle = std::thread::spawn(move || server.serve(s2));
+
+        let send = |method: &str,
+                    path: &str,
+                    auth: bool,
+                    body: Option<serde_json::Value>|
+         -> String {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            let payload = body
+                .map(|b| serde_json::to_string(&b).unwrap())
+                .unwrap_or_default();
+            let auth_hdr = if auth {
+                format!("Authorization: Bearer {token}\r\n")
+            } else {
+                String::new()
+            };
+            let req = if payload.is_empty() {
+                format!(
+                    "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{auth_hdr}Connection: close\r\n\r\n",
+                    addr.port()
+                )
+            } else {
+                format!(
+                    "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{auth_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    addr.port(),
+                    payload.len()
+                )
+            };
+            stream.write_all(req.as_bytes()).unwrap();
+            let mut out = String::new();
+            stream.read_to_string(&mut out).unwrap();
+            out
+        };
+
+        // Public liveness probe (`GET /`) matches Ollama readiness check without auth.
+        let root = send("GET", "/", false, None);
+        assert!(root.starts_with("HTTP/1.1 200"), "{root}");
+        assert!(root.ends_with("Chine is running"), "{root}");
+
+        // Ollama /api/version, /api/tags, /api/ps, /api/show.
+        let ver = send("GET", "/api/version", true, None);
+        assert!(ver.starts_with("HTTP/1.1 200"), "{ver}");
+        assert!(response_json(&ver)["version"].is_string());
+
+        let tags = send("GET", "/api/tags", true, None);
+        assert!(tags.starts_with("HTTP/1.1 200"), "{tags}");
+        let tags_json = response_json(&tags);
+        assert_eq!(tags_json["models"][0]["name"], "local");
+        assert_eq!(tags_json["models"][0]["details"]["format"], "gguf");
+
+        let show = send(
+            "POST",
+            "/api/show",
+            true,
+            Some(serde_json::json!({"model": "local"})),
+        );
+        assert!(show.starts_with("HTTP/1.1 200"), "{show}");
+        assert_eq!(response_json(&show)["details"]["format"], "gguf");
+
+        // Ollama /api/generate (non-streaming JSON and streaming NDJSON).
+        let gen_json = send(
+            "POST",
+            "/api/generate",
+            true,
+            Some(serde_json::json!({
+                "model": "local",
+                "prompt": "hello",
+                "stream": false,
+                "options": {"num_predict": 3}
+            })),
+        );
+        assert!(gen_json.starts_with("HTTP/1.1 200"), "{gen_json}");
+        let gj = response_json(&gen_json);
+        assert_eq!(gj["done"], true);
+        assert!(gj["eval_count"].as_u64().unwrap_or(0) > 0);
+
+        let gen_ndjson = send(
+            "POST",
+            "/api/generate",
+            true,
+            Some(serde_json::json!({
+                "model": "local",
+                "prompt": "hello",
+                "options": {"num_predict": 3}
+            })),
+        );
+        assert!(gen_ndjson.starts_with("HTTP/1.1 200"), "{gen_ndjson}");
+        assert!(gen_ndjson.contains("application/x-ndjson"), "{gen_ndjson}");
+        assert!(gen_ndjson.contains("\"done\":true"), "{gen_ndjson}");
+
+        // Ollama /api/chat (streaming NDJSON and non-streaming JSON).
+        let chat_ndjson = send(
+            "POST",
+            "/api/chat",
+            true,
+            Some(serde_json::json!({
+                "model": "local",
+                "messages": [{"role": "user", "content": "hi"}],
+                "options": {"num_predict": 3}
+            })),
+        );
+        assert!(chat_ndjson.starts_with("HTTP/1.1 200"), "{chat_ndjson}");
+        assert!(
+            chat_ndjson.contains("\"role\":\"assistant\""),
+            "{chat_ndjson}"
+        );
+        assert!(chat_ndjson.contains("\"done\":true"), "{chat_ndjson}");
+
+        // Ollama /api/ps returns a JSON models array (populated when isolated workers are resident).
+        let ps = send("GET", "/api/ps", true, None);
+        assert!(ps.starts_with("HTTP/1.1 200"), "{ps}");
+        assert!(response_json(&ps)["models"].is_array());
+
+        // OpenAI /v1/completions (JSON + SSE).
+        let cmpl = send(
+            "POST",
+            "/v1/completions",
+            true,
+            Some(serde_json::json!({
+                "model": "local",
+                "prompt": "hello world",
+                "max_tokens": 3
+            })),
+        );
+        assert!(cmpl.starts_with("HTTP/1.1 200"), "{cmpl}");
+        let cj = response_json(&cmpl);
+        assert_eq!(cj["object"], "text_completion");
+        assert!(cj["usage"]["completion_tokens"].as_u64().unwrap_or(0) > 0);
+
+        let cmpl_sse = send(
+            "POST",
+            "/v1/completions",
+            true,
+            Some(serde_json::json!({
+                "model": "local",
+                "prompt": "hello world",
+                "max_tokens": 3,
+                "stream": true
+            })),
+        );
+        assert!(cmpl_sse.starts_with("HTTP/1.1 200"), "{cmpl_sse}");
+        assert!(cmpl_sse.contains("data: [DONE]"), "{cmpl_sse}");
 
         shutdown.store(true, Ordering::Relaxed);
         let _ = handle.join();
