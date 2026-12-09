@@ -519,6 +519,40 @@ int ch_metal_qwen35_attention_f32_chunk(ch_metal_ctx *ctx, ch_metal_buffer *q,
  * of the register-resident specialization (results are bit-identical). */
 int ch_metal_set_gdn_chunk_generic(ch_metal_ctx *ctx, int generic);
 
+/* Zero-copy row-offset variants for batched decode (ADR-014 item 1): identical
+ * kernels and arithmetic to their zero-offset counterparts, binding input/output
+ * slices at f32 element offsets so batched decode runs row-independent ops once
+ * across all members and steps per-slot state in place without copy_f32 staging. */
+int ch_metal_argmax_f32_off(ch_metal_ctx *ctx, ch_metal_buffer *x, uint32_t x_off, uint32_t n,
+                            ch_metal_buffer *partial, ch_metal_buffer *out, uint32_t out_index,
+                            char *err, size_t err_cap);
+int ch_metal_qwen35_conv_step_off(ch_metal_ctx *ctx, ch_metal_buffer *hist, ch_metal_buffer *x,
+                                  uint32_t x_off, ch_metal_buffer *w, ch_metal_buffer *y,
+                                  uint32_t y_off, uint32_t channels, uint32_t kern, char *err,
+                                  size_t err_cap);
+int ch_metal_qwen35_gdn_step_off(ch_metal_ctx *ctx, ch_metal_buffer *q, uint32_t qk_off,
+                                 ch_metal_buffer *k, ch_metal_buffer *v, uint32_t v_off,
+                                 ch_metal_buffer *gate, uint32_t g_off, ch_metal_buffer *beta,
+                                 ch_metal_buffer *state, ch_metal_buffer *out, uint32_t out_off,
+                                 uint32_t heads, uint32_t k_dim, uint32_t v_dim, float q_scale,
+                                 uint32_t qk_stride, uint32_t v_stride, uint32_t g_stride,
+                                 char *err, size_t err_cap);
+int ch_metal_qwen35_rope_partial_off(ch_metal_ctx *ctx, ch_metal_buffer *q, uint32_t q_off,
+                                     ch_metal_buffer *k, uint32_t k_off, ch_metal_buffer *inv_freq,
+                                     uint32_t pos, uint32_t n_q_heads, uint32_t n_kv_heads,
+                                     uint32_t head_dim, uint32_t n_rot, char *err, size_t err_cap);
+int ch_metal_qwen35_kv_store_off(ch_metal_ctx *ctx, ch_metal_buffer *k_src, uint32_t k_off,
+                                 ch_metal_buffer *v_src, uint32_t v_off, ch_metal_buffer *k_cache,
+                                 ch_metal_buffer *v_cache, uint32_t pos, uint32_t cap,
+                                 uint32_t head_dim, uint32_t kv_heads, int f32_cache, char *err,
+                                 size_t err_cap);
+int ch_metal_qwen35_attention_off(ch_metal_ctx *ctx, ch_metal_buffer *q, uint32_t q_off,
+                                  ch_metal_buffer *k_cache, ch_metal_buffer *v_cache,
+                                  ch_metal_buffer *out, uint32_t out_off, ch_metal_buffer *scratch,
+                                  uint32_t heads, uint32_t pos, uint32_t cap, uint32_t head_dim,
+                                  uint32_t group, float scale, uint32_t window, int f32_cache,
+                                  char *err, size_t err_cap);
+
 #ifdef __cplusplus
 }
 #endif

@@ -707,6 +707,104 @@ mod imp {
             err_cap: usize,
         ) -> c_int;
         pub fn ch_metal_set_gdn_chunk_generic(ctx: *mut TmMetalCtx, generic: c_int) -> c_int;
+        pub fn ch_metal_argmax_f32_off(
+            ctx: *mut TmMetalCtx,
+            x: *mut TmMetalBuffer,
+            x_off: u32,
+            n: u32,
+            partial: *mut TmMetalBuffer,
+            out: *mut TmMetalBuffer,
+            out_index: u32,
+            err: *mut c_char,
+            err_cap: usize,
+        ) -> c_int;
+        pub fn ch_metal_qwen35_conv_step_off(
+            ctx: *mut TmMetalCtx,
+            hist: *mut TmMetalBuffer,
+            x: *mut TmMetalBuffer,
+            x_off: u32,
+            w: *mut TmMetalBuffer,
+            y: *mut TmMetalBuffer,
+            y_off: u32,
+            channels: u32,
+            kern: u32,
+            err: *mut c_char,
+            err_cap: usize,
+        ) -> c_int;
+        pub fn ch_metal_qwen35_gdn_step_off(
+            ctx: *mut TmMetalCtx,
+            q: *mut TmMetalBuffer,
+            qk_off: u32,
+            k: *mut TmMetalBuffer,
+            v: *mut TmMetalBuffer,
+            v_off: u32,
+            gate: *mut TmMetalBuffer,
+            g_off: u32,
+            beta: *mut TmMetalBuffer,
+            state: *mut TmMetalBuffer,
+            out: *mut TmMetalBuffer,
+            out_off: u32,
+            heads: u32,
+            k_dim: u32,
+            v_dim: u32,
+            q_scale: f32,
+            qk_stride: u32,
+            v_stride: u32,
+            g_stride: u32,
+            err: *mut c_char,
+            err_cap: usize,
+        ) -> c_int;
+        pub fn ch_metal_qwen35_rope_partial_off(
+            ctx: *mut TmMetalCtx,
+            q: *mut TmMetalBuffer,
+            q_off: u32,
+            k: *mut TmMetalBuffer,
+            k_off: u32,
+            inv_freq: *mut TmMetalBuffer,
+            pos: u32,
+            n_q_heads: u32,
+            n_kv_heads: u32,
+            head_dim: u32,
+            n_rot: u32,
+            err: *mut c_char,
+            err_cap: usize,
+        ) -> c_int;
+        pub fn ch_metal_qwen35_kv_store_off(
+            ctx: *mut TmMetalCtx,
+            k_src: *mut TmMetalBuffer,
+            k_off: u32,
+            v_src: *mut TmMetalBuffer,
+            v_off: u32,
+            k_cache: *mut TmMetalBuffer,
+            v_cache: *mut TmMetalBuffer,
+            pos: u32,
+            cap: u32,
+            head_dim: u32,
+            kv_heads: u32,
+            f32_cache: c_int,
+            err: *mut c_char,
+            err_cap: usize,
+        ) -> c_int;
+        pub fn ch_metal_qwen35_attention_off(
+            ctx: *mut TmMetalCtx,
+            q: *mut TmMetalBuffer,
+            q_off: u32,
+            k_cache: *mut TmMetalBuffer,
+            v_cache: *mut TmMetalBuffer,
+            out: *mut TmMetalBuffer,
+            out_off: u32,
+            scratch: *mut TmMetalBuffer,
+            heads: u32,
+            pos: u32,
+            cap: u32,
+            head_dim: u32,
+            group: u32,
+            scale: f32,
+            window: u32,
+            f32_cache: c_int,
+            err: *mut c_char,
+            err_cap: usize,
+        ) -> c_int;
         pub fn ch_metal_qwen35_rope_partial_chunk(
             ctx: *mut TmMetalCtx,
             q: *mut TmMetalBuffer,
@@ -1458,6 +1556,298 @@ impl MetalContext {
             // SAFETY: raw handles were validated against this context.
             let code = unsafe {
                 imp::ch_metal_argmax_f32(ctx, xc, n, pc, oc, out_index, err.as_mut_ptr(), ERR_CAP)
+            };
+            (code, err)
+        })
+    }
+
+    /// [`Self::argmax_f32`] starting at f32 element offset `x_off` in `x`.
+    pub fn argmax_f32_off(
+        &self,
+        x: &MetalBuffer,
+        x_off: u32,
+        n: u32,
+        partial: &MetalBuffer,
+        out: &MetalBuffer,
+        out_index: u32,
+    ) -> Result<()> {
+        for (buffer, name) in [(x, "x"), (partial, "partial"), (out, "out")] {
+            self.check_owned(buffer, name)?;
+        }
+        let (xc, pc, oc) = (x.raw, partial.raw, out.raw);
+        self.operate("argmax_f32", move |ctx| {
+            let mut err = [0 as c_char; ERR_CAP];
+            // SAFETY: raw handles were validated against this context.
+            let code = unsafe {
+                imp::ch_metal_argmax_f32_off(
+                    ctx,
+                    xc,
+                    x_off,
+                    n,
+                    pc,
+                    oc,
+                    out_index,
+                    err.as_mut_ptr(),
+                    ERR_CAP,
+                )
+            };
+            (code, err)
+        })
+    }
+
+    /// Single-row causal convolution + history shift at f32 offsets `x_off`/`y_off`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qwen35_conv_step_off(
+        &self,
+        hist: &MetalBuffer,
+        x: &MetalBuffer,
+        x_off: u32,
+        w: &MetalBuffer,
+        y: &MetalBuffer,
+        y_off: u32,
+        channels: u32,
+        kern: u32,
+    ) -> Result<()> {
+        for (b, name) in [(hist, "hist"), (x, "x"), (w, "w"), (y, "y")] {
+            self.check_owned(b, name)?;
+        }
+        let (hc, xc, wc, yc) = (hist.raw, x.raw, w.raw, y.raw);
+        self.operate("qwen35_conv_step_off", move |ctx| {
+            let mut err = [0 as c_char; ERR_CAP];
+            // SAFETY: raw handles were validated against this context.
+            let code = unsafe {
+                imp::ch_metal_qwen35_conv_step_off(
+                    ctx,
+                    hc,
+                    xc,
+                    x_off,
+                    wc,
+                    yc,
+                    y_off,
+                    channels,
+                    kern,
+                    err.as_mut_ptr(),
+                    ERR_CAP,
+                )
+            };
+            (code, err)
+        })
+    }
+
+    /// Single-row Gated DeltaNet step with f32 element offsets into batched buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qwen35_gdn_step_off(
+        &self,
+        q: &MetalBuffer,
+        qk_off: u32,
+        k: &MetalBuffer,
+        v: &MetalBuffer,
+        v_off: u32,
+        gate: &MetalBuffer,
+        g_off: u32,
+        beta: &MetalBuffer,
+        state: &MetalBuffer,
+        out: &MetalBuffer,
+        out_off: u32,
+        heads: u32,
+        k_dim: u32,
+        v_dim: u32,
+        q_scale: f32,
+        strides: (u32, u32, u32),
+    ) -> Result<()> {
+        for (b, name) in [
+            (q, "q"),
+            (k, "k"),
+            (v, "v"),
+            (gate, "gate"),
+            (beta, "beta"),
+            (state, "state"),
+            (out, "out"),
+        ] {
+            self.check_owned(b, name)?;
+        }
+        let r = (q.raw, k.raw, v.raw, gate.raw, beta.raw, state.raw, out.raw);
+        self.operate("qwen35_gdn_step_off", move |ctx| {
+            let mut err = [0 as c_char; ERR_CAP];
+            // SAFETY: raw handles were validated against this context.
+            let code = unsafe {
+                imp::ch_metal_qwen35_gdn_step_off(
+                    ctx,
+                    r.0,
+                    qk_off,
+                    r.1,
+                    r.2,
+                    v_off,
+                    r.3,
+                    g_off,
+                    r.4,
+                    r.5,
+                    r.6,
+                    out_off,
+                    heads,
+                    k_dim,
+                    v_dim,
+                    q_scale,
+                    strides.0,
+                    strides.1,
+                    strides.2,
+                    err.as_mut_ptr(),
+                    ERR_CAP,
+                )
+            };
+            (code, err)
+        })
+    }
+
+    /// Single-row partial RoPE at f32 element offsets `q_off`/`k_off`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qwen35_rope_partial_off(
+        &self,
+        q: &MetalBuffer,
+        q_off: u32,
+        k: &MetalBuffer,
+        k_off: u32,
+        inv_freq: &MetalBuffer,
+        pos: u32,
+        n_q_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        n_rot: u32,
+    ) -> Result<()> {
+        for (b, name) in [(q, "q"), (k, "k"), (inv_freq, "inv_freq")] {
+            self.check_owned(b, name)?;
+        }
+        let r = (q.raw, k.raw, inv_freq.raw);
+        self.operate("qwen35_rope_partial_off", move |ctx| {
+            let mut err = [0 as c_char; ERR_CAP];
+            // SAFETY: raw handles were validated against this context.
+            let code = unsafe {
+                imp::ch_metal_qwen35_rope_partial_off(
+                    ctx,
+                    r.0,
+                    q_off,
+                    r.1,
+                    k_off,
+                    r.2,
+                    pos,
+                    n_q_heads,
+                    n_kv_heads,
+                    head_dim,
+                    n_rot,
+                    err.as_mut_ptr(),
+                    ERR_CAP,
+                )
+            };
+            (code, err)
+        })
+    }
+
+    /// Single-row KV store at f32 element offsets `k_off`/`v_off`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qwen35_kv_store_off(
+        &self,
+        k_src: &MetalBuffer,
+        k_off: u32,
+        v_src: &MetalBuffer,
+        v_off: u32,
+        k_cache: &MetalBuffer,
+        v_cache: &MetalBuffer,
+        pos: u32,
+        cap: u32,
+        head_dim: u32,
+        kv_heads: u32,
+        f32_cache: bool,
+    ) -> Result<()> {
+        for (b, name) in [
+            (k_src, "k_src"),
+            (v_src, "v_src"),
+            (k_cache, "k_cache"),
+            (v_cache, "v_cache"),
+        ] {
+            self.check_owned(b, name)?;
+        }
+        let r = (k_src.raw, v_src.raw, k_cache.raw, v_cache.raw);
+        let f32_flag = c_int::from(f32_cache);
+        self.operate("qwen35_kv_store_off", move |ctx| {
+            let mut err = [0 as c_char; ERR_CAP];
+            // SAFETY: raw handles were validated against this context.
+            let code = unsafe {
+                imp::ch_metal_qwen35_kv_store_off(
+                    ctx,
+                    r.0,
+                    k_off,
+                    r.1,
+                    v_off,
+                    r.2,
+                    r.3,
+                    pos,
+                    cap,
+                    head_dim,
+                    kv_heads,
+                    f32_flag,
+                    err.as_mut_ptr(),
+                    ERR_CAP,
+                )
+            };
+            (code, err)
+        })
+    }
+
+    /// Single-row attention at f32 element offsets `q_off`/`out_off`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qwen35_attention_off(
+        &self,
+        q: &MetalBuffer,
+        q_off: u32,
+        k_cache: &MetalBuffer,
+        v_cache: &MetalBuffer,
+        out: &MetalBuffer,
+        out_off: u32,
+        scratch: &MetalBuffer,
+        heads: u32,
+        pos: u32,
+        cap: u32,
+        head_dim: u32,
+        group: u32,
+        scale: f32,
+        window: u32,
+        f32_cache: bool,
+    ) -> Result<()> {
+        for (b, name) in [
+            (q, "q"),
+            (k_cache, "k_cache"),
+            (v_cache, "v_cache"),
+            (out, "out"),
+            (scratch, "scratch"),
+        ] {
+            self.check_owned(b, name)?;
+        }
+        let r = (q.raw, k_cache.raw, v_cache.raw, out.raw, scratch.raw);
+        let f32_flag = c_int::from(f32_cache);
+        self.operate("qwen35_attention_off", move |ctx| {
+            let mut err = [0 as c_char; ERR_CAP];
+            // SAFETY: raw handles were validated against this context.
+            let code = unsafe {
+                imp::ch_metal_qwen35_attention_off(
+                    ctx,
+                    r.0,
+                    q_off,
+                    r.1,
+                    r.2,
+                    r.3,
+                    out_off,
+                    r.4,
+                    heads,
+                    pos,
+                    cap,
+                    head_dim,
+                    group,
+                    scale,
+                    window,
+                    f32_flag,
+                    err.as_mut_ptr(),
+                    ERR_CAP,
+                )
             };
             (code, err)
         })

@@ -82,6 +82,14 @@ struct ChineCoreOptions {
     /// decoding; refused for an artifact without an MTP block.
     #[serde(default)]
     speculative: Option<bool>,
+    /// Decode batch slots (ADR-014 item 1): the number of concurrent
+    /// member sessions the engine holds state for — the per-slot KV
+    /// planes and recurrent state are priced into the plan's kv_state
+    /// reservation (admission decides the batch width). Default 1 (the
+    /// single-session engine). Refused together with `speculative` or
+    /// `prefix_cache` in this build.
+    #[serde(default)]
+    decode_slots: Option<u32>,
 }
 
 struct Loaded {
@@ -1510,6 +1518,7 @@ impl ChineCore {
             KvCache::F16,
             opts.prefix_cache.unwrap_or(true),
             opts.speculative.unwrap_or(false),
+            opts.decode_slots.unwrap_or(1),
             engine_gemm_f16_operands(opts)?,
             &hybrid_kernel_id(insp),
             ctx,
@@ -1550,6 +1559,7 @@ impl ChineCore {
             kv,
             opts.prefix_cache.unwrap_or(true),
             opts.speculative.unwrap_or(false),
+            opts.decode_slots.unwrap_or(1),
             engine_gemm_f16_operands(opts)?,
             &qwen3_engine_kernel_id(insp),
             ctx,
@@ -1598,6 +1608,7 @@ impl ChineCore {
             kv,
             opts.prefix_cache.unwrap_or(true),
             opts.speculative.unwrap_or(false),
+            opts.decode_slots.unwrap_or(1),
             engine_gemm_f16_operands(opts)?,
             &gemma3_engine_kernel_id(insp),
             ctx,
@@ -1618,6 +1629,7 @@ impl ChineCore {
         kv: KvCache,
         prefix_cache: bool,
         speculative: bool,
+        decode_slots: u32,
         gemm_f16_operands: bool,
         kernel_id: &str,
         ctx: EngineLoadContext,
@@ -1635,6 +1647,7 @@ impl ChineCore {
             mtp: speculative,
             mtp_drafts: if speculative { engine_mtp_drafts()? } else { 1 },
             gemm_f16_operands,
+            decode_slots: decode_slots.max(1) as usize,
         };
         // The identity records the resolved GEMM operand profile, so every
         // later record is self-documenting (ADR-010).

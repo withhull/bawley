@@ -44,6 +44,12 @@ pub struct PlanRequest {
     /// this from the selected engine and its acknowledged execution
     /// options; the planner never assumes a representation on its own.
     pub kv_bytes_per_element: u32,
+    /// Decode batch slots (ADR-014 item 1): the number of concurrent
+    /// member sessions the executing engine will hold state for. The
+    /// planner prices attention KV and recurrent state per slot, so
+    /// admission decides the batch width. 1 is the single-session engine
+    /// and prices exactly as before.
+    pub decode_slots: u32,
 }
 
 /// Active weight bytes touched per decode token for a given split.
@@ -188,8 +194,14 @@ pub fn build_plan(
 
     // ---- capacity math ----
     let geometry = artifact.geometry.as_ref();
-    let kv_bytes = geometry
-        .and_then(|_| kv_bytes_for(geometry, &request.context, request.kv_bytes_per_element));
+    let kv_bytes = geometry.and_then(|_| {
+        kv_bytes_for(
+            geometry,
+            &request.context,
+            request.kv_bytes_per_element,
+            request.decode_slots,
+        )
+    });
     let geometry_missing = kv_bytes.is_none();
 
     let split = split_weights(&artifact.tensor_stats);
@@ -557,6 +569,7 @@ mod tests {
             requested_budget: Bytes::parse(budget).unwrap(),
             policy: PlannerPolicy::default(),
             kv_bytes_per_element: 2,
+            decode_slots: 1,
         }
     }
 

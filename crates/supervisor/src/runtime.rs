@@ -710,6 +710,7 @@ impl Runtime {
                     adapter.traits.hybrid_linear_attention,
                     self.policy.kv_bytes_per_element,
                 ),
+                decode_slots: self.execution.decode_slots.unwrap_or(1),
             },
             &calibration,
         )
@@ -3055,6 +3056,7 @@ mod tests {
                 mtp: false,
                 mtp_drafts: 1,
                 gemm_f16_operands: true,
+                decode_slots: 1,
             },
         )
         .unwrap();

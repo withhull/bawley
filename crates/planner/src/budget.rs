@@ -154,13 +154,18 @@ pub fn make_plan_budget(
 /// (context-independent), reserved twice: the live session state and the
 /// engine's prefix-cache snapshot of it (ADR-012 step 2). Attention KV
 /// needs no extra reservation for the prefix cache: reused rows are the
-/// session's own.
+/// session's own. `decode_slots` (ADR-014 item 1) multiplies the live
+/// attention KV and recurrent state — one per batch member; the prefix
+/// snapshot stays single-session (1), and `slots == 1` prices exactly the
+/// single-session engine.
 pub fn kv_bytes_for(
     geometry: Option<&chine_manifest::records::ModelGeometry>,
     context: &PlanContext,
     bytes_per_element: u32,
+    decode_slots: u32,
 ) -> Option<u64> {
     let g = geometry?;
+    let slots = decode_slots.max(1) as u64;
     let attention_layers = g.attention_layers.unwrap_or(g.layers);
     let kv_geometry = chine_manifest::adapter::KvGeometry {
         layers: attention_layers,
@@ -173,8 +178,15 @@ pub fn kv_bytes_for(
         value_length: g.value_length,
     };
     let attention = estimate_kv_bytes(&kv_geometry, context.total_context, bytes_per_element)?;
-    let state = g.state_bytes.unwrap_or(0).checked_mul(2)?;
-    attention.total_bytes.checked_add(state)
+    let live_state = g.state_bytes.unwrap_or(0).checked_mul(slots)?;
+    // The single-session prefix snapshot is reserved once regardless of
+    // slot count (the batch build refuses prefix reuse anyway).
+    let snapshot = g.state_bytes.unwrap_or(0);
+    attention
+        .total_bytes
+        .checked_mul(slots)?
+        .checked_add(live_state)?
+        .checked_add(snapshot)
 }
 
 #[cfg(test)]
@@ -264,7 +276,7 @@ mod tests {
     #[test]
     fn kv_bytes_missing_geometry_is_none() {
         let ctx = PlanContext::new(2048, 256);
-        assert!(kv_bytes_for(None, &ctx, 2).is_none());
+        assert!(kv_bytes_for(None, &ctx, 2, 1).is_none());
     }
 
     /// Hybrid geometry prices attention KV on the attention layers only and
@@ -287,7 +299,7 @@ mod tests {
         let attention = 6 * 2 * (256 + 256) * 2048 * 2;
         // Live recurrent state plus the prefix-cache snapshot of it.
         assert_eq!(
-            kv_bytes_for(Some(&hybrid), &ctx, 2),
+            kv_bytes_for(Some(&hybrid), &ctx, 2, 1),
             Some(attention + 2 * 20_201_472)
         );
 
@@ -299,7 +311,7 @@ mod tests {
             ..hybrid.clone()
         };
         assert_eq!(
-            kv_bytes_for(Some(&dense), &ctx, 2),
+            kv_bytes_for(Some(&dense), &ctx, 2, 1),
             Some(24 * 2 * (256 + 256) * 2048 * 2)
         );
     }

@@ -48,6 +48,13 @@ pub struct ExecutionOptions {
     /// token-identical to plain decoding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speculative: Option<bool>,
+    /// ChineCore decode batch slots (ADR-014 item 1): the number of
+    /// concurrent member sessions the engine holds state for. The
+    /// per-slot KV planes and recurrent state are priced into the plan
+    /// (admission decides the batch width). Engine default 1; refused
+    /// together with speculation or prefix reuse in this build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_slots: Option<u32>,
 }
 
 impl ExecutionOptions {
@@ -99,6 +106,12 @@ impl ExecutionOptions {
                     return Err(ChineError::new(
                         ErrorCode::InvalidRequest,
                         "--speculative applies to the chinecore engine (MTP speculative decoding)",
+                    ));
+                }
+                if self.decode_slots.is_some() {
+                    return Err(ChineError::new(
+                        ErrorCode::InvalidRequest,
+                        "decode_slots applies to the chinecore engine",
                     ));
                 }
                 if let Some(n) = self.gpu_layers {
@@ -158,6 +171,9 @@ impl ExecutionOptions {
                 }
                 if let Some(v) = self.speculative {
                     obj.insert("speculative".into(), Value::from(v));
+                }
+                if let Some(v) = self.decode_slots {
+                    obj.insert("decode_slots".into(), Value::from(v));
                 }
             }
             EngineKind::LlamaCpp => {

@@ -1106,17 +1106,20 @@ int ch_metal_f32_axpy(ch_metal_ctx *ctx, ch_metal_buffer *a, ch_metal_buffer *y,
                           "f32_axpy");
 }
 
-int ch_metal_argmax_f32(ch_metal_ctx *ctx, ch_metal_buffer *x, uint32_t n,
-                        ch_metal_buffer *partial, ch_metal_buffer *out, uint32_t out_index,
-                        char *err, size_t err_cap) {
+int ch_metal_argmax_f32_off(ch_metal_ctx *ctx, ch_metal_buffer *x, uint32_t x_off, uint32_t n,
+                            ch_metal_buffer *partial, ch_metal_buffer *out, uint32_t out_index,
+                            char *err, size_t err_cap) {
     if (ch_check_ctx(ctx, err, err_cap, "argmax_f32") != CH_METAL_OK) {
         return CH_METAL_ERR_UNSUPPORTED;
     }
     if (n == 0) {
         return ch_fail(err, err_cap, CH_METAL_ERR_BOUNDS, @"argmax_f32: empty input");
     }
+    size_t x_off_bytes = (size_t)x_off * 4u;
+    size_t x_need = (size_t)n * 4u;
     /* partial holds 64 (value, index) pairs: 64 f32 then 64 u32. */
-    if (ch_check_buffer(ctx, x, (size_t)n * 4u, err, err_cap, "argmax_f32.x") != CH_METAL_OK ||
+    if (x_off_bytes > SIZE_MAX - x_need ||
+        ch_check_buffer(ctx, x, x_off_bytes + x_need, err, err_cap, "argmax_f32.x") != CH_METAL_OK ||
         ch_check_buffer(ctx, partial, CH_ARGMAX_PARTIAL_BYTES, err, err_cap,
                         "argmax_f32.partial") != CH_METAL_OK ||
         ch_check_buffer(ctx, out, ((size_t)out_index + 1u) * 4u, err, err_cap,
@@ -1130,7 +1133,7 @@ int ch_metal_argmax_f32(ch_metal_ctx *ctx, ch_metal_buffer *x, uint32_t n,
             return ch_fail(err, err_cap, CH_METAL_ERR_INTERNAL, @"argmax_f32: no encoder");
         }
         [enc setComputePipelineState:ctx->pso_argmax_partial];
-        [enc setBuffer:x->buffer offset:0 atIndex:0];
+        [enc setBuffer:x->buffer offset:x_off_bytes atIndex:0];
         [enc setBuffer:partial->buffer offset:0 atIndex:1];
         [enc setBuffer:partial->buffer offset:256 atIndex:2];
         [enc setBytes:&n length:sizeof(n) atIndex:3];
@@ -1146,6 +1149,12 @@ int ch_metal_argmax_f32(ch_metal_ctx *ctx, ch_metal_buffer *x, uint32_t n,
         [f.keep addObject:out->buffer];
         return ch_frame_commit(ctx, &f, err, err_cap, "argmax_f32");
     }
+}
+
+int ch_metal_argmax_f32(ch_metal_ctx *ctx, ch_metal_buffer *x, uint32_t n,
+                        ch_metal_buffer *partial, ch_metal_buffer *out, uint32_t out_index,
+                        char *err, size_t err_cap) {
+    return ch_metal_argmax_f32_off(ctx, x, 0, n, partial, out, out_index, err, err_cap);
 }
 
 int ch_metal_row_indirect_f32(ch_metal_ctx *ctx, ch_metal_buffer *w, uint32_t type_id,
@@ -1647,8 +1656,12 @@ static int ch_gemm_dispatch(ch_metal_ctx *ctx, id<MTLComputePipelineState> pso,
                             ch_metal_buffer *y, uint32_t rows, uint32_t cols, uint32_t batch,
                             uint32_t x_off, uint32_t y_off, char *err, size_t err_cap,
                             const char *what) {
-    return ch_gemm_dispatch_rows(ctx, pso, w, w_need, x, y, rows, cols, batch, x_off, y_off, 1,
-                                 32, 32, 0, err, err_cap, what);
+    /* 4x4 register-tiled small-batch GEMV: 2 simdgroups (64 threads), 4 rows
+     * per simdgroup (8 rows/TG), 4 batch columns per tile (tokens_per_tg = 4).
+     * Reuses each activation tile across 4 weight rows (cutting L1 x traffic
+     * 4x) and each weight block across 4 batch columns (1x DRAM weight reads). */
+    return ch_gemm_dispatch_rows(ctx, pso, w, w_need, x, y, rows, cols, batch, x_off, y_off, 8,
+                                 64, 32, 4, err, err_cap, what);
 }
 
 /* One threadgroup of `threads` lanes per `rows_per_tg` output rows and,
@@ -3162,6 +3175,7 @@ typedef struct {
     ch_metal_buffer *buf;
     size_t need; /* bytes the kernel may touch */
     const char *name;
+    size_t off;  /* byte offset into buf (0 in 3-field initializers) */
 } ch_arg_buffer;
 
 /* Encode one compute dispatch over checked buffers and 32-bit constants. */
@@ -3173,8 +3187,9 @@ static int ch_dispatch_args(ch_metal_ctx *ctx, id<MTLComputePipelineState> pso,
         return CH_METAL_ERR_UNSUPPORTED;
     }
     for (int i = 0; i < nbufs; ++i) {
-        if (ch_check_buffer(ctx, bufs[i].buf, bufs[i].need, err, err_cap, bufs[i].name) !=
-            CH_METAL_OK) {
+        if (bufs[i].off > SIZE_MAX - bufs[i].need ||
+            ch_check_buffer(ctx, bufs[i].buf, bufs[i].off + bufs[i].need, err, err_cap,
+                            bufs[i].name) != CH_METAL_OK) {
             return CH_METAL_ERR_BOUNDS;
         }
     }
@@ -3187,7 +3202,7 @@ static int ch_dispatch_args(ch_metal_ctx *ctx, id<MTLComputePipelineState> pso,
         }
         [enc setComputePipelineState:pso];
         for (int i = 0; i < nbufs; ++i) {
-            [enc setBuffer:bufs[i].buf->buffer offset:0 atIndex:(NSUInteger)i];
+            [enc setBuffer:bufs[i].buf->buffer offset:bufs[i].off atIndex:(NSUInteger)i];
             [f.keep addObject:bufs[i].buf->buffer];
         }
         for (int i = 0; i < nconsts; ++i) {
@@ -3207,10 +3222,10 @@ int ch_metal_qwen35_conv_chunk(ch_metal_ctx *ctx, ch_metal_buffer *hist, ch_meta
     }
     size_t row = (size_t)channels * 4u;
     ch_arg_buffer bufs[4] = {
-        {hist, (size_t)(kern - 1u) * row, "conv_chunk.hist"},
-        {x, (size_t)n * row, "conv_chunk.x"},
-        {w, (size_t)channels * kern * 4u, "conv_chunk.w"},
-        {y, (size_t)n * row, "conv_chunk.y"},
+        {hist, (size_t)(kern - 1u) * row, "conv_chunk.hist", 0},
+        {x, (size_t)n * row, "conv_chunk.x", 0},
+        {w, (size_t)channels * kern * 4u, "conv_chunk.w", 0},
+        {y, (size_t)n * row, "conv_chunk.y", 0},
     };
     uint32_t consts[3] = {channels, kern, n};
     int rc = ch_dispatch_args(ctx, ctx->pso_q35_conv_chunk, bufs, 4, consts, 3,
@@ -3222,8 +3237,8 @@ int ch_metal_qwen35_conv_chunk(ch_metal_ctx *ctx, ch_metal_buffer *hist, ch_meta
     /* History refresh after every output of the chunk was computed (the
      * queue/encoder orders the two dispatches). */
     ch_arg_buffer sbufs[2] = {
-        {hist, (size_t)(kern - 1u) * row, "conv_chunk.hist"},
-        {x, (size_t)n * row, "conv_chunk.x"},
+        {hist, (size_t)(kern - 1u) * row, "conv_chunk.hist", 0},
+        {x, (size_t)n * row, "conv_chunk.x", 0},
     };
     return ch_dispatch_args(ctx, ctx->pso_q35_conv_chunk_shift, sbufs, 2, consts, 3,
                             MTLSizeMake(channels, 1, 1), MTLSizeMake(64, 1, 1), err, err_cap,
@@ -3239,8 +3254,8 @@ int ch_metal_qwen35_conv_chunk_shift(ch_metal_ctx *ctx, ch_metal_buffer *hist,
     }
     size_t row = (size_t)channels * 4u;
     ch_arg_buffer bufs[2] = {
-        {hist, (size_t)(kern - 1u) * row, "conv_chunk_shift.hist"},
-        {x, (size_t)n * row, "conv_chunk_shift.x"},
+        {hist, (size_t)(kern - 1u) * row, "conv_chunk_shift.hist", 0},
+        {x, (size_t)n * row, "conv_chunk_shift.x", 0},
     };
     uint32_t consts[3] = {channels, kern, n};
     return ch_dispatch_args(ctx, ctx->pso_q35_conv_chunk_shift, bufs, 2, consts, 3,
@@ -3257,10 +3272,10 @@ int ch_metal_qwen35_split_qkv_chunk(ch_metal_ctx *ctx, ch_metal_buffer *y, ch_me
     }
     size_t out = (size_t)n * width * 4u;
     ch_arg_buffer bufs[4] = {
-        {y, 3u * out, "split_chunk.y"},
-        {q, out, "split_chunk.q"},
-        {k, out, "split_chunk.k"},
-        {v, out, "split_chunk.v"},
+        {y, 3u * out, "split_chunk.y", 0},
+        {q, out, "split_chunk.q", 0},
+        {k, out, "split_chunk.k", 0},
+        {v, out, "split_chunk.v", 0},
     };
     uint32_t consts[2] = {width, n};
     return ch_dispatch_args(ctx, ctx->pso_q35_split_qkv_chunk, bufs, 4, consts, 2,
@@ -3280,9 +3295,9 @@ int ch_metal_qwen35_beta_decay_chunk(ch_metal_ctx *ctx, ch_metal_buffer *raw_bet
     uint32_t total = per * n;
     size_t rows = (size_t)total * 4u;
     ch_arg_buffer bufs[6] = {
-        {raw_beta, rows, "beta_chunk.raw_beta"}, {alpha, rows, "beta_chunk.alpha"},
-        {dt_bias, (size_t)per * 4u, "beta_chunk.dt_bias"}, {ssm_a, (size_t)per * 4u, "beta_chunk.ssm_a"},
-        {beta_out, rows, "beta_chunk.beta_out"}, {gate_out, rows, "beta_chunk.gate_out"},
+        {raw_beta, rows, "beta_chunk.raw_beta", 0}, {alpha, rows, "beta_chunk.alpha", 0},
+        {dt_bias, (size_t)per * 4u, "beta_chunk.dt_bias", 0}, {ssm_a, (size_t)per * 4u, "beta_chunk.ssm_a", 0},
+        {beta_out, rows, "beta_chunk.beta_out", 0}, {gate_out, rows, "beta_chunk.gate_out", 0},
     };
     uint32_t consts[2] = {total, per};
     return ch_dispatch_args(ctx, ctx->pso_q35_beta_decay_chunk, bufs, 6, consts, 2,
@@ -3330,14 +3345,14 @@ int ch_metal_qwen35_gdn_chunk_snap(ch_metal_ctx *ctx, ch_metal_buffer *q, ch_met
                        @"qwen35_gdn_chunk: invalid geometry, strides or rollback token");
     }
     ch_arg_buffer bufs[8] = {
-        {q, (size_t)n * qk_stride * 4u, "gdn_chunk.q"},
-        {k, (size_t)n * qk_stride * 4u, "gdn_chunk.k"},
-        {v, (size_t)n * v_stride * 4u, "gdn_chunk.v"},
-        {gate, (size_t)n * g_stride * 4u, "gdn_chunk.gate"},
-        {beta, (size_t)n * g_stride * 4u, "gdn_chunk.beta"},
-        {state, (size_t)heads * k_dim * v_dim * 4u, "gdn_chunk.state"},
-        {out, (size_t)n * v_stride * 4u, "gdn_chunk.out"},
-        {snap, snap_bytes, "gdn_chunk.snap"},
+        {q, (size_t)n * qk_stride * 4u, "gdn_chunk.q", 0},
+        {k, (size_t)n * qk_stride * 4u, "gdn_chunk.k", 0},
+        {v, (size_t)n * v_stride * 4u, "gdn_chunk.v", 0},
+        {gate, (size_t)n * g_stride * 4u, "gdn_chunk.gate", 0},
+        {beta, (size_t)n * g_stride * 4u, "gdn_chunk.beta", 0},
+        {state, (size_t)heads * k_dim * v_dim * 4u, "gdn_chunk.state", 0},
+        {out, (size_t)n * v_stride * 4u, "gdn_chunk.out", 0},
+        {snap, snap_bytes, "gdn_chunk.snap", 0},
     };
     /* Constants by buffer index: 8 k_dim, 9 v_dim, 10 q_scale (f32 bits),
      * 11 heads, 12 n, 13-15 strides, 16 snap_t (the last row whose state
@@ -3372,9 +3387,9 @@ int ch_metal_qwen35_rope_partial_chunk(ch_metal_ctx *ctx, ch_metal_buffer *q, ch
                        @"qwen35_rope_partial_chunk: invalid geometry");
     }
     ch_arg_buffer bufs[3] = {
-        {q, (size_t)n * n_q_heads * head_dim * 4u, "rope_chunk.q"},
-        {k, (size_t)n * n_kv_heads * head_dim * 4u, "rope_chunk.k"},
-        {inv_freq, (size_t)(n_rot / 2u) * 4u, "rope_chunk.inv_freq"},
+        {q, (size_t)n * n_q_heads * head_dim * 4u, "rope_chunk.q", 0},
+        {k, (size_t)n * n_kv_heads * head_dim * 4u, "rope_chunk.k", 0},
+        {inv_freq, (size_t)(n_rot / 2u) * 4u, "rope_chunk.inv_freq", 0},
     };
     uint32_t consts[5] = {pos0, n_q_heads, n_kv_heads, head_dim, n_rot};
     return ch_dispatch_args(ctx, ctx->pso_q35_rope_chunk, bufs, 3, consts, 5,
@@ -3394,8 +3409,8 @@ static int ch_kv_store_chunk(ch_metal_ctx *ctx, ch_metal_buffer *k_src, ch_metal
     size_t rows = (size_t)n * kv_heads * head_dim * 4u;
     size_t plane = (size_t)kv_heads * cap * head_dim * (f32_cache ? 4u : 2u);
     ch_arg_buffer bufs[4] = {
-        {k_src, rows, "kv_chunk.k"}, {v_src, rows, "kv_chunk.v"},
-        {k_cache, plane, "kv_chunk.k_cache"}, {v_cache, plane, "kv_chunk.v_cache"},
+        {k_src, rows, "kv_chunk.k", 0}, {v_src, rows, "kv_chunk.v", 0},
+        {k_cache, plane, "kv_chunk.k_cache", 0}, {v_cache, plane, "kv_chunk.v_cache", 0},
     };
     uint32_t consts[5] = {pos0, cap, head_dim, kv_heads, n};
     return ch_dispatch_args(ctx,
@@ -3519,9 +3534,9 @@ static int ch_attention_chunk(ch_metal_ctx *ctx, ch_metal_buffer *q, ch_metal_bu
     size_t rows = (size_t)n * heads * head_dim * 4u;
     size_t plane = (size_t)kv_heads * cap * head_dim * (f32_cache ? 4u : 2u);
     ch_arg_buffer bufs[5] = {
-        {q, rows, "attn_chunk.q"}, {k_cache, plane, "attn_chunk.k_cache"},
-        {v_cache, plane, "attn_chunk.v_cache"}, {out, rows, "attn_chunk.out"},
-        {scratch, (size_t)n * heads * cap * 4u, "attn_chunk.scratch"},
+        {q, rows, "attn_chunk.q", 0}, {k_cache, plane, "attn_chunk.k_cache", 0},
+        {v_cache, plane, "attn_chunk.v_cache", 0}, {out, rows, "attn_chunk.out", 0},
+        {scratch, (size_t)n * heads * cap * 4u, "attn_chunk.scratch", 0},
     };
     uint32_t scale_bits;
     memcpy(&scale_bits, &scale, sizeof scale_bits);
@@ -3632,5 +3647,212 @@ int ch_metal_set_gdn_chunk_generic(ch_metal_ctx *ctx, int generic) {
     }
     ctx->gdn_chunk_generic = generic ? 1 : 0;
     return CH_METAL_OK;
+}
+
+int ch_metal_qwen35_conv_step_off(ch_metal_ctx *ctx, ch_metal_buffer *hist, ch_metal_buffer *x,
+                                  uint32_t x_off, ch_metal_buffer *w, ch_metal_buffer *y,
+                                  uint32_t y_off, uint32_t channels, uint32_t kern, char *err,
+                                  size_t err_cap) {
+    if (channels == 0 || kern < 2) {
+        return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED,
+                       @"qwen35_conv_step_off: channels must be positive and kernel >= 2");
+    }
+    size_t row = (size_t)channels * 4u;
+    size_t xb = (size_t)x_off * 4u;
+    size_t yb = (size_t)y_off * 4u;
+    ch_arg_buffer bufs[4] = {
+        {hist, (size_t)(kern - 1u) * row, "conv_step_off.hist", 0},
+        {x, row, "conv_step_off.x", xb},
+        {w, (size_t)channels * kern * 4u, "conv_step_off.w", 0},
+        {y, row, "conv_step_off.y", yb},
+    };
+    uint32_t consts[3] = {channels, kern, 1u};
+    int rc = ch_dispatch_args(ctx, ctx->pso_q35_conv_chunk, bufs, 4, consts, 3,
+                              MTLSizeMake(channels, 1, 1), MTLSizeMake(64, 1, 1), err, err_cap,
+                              "qwen35_conv_chunk");
+    if (rc != CH_METAL_OK) {
+        return rc;
+    }
+    ch_arg_buffer sbufs[2] = {
+        {hist, (size_t)(kern - 1u) * row, "conv_step_off.hist", 0},
+        {x, row, "conv_step_off.x", xb},
+    };
+    return ch_dispatch_args(ctx, ctx->pso_q35_conv_chunk_shift, sbufs, 2, consts, 3,
+                            MTLSizeMake(channels, 1, 1), MTLSizeMake(64, 1, 1), err, err_cap,
+                            "qwen35_conv_chunk_shift");
+}
+
+int ch_metal_qwen35_gdn_step_off(ch_metal_ctx *ctx, ch_metal_buffer *q, uint32_t qk_off,
+                                 ch_metal_buffer *k, ch_metal_buffer *v, uint32_t v_off,
+                                 ch_metal_buffer *gate, uint32_t g_off, ch_metal_buffer *beta,
+                                 ch_metal_buffer *state, ch_metal_buffer *out, uint32_t out_off,
+                                 uint32_t heads, uint32_t k_dim, uint32_t v_dim, float q_scale,
+                                 uint32_t qk_stride, uint32_t v_stride, uint32_t g_stride,
+                                 char *err, size_t err_cap) {
+    if (heads == 0 || k_dim == 0 || v_dim == 0 || qk_stride < heads * k_dim ||
+        v_stride < heads * v_dim || g_stride < heads) {
+        return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED,
+                       @"qwen35_gdn_step_off: invalid geometry or strides");
+    }
+    size_t state_bytes = (size_t)heads * k_dim * v_dim * 4u;
+    ch_arg_buffer bufs[8] = {
+        {q, (size_t)qk_stride * 4u, "gdn_step_off.q", (size_t)qk_off * 4u},
+        {k, (size_t)qk_stride * 4u, "gdn_step_off.k", (size_t)qk_off * 4u},
+        {v, (size_t)v_stride * 4u, "gdn_step_off.v", (size_t)v_off * 4u},
+        {gate, (size_t)g_stride * 4u, "gdn_step_off.gate", (size_t)g_off * 4u},
+        {beta, (size_t)g_stride * 4u, "gdn_step_off.beta", (size_t)g_off * 4u},
+        {state, state_bytes, "gdn_step_off.state", 0},
+        {out, (size_t)v_stride * 4u, "gdn_step_off.out", (size_t)out_off * 4u},
+        {state, state_bytes, "gdn_step_off.snap", 0},
+    };
+    uint32_t scale_bits;
+    memcpy(&scale_bits, &q_scale, sizeof scale_bits);
+    uint32_t consts[10] = {k_dim,     v_dim,    scale_bits, heads, 1u,
+                           qk_stride, v_stride, g_stride,   UINT32_MAX, 0u};
+    const bool reg = k_dim == 128u && (v_dim % (32u / CH_GDN_LANES)) == 0u &&
+                     !ctx->gdn_chunk_generic;
+    id<MTLComputePipelineState> pso = reg ? ctx->pso_q35_gdn_chunk_k128 : ctx->pso_q35_gdn_chunk;
+    NSUInteger lanes = reg ? (NSUInteger)v_dim * CH_GDN_LANES : (NSUInteger)v_dim;
+    NSUInteger tg = lanes < 32u ? lanes : 32u;
+    return ch_dispatch_args(ctx, pso, bufs, 8, consts, 10, MTLSizeMake(lanes, heads, 1),
+                            MTLSizeMake(tg, 1, 1), err, err_cap, "qwen35_gdn_chunk");
+}
+
+int ch_metal_qwen35_rope_partial_off(ch_metal_ctx *ctx, ch_metal_buffer *q, uint32_t q_off,
+                                     ch_metal_buffer *k, uint32_t k_off, ch_metal_buffer *inv_freq,
+                                     uint32_t pos, uint32_t n_q_heads, uint32_t n_kv_heads,
+                                     uint32_t head_dim, uint32_t n_rot, char *err,
+                                     size_t err_cap) {
+    if (head_dim == 0 || n_rot == 0 || n_rot > head_dim || (n_rot % 2u) != 0u ||
+        n_rot / 2u > 128u) {
+        return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED,
+                       @"qwen35_rope_partial_off: invalid geometry");
+    }
+    ch_arg_buffer bufs[3] = {
+        {q, (size_t)n_q_heads * head_dim * 4u, "rope_off.q", (size_t)q_off * 4u},
+        {k, (size_t)n_kv_heads * head_dim * 4u, "rope_off.k", (size_t)k_off * 4u},
+        {inv_freq, (size_t)(n_rot / 2u) * 4u, "rope_off.inv_freq", 0},
+    };
+    uint32_t consts[5] = {pos, n_q_heads, n_kv_heads, head_dim, n_rot};
+    return ch_dispatch_args(ctx, ctx->pso_q35_rope_chunk, bufs, 3, consts, 5,
+                            MTLSizeMake((NSUInteger)(n_q_heads + n_kv_heads) * 128u, 1, 1),
+                            MTLSizeMake(128, 1, 1), err, err_cap, "qwen35_rope_partial");
+}
+
+int ch_metal_qwen35_kv_store_off(ch_metal_ctx *ctx, ch_metal_buffer *k_src, uint32_t k_off,
+                                 ch_metal_buffer *v_src, uint32_t v_off, ch_metal_buffer *k_cache,
+                                 ch_metal_buffer *v_cache, uint32_t pos, uint32_t cap,
+                                 uint32_t head_dim, uint32_t kv_heads, int f32_cache, char *err,
+                                 size_t err_cap) {
+    if (head_dim == 0 || kv_heads == 0 || pos >= cap) {
+        return ch_fail(err, err_cap, CH_METAL_ERR_BOUNDS,
+                       @"qwen35_kv_store_off: position beyond cache capacity");
+    }
+    size_t rows = (size_t)kv_heads * head_dim * 4u;
+    size_t plane = (size_t)kv_heads * cap * head_dim * (f32_cache ? 4u : 2u);
+    ch_arg_buffer bufs[4] = {
+        {k_src, rows, "kv_off.k", (size_t)k_off * 4u},
+        {v_src, rows, "kv_off.v", (size_t)v_off * 4u},
+        {k_cache, plane, "kv_off.k_cache", 0},
+        {v_cache, plane, "kv_off.v_cache", 0},
+    };
+    uint32_t consts[5] = {pos, cap, head_dim, kv_heads, 1u};
+    return ch_dispatch_args(ctx,
+                            f32_cache ? ctx->pso_q35_kv_store_chunk_f32
+                                      : ctx->pso_q35_kv_store_chunk,
+                            bufs, 4, consts, 5, MTLSizeMake((NSUInteger)kv_heads * head_dim, 1, 1),
+                            MTLSizeMake(128, 1, 1), err, err_cap,
+                            f32_cache ? "qwen35_kv_store_f32" : "qwen35_kv_store_f16");
+}
+
+int ch_metal_qwen35_attention_off(ch_metal_ctx *ctx, ch_metal_buffer *q, uint32_t q_off,
+                                  ch_metal_buffer *k_cache, ch_metal_buffer *v_cache,
+                                  ch_metal_buffer *out, uint32_t out_off, ch_metal_buffer *scratch,
+                                  uint32_t heads, uint32_t pos, uint32_t cap, uint32_t head_dim,
+                                  uint32_t group, float scale, uint32_t window, int f32_cache,
+                                  char *err, size_t err_cap) {
+    const char *what = f32_cache ? "qwen35_attention_f32_chunk" : "qwen35_attention_f16_chunk";
+    if (heads == 0 || head_dim == 0 || group == 0 || (heads % group) != 0u || pos >= cap) {
+        return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED,
+                       @"qwen35_attention_off: invalid geometry or position");
+    }
+    uint32_t kv_heads = heads / group;
+    size_t rows = (size_t)heads * head_dim * 4u;
+    size_t plane = (size_t)kv_heads * cap * head_dim * (f32_cache ? 4u : 2u);
+    size_t qb = (size_t)q_off * 4u;
+    size_t ob = (size_t)out_off * 4u;
+    uint32_t scale_bits;
+    memcpy(&scale_bits, &scale, sizeof scale_bits);
+    uint32_t consts[7] = {pos, cap, head_dim, group, scale_bits, heads, window};
+    id<MTLComputePipelineState> part = ch_attn_sk_partial_pso(ctx, head_dim, group, f32_cache);
+    id<MTLComputePipelineState> merge = ch_attn_sk_merge_pso(ctx, head_dim, group);
+    if (part != nil && merge != nil) {
+        size_t partial_need = (size_t)heads * CH_ATTN_SK_SLICES * ((size_t)head_dim + 2u) * 4u;
+        if (qb > SIZE_MAX - rows || ob > SIZE_MAX - rows ||
+            ch_check_buffer(ctx, q, qb + rows, err, err_cap, "attn_off.q") != CH_METAL_OK ||
+            ch_check_buffer(ctx, k_cache, plane, err, err_cap, "attn_off.k_cache") != CH_METAL_OK ||
+            ch_check_buffer(ctx, v_cache, plane, err, err_cap, "attn_off.v_cache") != CH_METAL_OK ||
+            ch_check_buffer(ctx, out, ob + rows, err, err_cap, "attn_off.out") != CH_METAL_OK ||
+            ch_check_buffer(ctx, scratch, partial_need, err, err_cap, "attn_off.partials") !=
+                CH_METAL_OK) {
+            return CH_METAL_ERR_BOUNDS;
+        }
+        @autoreleasepool {
+            ch_frame f;
+            id<MTLComputeCommandEncoder> enc = ch_frame_open(ctx, &f);
+            if (enc == nil) {
+                return ch_fail(err, err_cap, CH_METAL_ERR_INTERNAL,
+                               @"qwen35_attention_off: no encoder");
+            }
+            [f.keep addObject:q->buffer];
+            [f.keep addObject:k_cache->buffer];
+            [f.keep addObject:v_cache->buffer];
+            [f.keep addObject:out->buffer];
+            [f.keep addObject:scratch->buffer];
+            [enc setComputePipelineState:part];
+            [enc setBuffer:q->buffer offset:qb atIndex:0];
+            [enc setBuffer:k_cache->buffer offset:0 atIndex:1];
+            [enc setBuffer:v_cache->buffer offset:0 atIndex:2];
+            [enc setBuffer:scratch->buffer offset:0 atIndex:3];
+            [enc setBytes:&pos length:sizeof pos atIndex:4];
+            [enc setBytes:&cap length:sizeof cap atIndex:5];
+            [enc setBytes:&head_dim length:sizeof head_dim atIndex:6];
+            [enc setBytes:&group length:sizeof group atIndex:7];
+            [enc setBytes:&consts[4] length:sizeof consts[4] atIndex:8];
+            [enc setBytes:&heads length:sizeof heads atIndex:9];
+            [enc setBytes:&window length:sizeof window atIndex:10];
+            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)kv_heads * CH_ATTN_SK_SLICES, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc setComputePipelineState:merge];
+            [enc setBuffer:scratch->buffer offset:0 atIndex:0];
+            [enc setBuffer:out->buffer offset:ob atIndex:1];
+            [enc setBytes:&pos length:sizeof pos atIndex:2];
+            [enc setBytes:&head_dim length:sizeof head_dim atIndex:3];
+            [enc setBytes:&group length:sizeof group atIndex:4];
+            [enc setBytes:&heads length:sizeof heads atIndex:5];
+            [enc setBytes:&window length:sizeof window atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)kv_heads, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return ch_frame_commit(ctx, &f, err, err_cap, what);
+        }
+    }
+    ch_arg_buffer bufs[5] = {
+        {q, rows, "attn_off.q", qb},
+        {k_cache, plane, "attn_off.k_cache", 0},
+        {v_cache, plane, "attn_off.v_cache", 0},
+        {out, rows, "attn_off.out", ob},
+        {scratch, (size_t)heads * cap * 4u, "attn_off.scratch", 0},
+    };
+    id<MTLComputePipelineState> gqa = ch_attention_gqa_pso(ctx, head_dim, group, f32_cache);
+    if (gqa != nil) {
+        return ch_dispatch_args(ctx, gqa, bufs, 5, consts, 7,
+                                MTLSizeMake((NSUInteger)kv_heads * 128u, 1, 1),
+                                MTLSizeMake(128, 1, 1), err, err_cap, what);
+    }
+    return ch_dispatch_args(ctx,
+                            f32_cache ? ctx->pso_q35_attention_chunk_f32
+                                      : ctx->pso_q35_attention_chunk,
+                            bufs, 5, consts, 7, MTLSizeMake((NSUInteger)heads * 128u, 1, 1),
+                            MTLSizeMake(128, 1, 1), err, err_cap, what);
 }
 

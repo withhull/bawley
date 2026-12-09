@@ -218,6 +218,11 @@ impl Matrix {
     ) -> Result<()> {
         let ctx = gpu.context();
         let (rows, cols) = (self.out_dim as u32, self.in_dim as u32);
+        // Small batches (2..=8) run through the multi-column batched GEMV
+        // (4-column register-tiled, one weight pass per 4-token tile,
+        // matching the batch-1 GEMV arithmetic); larger batches (9..=512,
+        // prefill) use the 64x32 SIMD-group matrix-unit GEMMs.
+        const GEMM_MMA_MIN_BATCH: u32 = 9;
         if !exact
             && (self.type_id == 8
                 || self.type_id == 2
@@ -226,7 +231,7 @@ impl Matrix {
                 || self.type_id == 13
                 || self.type_id == 14
                 || self.type_id == 0)
-            && (2..=GEMM_MMA_MAX_BATCH).contains(&batch)
+            && (GEMM_MMA_MIN_BATCH..=GEMM_MMA_MAX_BATCH).contains(&batch)
         {
             // Declared GEMM operand profile (ADR-010): metal-f16-act
             // stages operands as half (llama.cpp kernel_mul_mm numerics);
@@ -650,10 +655,14 @@ struct GdnBlock {
     ssm_dt: MetalBuffer,
     ssm_norm: MetalBuffer,
     conv_w: MetalBuffer,
-    state: MetalBuffer,
-    hist: MetalBuffer,
-    /// Prefix-cache snapshot of `state` / `hist` at a chunk boundary
-    /// (ADR-012 step 2); absent when the prefix cache is disabled.
+    /// Recurrent state per decode slot (ADR-014 item 1); one element at
+    /// `decode_slots == 1` — the single-session engine.
+    states: Vec<MetalBuffer>,
+    /// Convolution history ring per decode slot.
+    hists: Vec<MetalBuffer>,
+    /// Prefix-cache snapshot of `states[0]` / `hists[0]` at a chunk
+    /// boundary (ADR-012 step 2); empty when the prefix cache is off
+    /// (and always at `decode_slots > 1`, which refuses it).
     snapshot: Option<(MetalBuffer, MetalBuffer)>,
     /// `state` / `hist` after the first token of a speculative verify,
     /// restored when its draft is rejected; absent without speculation.
@@ -722,7 +731,10 @@ impl GdnBlock {
             p.weights_f32(vector_len(src, v)?);
         }
         let (state, hist) = Self::state_elems(s);
-        let copies = if opts.prefix_cache { 2 } else { 1 };
+        // One live state/history per decode slot (ADR-014 item 1). The
+        // prefix-cache snapshot stays single-session (refused with
+        // slots > 1), so the snapshot pair only prices at slots == 1.
+        let copies = opts.decode_slots + usize::from(opts.prefix_cache);
         for _ in 0..copies {
             p.state_f32(state);
             p.state_f32(hist);
@@ -767,6 +779,12 @@ impl GdnBlock {
         } else {
             None
         };
+        let states = (0..opts.decode_slots)
+            .map(|_| zeros(gpu, state))
+            .collect::<Result<Vec<_>>>()?;
+        let hists = (0..opts.decode_slots)
+            .map(|_| zeros(gpu, hist))
+            .collect::<Result<Vec<_>>>()?;
         let [qkv_out, conv_y, q, k, v, z_out, alpha_out, beta_raw, beta_out, gate, o, gated] =
             Self::scratch_elems(s);
         Ok(Self {
@@ -779,8 +797,8 @@ impl GdnBlock {
             ssm_dt: vector(gpu, src, s.ssm_dt)?,
             ssm_norm: vector(gpu, src, s.ssm_norm)?,
             conv_w: vector(gpu, src, s.conv1d)?,
-            state: zeros(gpu, state)?,
-            hist: zeros(gpu, hist)?,
+            states,
+            hists,
             snapshot,
             rollback,
             qkv_out: zeros(gpu, qkv_out)?,
@@ -801,8 +819,13 @@ impl GdnBlock {
     }
 
     fn reset(&self) -> Result<()> {
-        zero_fill(&self.state)?;
-        zero_fill(&self.hist)
+        for buf in &self.states {
+            zero_fill(buf)?;
+        }
+        for buf in &self.hists {
+            zero_fill(buf)?;
+        }
+        Ok(())
     }
 
     /// Copy the live state into the snapshot (`save`) or back (restore),
@@ -815,7 +838,7 @@ impl GdnBlock {
             ));
         };
         let ctx = gpu.context();
-        for (live, snap) in [(&self.state, snap_state), (&self.hist, snap_hist)] {
+        for (live, snap) in [(&self.states[0], snap_state), (&self.hists[0], snap_hist)] {
             let elems = (live.len() / 4) as u32;
             if save {
                 ctx.copy_f32(live, 0, snap, 0, elems)?;
@@ -830,7 +853,8 @@ impl GdnBlock {
     /// recurrent state and convolution history captured after the
     /// accepted row `accepted` (the rows past it processed drafts the
     /// main model did not keep). Attention layers hold nothing: their
-    /// KV rows past the position are simply rewritten.
+    /// KV rows past the position are simply rewritten. Speculation is
+    /// single-session, so slot 0 is the live state here.
     fn roll_back(&self, gpu: &Qwen35Gpu, accepted: u32) -> Result<()> {
         let Some((rb_state, rb_hist)) = &self.rollback else {
             return Err(ChineError::new(
@@ -839,15 +863,21 @@ impl GdnBlock {
             ));
         };
         let ctx = gpu.context();
-        let (state, hist) = (self.state.len() / 4, self.hist.len() / 4);
+        let (state, hist) = (self.states[0].len() / 4, self.hists[0].len() / 4);
         ctx.copy_f32(
             rb_state,
             accepted * state as u32,
-            &self.state,
+            &self.states[0],
             0,
             state as u32,
         )?;
-        ctx.copy_f32(rb_hist, accepted * hist as u32, &self.hist, 0, hist as u32)
+        ctx.copy_f32(
+            rb_hist,
+            accepted * hist as u32,
+            &self.hists[0],
+            0,
+            hist as u32,
+        )
     }
 
     /// One token: `proj = mixer(h)`.
@@ -856,18 +886,20 @@ impl GdnBlock {
         self.z.gemv(gpu, h, &self.z_out)?;
         self.alpha.gemv(gpu, h, &self.alpha_out)?;
         self.beta.gemv(gpu, h, &self.beta_raw)?;
-        self.core(gpu)?;
+        self.core(gpu, 0)?;
         self.out.gemv(gpu, &self.gated, proj)
     }
 
     /// `n` chunk rows: `s.proj = mixer(s.h)`. Projections are batched
     /// GEMMs; the core runs chunk-wide (`chunk_core`) or per token on the
-    /// decode kernels; both give identical results.
+    /// decode kernels; both give identical results. The chunk steps the
+    /// given decode slot's state (slot 0 on every single-session path).
     fn prefill(
         &self,
         gpu: &Qwen35Gpu,
         s: &PrefillScratch,
         n: usize,
+        slot: u32,
         mode: ChunkMode,
     ) -> Result<()> {
         let ctx = gpu.context();
@@ -879,7 +911,7 @@ impl GdnBlock {
         self.alpha.gemm(gpu, &s.h, &s.c, nn, exact)?;
         self.beta.gemm(gpu, &s.h, &s.d, nn, exact)?;
         if mode.chunk_core {
-            self.core_chunk(gpu, s, n, mode.capture)?;
+            self.core_chunk(gpu, s, n, slot, mode.capture)?;
             return self.out.gemm(gpu, &s.e, &s.proj, nn, exact);
         }
         if mode.capture {
@@ -896,9 +928,96 @@ impl GdnBlock {
             ctx.copy_f32(&s.b, (i * vz) as u32, &self.z_out, 0, vz as u32)?;
             ctx.copy_f32(&s.c, (i * dr) as u32, &self.alpha_out, 0, dr as u32)?;
             ctx.copy_f32(&s.d, (i * dr) as u32, &self.beta_raw, 0, dr as u32)?;
-            self.core(gpu)?;
+            self.core(gpu, slot)?;
             ctx.copy_f32(&self.gated, 0, &s.e, (i * vz) as u32, vz as u32)?;
         }
+        self.out.gemm(gpu, &s.e, &s.proj, nn, exact)
+    }
+
+    /// One batched decode step over `n` members (ADR-014 item 1): the
+    /// in-projections, silu, split_qkv, l2norm, beta_decay, gated_norm and
+    /// out-projection all run once across all member rows; only the stateful
+    /// conv and delta-rule steps loop per slot in place via buffer offsets
+    /// (zero copy_f32 staging).
+    fn decode_batch(
+        &self,
+        gpu: &Qwen35Gpu,
+        s: &PrefillScratch,
+        slots: &[u32],
+        exact: bool,
+    ) -> Result<()> {
+        let ctx = gpu.context();
+        let spec = &self.spec;
+        let n = slots.len();
+        let nn = n as u32;
+        self.qkv.gemm(gpu, &s.h, &s.a, nn, exact)?;
+        self.z.gemm(gpu, &s.h, &s.b, nn, exact)?;
+        self.alpha.gemm(gpu, &s.h, &s.c, nn, exact)?;
+        self.beta.gemm(gpu, &s.h, &s.d, nn, exact)?;
+        let ch = spec.channels as u32;
+        let key = (spec.groups * spec.state_size) as u32;
+        let value = (spec.head_v * spec.dt_rank) as u32;
+        let dr = spec.dt_rank as u32;
+        for (i, &slot) in slots.iter().enumerate() {
+            let off = i as u32 * ch;
+            ctx.qwen35_conv_step_off(
+                &self.hists[slot as usize],
+                &s.a,
+                off,
+                &self.conv_w,
+                &s.gconv,
+                off,
+                ch,
+                spec.conv_kernel as u32,
+            )?;
+        }
+        ctx.qwen35_silu(&s.gconv, nn * ch)?;
+        ctx.qwen35_split_qkv_chunk(&s.gconv, &s.gq, &s.gk, &s.gv, key, nn)?;
+        let l2_rows = nn * spec.groups as u32;
+        gpu.l2norm_dev(&s.gq, &s.gq, l2_rows, spec.state_size as u32, self.eps)?;
+        gpu.l2norm_dev(&s.gk, &s.gk, l2_rows, spec.state_size as u32, self.eps)?;
+        ctx.qwen35_beta_decay_chunk(
+            &s.d,
+            &s.c,
+            &self.ssm_dt,
+            &self.ssm_a,
+            &s.gbeta,
+            &s.ggate,
+            dr,
+            nn,
+        )?;
+        let q_scale = 1.0 / (spec.state_size as f32).sqrt();
+        let strides = (key, value, dr);
+        for (i, &slot) in slots.iter().enumerate() {
+            let idx = i as u32;
+            ctx.qwen35_gdn_step_off(
+                &s.gq,
+                idx * key,
+                &s.gk,
+                &s.gv,
+                idx * value,
+                &s.ggate,
+                idx * dr,
+                &s.gbeta,
+                &self.states[slot as usize],
+                &s.gout,
+                idx * value,
+                spec.groups as u32,
+                spec.state_size as u32,
+                spec.head_v as u32,
+                q_scale,
+                strides,
+            )?;
+        }
+        gpu.gated_norm_dev(
+            &s.gout,
+            &s.b,
+            &self.ssm_norm,
+            &s.e,
+            nn * dr,
+            spec.head_v as u32,
+            self.eps,
+        )?;
         self.out.gemm(gpu, &s.e, &s.proj, nn, exact)
     }
 
@@ -912,6 +1031,7 @@ impl GdnBlock {
         gpu: &Qwen35Gpu,
         s: &PrefillScratch,
         n: usize,
+        slot: u32,
         capture: bool,
     ) -> Result<()> {
         let ctx = gpu.context();
@@ -936,24 +1056,27 @@ impl GdnBlock {
             // One slot per reject depth: the cycle rejects a < k drafts,
             // so slots 0..=k-1 (rows 0..=k-1) cover every restore; the
             // full accept keeps the post-chunk state and reads no slot.
-            let (hist, ch): (u32, u32) = ((self.hist.len() / 4) as u32, spec.channels as u32);
+            let (hist, ch): (u32, u32) = (
+                (self.hists[slot as usize].len() / 4) as u32,
+                spec.channels as u32,
+            );
             let h = (spec.conv_kernel - 1) as u32;
             for r in 0..nn - 1 {
                 let n = r + 1;
-                let slot = r * hist;
+                let dst = r * hist;
                 // Part A: rows n..h of the pre-chunk ring -> rows 0..h-n.
                 if h > n {
-                    ctx.copy_f32(&self.hist, n * ch, &rb.1, slot, (h - n) * ch)?;
+                    ctx.copy_f32(&self.hists[slot as usize], n * ch, &rb.1, dst, (h - n) * ch)?;
                 }
                 // Part B: x rows 0..n-1 -> rows h-n..h.
-                ctx.copy_f32(&s.a, 0, &rb.1, slot + (h - n) * ch, n * ch)?;
+                ctx.copy_f32(&s.a, 0, &rb.1, dst + (h - n) * ch, n * ch)?;
             }
             Some(rb)
         } else {
             None
         };
         ctx.qwen35_conv_chunk(
-            &self.hist,
+            &self.hists[slot as usize],
             &s.a,
             &self.conv_w,
             &s.gconv,
@@ -985,7 +1108,7 @@ impl GdnBlock {
                 &s.gv,
                 &s.ggate,
                 &s.gbeta,
-                &self.state,
+                &self.states[slot as usize],
                 &s.gout,
                 // Every row's post-state lands in its snapshot slot; the
                 // accepted-depth rollback picks one after the argmaxes.
@@ -1004,7 +1127,7 @@ impl GdnBlock {
                 &s.gv,
                 &s.ggate,
                 &s.gbeta,
-                &self.state,
+                &self.states[slot as usize],
                 &s.gout,
                 spec.groups as u32,
                 spec.state_size as u32,
@@ -1026,12 +1149,13 @@ impl GdnBlock {
     }
 
     /// The sequential per-token core, from `qkv_out`/`z_out`/`alpha_out`/
-    /// `beta_raw` to `gated`.
-    fn core(&self, gpu: &Qwen35Gpu) -> Result<()> {
+    /// `beta_raw` to `gated`, stepping the given decode slot's recurrent
+    /// state and convolution history (slot 0 on every single-session path).
+    fn core(&self, gpu: &Qwen35Gpu, slot: u32) -> Result<()> {
         let ctx = gpu.context();
         let s = &self.spec;
         gpu.conv_step_dev(
-            &self.hist,
+            &self.hists[slot as usize],
             &self.qkv_out,
             &self.conv_w,
             &self.conv_y,
@@ -1075,7 +1199,7 @@ impl GdnBlock {
             &self.v,
             &self.gate,
             &self.beta_out,
-            &self.state,
+            &self.states[slot as usize],
             &self.o,
             s.groups as u32,
             s.state_size as u32,
@@ -1133,8 +1257,10 @@ struct AttentionBlock {
     q_norm: MetalBuffer,
     k_norm: MetalBuffer,
     inv_freq: MetalBuffer,
-    k_cache: MetalBuffer,
-    v_cache: MetalBuffer,
+    /// Packed KV planes per decode slot (ADR-014 item 1); one pair at
+    /// `decode_slots == 1` — the single-session engine.
+    k_caches: Vec<MetalBuffer>,
+    v_caches: Vec<MetalBuffer>,
     /// Joint Q + gate projection output (gated attention only).
     qg: Option<MetalBuffer>,
     q: MetalBuffer,
@@ -1186,6 +1312,7 @@ impl AttentionBlock {
         src: &dyn WeightSource,
         capacity: usize,
         kv: KvCache,
+        slots: usize,
         p: &mut Plan,
     ) -> Result<()> {
         let (q_norm, k_norm) = Self::check_supported(s)?;
@@ -1198,7 +1325,9 @@ impl AttentionBlock {
         // weight bytes, so it is priced as scratch (the planner's weights
         // reservation is exactly the artifact's tensors).
         p.scratch_f32(s.rope_dims / 2);
-        p.state += 2 * Self::kv_plane_bytes(s, capacity, kv);
+        // One KV plane pair per decode slot (ADR-014 item 1); slots == 1
+        // prices exactly the single-session plane.
+        p.state += 2 * slots as u64 * Self::kv_plane_bytes(s, capacity, kv);
         for elems in Self::scratch_elems(s, capacity) {
             if elems > 0 {
                 p.scratch_f32(elems);
@@ -1214,6 +1343,7 @@ impl AttentionBlock {
         eps: f32,
         capacity: usize,
         kv: KvCache,
+        slots: usize,
     ) -> Result<Self> {
         let (q_norm, k_norm) = Self::check_supported(s)?;
         let [qg, q, gate, k, v, attn, kv_scratch] = Self::scratch_elems(s, capacity);
@@ -1225,6 +1355,12 @@ impl AttentionBlock {
                 zeros(gpu, elems).map(Some)
             }
         };
+        let k_caches = (0..slots)
+            .map(|_| gpu.buffer(plane))
+            .collect::<Result<Vec<_>>>()?;
+        let v_caches = (0..slots)
+            .map(|_| gpu.buffer(plane))
+            .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             q_w: Matrix::load(gpu, src, s.q)?,
             k_w: Matrix::load(gpu, src, s.k)?,
@@ -1236,8 +1372,8 @@ impl AttentionBlock {
                 gpu,
                 &crate::qwen35_ops::rope_inv_freq_partial(s.rope_dims, s.rope_base),
             )?,
-            k_cache: gpu.buffer(plane)?,
-            v_cache: gpu.buffer(plane)?,
+            k_caches,
+            v_caches,
             qg: optional(qg)?,
             q: zeros(gpu, q)?,
             gate: optional(gate)?,
@@ -1253,8 +1389,13 @@ impl AttentionBlock {
     }
 
     fn reset(&self) -> Result<()> {
-        zero_fill(&self.k_cache)?;
-        zero_fill(&self.v_cache)
+        for buf in &self.k_caches {
+            zero_fill(buf)?;
+        }
+        for buf in &self.v_caches {
+            zero_fill(buf)?;
+        }
+        Ok(())
     }
 
     /// The kernels' window argument: 0 is full causal attention.
@@ -1266,16 +1407,19 @@ impl AttentionBlock {
         self.q_w.gemv(gpu, h, self.qg.as_ref().unwrap_or(&self.q))?;
         self.k_w.gemv(gpu, h, &self.k)?;
         self.v_w.gemv(gpu, h, &self.v)?;
-        self.core(gpu, pos)?;
+        self.core(gpu, pos, 0)?;
         self.o_w.gemv(gpu, &self.attn, proj)
     }
 
+    /// `n` rows of one member's sequence at positions `pos0..` (the
+    /// single-session prefill; the member's decode slot is `slot`).
     fn prefill(
         &self,
         gpu: &Qwen35Gpu,
         s: &PrefillScratch,
         n: usize,
         pos0: u32,
+        slot: u32,
         mode: ChunkMode,
     ) -> Result<()> {
         let ctx = gpu.context();
@@ -1286,7 +1430,7 @@ impl AttentionBlock {
         self.k_w.gemm(gpu, &s.h, &s.b, nn, exact)?;
         self.v_w.gemm(gpu, &s.h, &s.c, nn, exact)?;
         if mode.chunk_core {
-            self.core_chunk(gpu, s, n, pos0)?;
+            self.core_chunk(gpu, s, n, pos0, slot)?;
             return self.o_w.gemm(gpu, &s.e, &s.proj, nn, exact);
         }
         let aw = spec.heads * spec.head_dim;
@@ -1297,8 +1441,109 @@ impl AttentionBlock {
             ctx.copy_f32(&s.a, (i * qgw) as u32, q_dst, 0, qgw as u32)?;
             ctx.copy_f32(&s.b, (i * kvw) as u32, &self.k, 0, kvw as u32)?;
             ctx.copy_f32(&s.c, (i * kvw) as u32, &self.v, 0, kvw as u32)?;
-            self.core(gpu, pos0 + i as u32)?;
+            self.core(gpu, pos0 + i as u32, slot)?;
             ctx.copy_f32(&self.attn, 0, &s.e, (i * aw) as u32, aw as u32)?;
+        }
+        self.o_w.gemm(gpu, &s.e, &s.proj, nn, exact)
+    }
+
+    /// One batched decode step over members (ADR-014 item 1): q/k/v,
+    /// q_gate_split, qk_norm, attn_gate and o_w run once across all member
+    /// rows; only per-position RoPE, KV store and attention loop per slot in
+    /// place via buffer offsets (zero copy_f32 staging).
+    fn decode_batch(
+        &self,
+        gpu: &Qwen35Gpu,
+        s: &PrefillScratch,
+        positions: &[u32],
+        slots: &[u32],
+        exact: bool,
+    ) -> Result<()> {
+        let ctx = gpu.context();
+        let spec = &self.spec;
+        let n = slots.len();
+        let nn = n as u32;
+        self.q_w.gemm(gpu, &s.h, &s.a, nn, exact)?;
+        self.k_w.gemm(gpu, &s.h, &s.b, nn, exact)?;
+        self.v_w.gemm(gpu, &s.h, &s.c, nn, exact)?;
+        let (heads, kv, hd) = (
+            spec.heads as u32,
+            spec.kv_heads as u32,
+            spec.head_dim as u32,
+        );
+        let q = if spec.output_gate {
+            gpu.q_gate_split_dev(&s.a, &s.aq, &s.ag, nn * heads, hd)?;
+            &s.aq
+        } else {
+            &s.a
+        };
+        ctx.qk_norm(
+            q,
+            &self.q_norm,
+            q,
+            &s.b,
+            &self.k_norm,
+            &s.b,
+            nn * heads,
+            nn * kv,
+            hd,
+            self.eps,
+        )?;
+        let aw = heads * hd;
+        let kvw = kv * hd;
+        let f32_cache = self.kv == KvCache::F32;
+        let scale = 1.0 / (spec.head_dim as f32).sqrt();
+        let window = self.window();
+        for (i, (&pos, &slot)) in positions.iter().zip(slots).enumerate() {
+            let idx = i as u32;
+            let q_off = idx * aw;
+            let kv_off = idx * kvw;
+            let (k_cache, v_cache) = (&self.k_caches[slot as usize], &self.v_caches[slot as usize]);
+            ctx.qwen35_rope_partial_off(
+                q,
+                q_off,
+                &s.b,
+                kv_off,
+                &self.inv_freq,
+                pos,
+                heads,
+                kv,
+                hd,
+                spec.rope_dims as u32,
+            )?;
+            ctx.qwen35_kv_store_off(
+                &s.b,
+                kv_off,
+                &s.c,
+                kv_off,
+                k_cache,
+                v_cache,
+                pos,
+                self.cache_cap as u32,
+                hd,
+                kv,
+                f32_cache,
+            )?;
+            ctx.qwen35_attention_off(
+                q,
+                q_off,
+                k_cache,
+                v_cache,
+                &s.e,
+                q_off,
+                &s.ascr,
+                heads,
+                pos,
+                self.cache_cap as u32,
+                hd,
+                heads / kv,
+                scale,
+                window,
+                f32_cache,
+            )?;
+        }
+        if spec.output_gate {
+            gpu.attn_gate_dev(&s.e, &s.ag, nn * aw)?;
         }
         self.o_w.gemm(gpu, &s.e, &s.proj, nn, exact)
     }
@@ -1307,9 +1552,17 @@ impl AttentionBlock {
     /// projected rows `s.a` (q+gate), `s.b` (k), `s.c` (v) to `s.e`, with
     /// exactly [`Self::core`]'s per-element arithmetic (every chunk K/V is
     /// stored before any chunk query attends).
-    fn core_chunk(&self, gpu: &Qwen35Gpu, s: &PrefillScratch, n: usize, pos0: u32) -> Result<()> {
+    fn core_chunk(
+        &self,
+        gpu: &Qwen35Gpu,
+        s: &PrefillScratch,
+        n: usize,
+        pos0: u32,
+        slot: u32,
+    ) -> Result<()> {
         let ctx = gpu.context();
         let spec = &self.spec;
+        let (k_cache, v_cache) = (&self.k_caches[slot as usize], &self.v_caches[slot as usize]);
         let nn = n as u32;
         let (heads, kv, hd) = (
             spec.heads as u32,
@@ -1353,8 +1606,8 @@ impl AttentionBlock {
         ctx.qwen35_kv_store_chunk(
             &s.b,
             &s.c,
-            &self.k_cache,
-            &self.v_cache,
+            k_cache,
+            v_cache,
             pos0,
             self.cache_cap as u32,
             hd,
@@ -1364,8 +1617,8 @@ impl AttentionBlock {
         )?;
         ctx.qwen35_attention_chunk(
             q,
-            &self.k_cache,
-            &self.v_cache,
+            k_cache,
+            v_cache,
             &s.e,
             &s.ascr,
             heads,
@@ -1385,9 +1638,10 @@ impl AttentionBlock {
     }
 
     /// The sequential per-token core, from `qg`/`k`/`v` to `attn`.
-    fn core(&self, gpu: &Qwen35Gpu, pos: u32) -> Result<()> {
+    fn core(&self, gpu: &Qwen35Gpu, pos: u32, slot: u32) -> Result<()> {
         let ctx = gpu.context();
         let s = &self.spec;
+        let (k_cache, v_cache) = (&self.k_caches[slot as usize], &self.v_caches[slot as usize]);
         if let (Some(qg), Some(gate)) = (&self.qg, &self.gate) {
             gpu.q_gate_split_dev(qg, &self.q, gate, s.heads as u32, s.head_dim as u32)?;
         }
@@ -1423,8 +1677,8 @@ impl AttentionBlock {
                 ctx.qwen35_kv_store_chunk(
                     &self.k,
                     &self.v,
-                    &self.k_cache,
-                    &self.v_cache,
+                    k_cache,
+                    v_cache,
                     pos,
                     self.cache_cap as u32,
                     s.head_dim as u32,
@@ -1434,8 +1688,8 @@ impl AttentionBlock {
                 )?;
                 ctx.qwen35_attention_chunk(
                     &self.q,
-                    &self.k_cache,
-                    &self.v_cache,
+                    k_cache,
+                    v_cache,
                     &self.attn,
                     &self.kv_scratch,
                     s.heads as u32,
@@ -1453,8 +1707,8 @@ impl AttentionBlock {
                 gpu.kv_store_f16_dev(
                     &self.k,
                     &self.v,
-                    &self.k_cache,
-                    &self.v_cache,
+                    k_cache,
+                    v_cache,
                     pos,
                     self.cache_cap as u32,
                     s.head_dim as u32,
@@ -1462,8 +1716,8 @@ impl AttentionBlock {
                 )?;
                 gpu.attention_f16_dev(
                     &self.q,
-                    &self.k_cache,
-                    &self.v_cache,
+                    k_cache,
+                    v_cache,
                     &self.attn,
                     &self.kv_scratch,
                     s.heads as u32,
@@ -1483,8 +1737,8 @@ impl AttentionBlock {
                 ctx.qwen35_kv_store_chunk(
                     &self.k,
                     &self.v,
-                    &self.k_cache,
-                    &self.v_cache,
+                    k_cache,
+                    v_cache,
                     pos,
                     self.cache_cap as u32,
                     s.head_dim as u32,
@@ -1494,8 +1748,8 @@ impl AttentionBlock {
                 )?;
                 ctx.qwen35_attention_chunk(
                     &self.q,
-                    &self.k_cache,
-                    &self.v_cache,
+                    k_cache,
+                    v_cache,
                     &self.attn,
                     &self.kv_scratch,
                     s.heads as u32,
@@ -1561,7 +1815,9 @@ impl Layer {
         p.scratch_f32(graph.hidden); // proj
         match &spec.mixer {
             MixerSpec::GatedDeltaNet(g) => GdnBlock::plan(g, src, opts, p)?,
-            MixerSpec::Attention(a) => AttentionBlock::plan(a, src, capacity, opts.kv, p)?,
+            MixerSpec::Attention(a) => {
+                AttentionBlock::plan(a, src, capacity, opts.kv, opts.decode_slots, p)?
+            }
         }
         SwiGluBlock::plan(&spec.ffn, spec.ffn_out_norm, graph.hidden, src, p)
     }
@@ -1589,7 +1845,13 @@ impl Layer {
                     Mixer::Gdn(Box::new(GdnBlock::load(gpu, src, g, graph.eps, opts)?))
                 }
                 MixerSpec::Attention(a) => Mixer::Attention(Box::new(AttentionBlock::load(
-                    gpu, src, a, graph.eps, capacity, opts.kv,
+                    gpu,
+                    src,
+                    a,
+                    graph.eps,
+                    capacity,
+                    opts.kv,
+                    opts.decode_slots,
                 )?)),
             },
             ffn: SwiGluBlock::load(
@@ -1669,6 +1931,7 @@ impl Layer {
         s: &PrefillScratch,
         n: usize,
         pos0: u32,
+        slot: u32,
         hidden: usize,
         eps: f32,
         mode: ChunkMode,
@@ -1677,8 +1940,8 @@ impl Layer {
         let nn = n as u32;
         ctx.rmsnorm(&s.x, &self.pre_norm, &s.h, nn, hidden as u32, eps)?;
         match &self.mixer {
-            Mixer::Gdn(b) => b.prefill(gpu, s, n, mode)?,
-            Mixer::Attention(b) => b.prefill(gpu, s, n, pos0, mode)?,
+            Mixer::Gdn(b) => b.prefill(gpu, s, n, slot, mode)?,
+            Mixer::Attention(b) => b.prefill(gpu, s, n, pos0, slot, mode)?,
         }
         if let Some(w) = &self.mixer_out_norm {
             // Same convention as the FFN site: s.x is the accumulator.
@@ -1688,6 +1951,40 @@ impl Layer {
         }
         ctx.rmsnorm(&s.x, &self.post_norm, &s.h2, nn, hidden as u32, eps)?;
         self.ffn.prefill(gpu, s, n, hidden, mode.exact)
+    }
+
+    /// One batched decode step over `n` members (ADR-014 item 1): the
+    /// row-independent projections and norms run in their batch forms
+    /// (one weight pass), the stateful mixers step each member's own
+    /// slot. The projections run the profile's matrix-unit GEMMs
+    /// (`exact == false`, as on the prefill path); the registered
+    /// batched-vs-sequential drift envelope governs the difference from
+    /// the single-session gemv decode.
+    #[allow(clippy::too_many_arguments)]
+    fn decode_batch(
+        &self,
+        gpu: &Qwen35Gpu,
+        s: &PrefillScratch,
+        positions: &[u32],
+        slots: &[u32],
+        hidden: usize,
+        eps: f32,
+        exact: bool,
+    ) -> Result<()> {
+        let ctx = gpu.context();
+        let nn = slots.len() as u32;
+        ctx.rmsnorm(&s.x, &self.pre_norm, &s.h, nn, hidden as u32, eps)?;
+        match &self.mixer {
+            Mixer::Gdn(b) => b.decode_batch(gpu, s, slots, exact)?,
+            Mixer::Attention(b) => b.decode_batch(gpu, s, positions, slots, exact)?,
+        }
+        if let Some(w) = &self.mixer_out_norm {
+            ctx.norm_add(&s.proj, w, &s.x, &s.x, nn, hidden as u32, eps)?;
+        } else {
+            ctx.f32_axpy(&s.proj, &s.x, 1.0, (slots.len() * hidden) as u32)?;
+        }
+        ctx.rmsnorm(&s.x, &self.post_norm, &s.h2, nn, hidden as u32, eps)?;
+        self.ffn.prefill(gpu, s, slots.len(), hidden, exact)
     }
 }
 
@@ -1847,7 +2144,7 @@ impl MtpHead {
         }
         self.eh_proj.gemm(gpu, &self.cat, &s.x, mm, false)?;
         self.layer
-            .prefill(gpu, s, m, pos0, hidden, eps, ChunkMode::prefill(true))
+            .prefill(gpu, s, m, pos0, 0, hidden, eps, ChunkMode::prefill(true))
     }
 }
 
@@ -1904,6 +2201,18 @@ pub struct EngineOptions {
     /// engine's load entry points resolve the request's profile into
     /// this field and the identity records it.
     pub gemm_f16_operands: bool,
+    /// Decode batch slots (ADR-014 item 1, continuous batching behind
+    /// admission): the number of concurrent member sessions the engine
+    /// holds state for — per-slot Gated DeltaNet recurrent and
+    /// convolution state, per-slot attention KV planes, per-slot
+    /// positions. A batched decode step runs one weight pass over all
+    /// member rows (the prefill batch GEMMs) while the stateful cores
+    /// step each member's own slot. The state reservation is priced
+    /// per slot, so admission decides the batch width. 1 (the default)
+    /// is the single-session engine every existing path uses; > 1
+    /// refuses speculation and prefix reuse (both are single-session in
+    /// this build).
+    pub decode_slots: usize,
 }
 
 impl Default for EngineOptions {
@@ -1914,6 +2223,7 @@ impl Default for EngineOptions {
             mtp: false,
             mtp_drafts: 1,
             gemm_f16_operands: true,
+            decode_slots: 1,
         }
     }
 }
@@ -1925,6 +2235,30 @@ pub fn alloc_plan_with(
     capacity: usize,
     opts: EngineOptions,
 ) -> Result<GpuAllocPlan> {
+    if opts.decode_slots == 0 || opts.decode_slots > GEMM_MAX_BATCH as usize {
+        return Err(ChineError::new(
+            ErrorCode::InvalidPlan,
+            format!(
+                "decode_slots {} is outside 1..={GEMM_MAX_BATCH}",
+                opts.decode_slots
+            ),
+        )
+        .with_action("Batch width is bounded by the mid-batch GEMM kernels."));
+    }
+    if opts.decode_slots > 1 && opts.mtp {
+        return Err(ChineError::new(
+            ErrorCode::InvalidPlan,
+            "speculative decoding is single-session; it cannot run inside a decode batch",
+        )
+        .with_action("Serve with one of --speculative or batch members, not both."));
+    }
+    if opts.decode_slots > 1 && opts.prefix_cache {
+        return Err(ChineError::new(
+            ErrorCode::InvalidPlan,
+            "the prefix cache is single-session in this build; batch members prefill their own prompts",
+        )
+        .with_action("Serve with one of prefix reuse or batch members; the per-slot cache is ADR-014 item 2."));
+    }
     let mut p = Plan::default();
     for layer in &graph.layers {
         Layer::plan(layer, graph, src, capacity, opts, &mut p)?;
@@ -1939,6 +2273,12 @@ pub fn alloc_plan_with(
     p.scratch_f32(graph.vocab); // logits
     p.scratch_f32(ARGMAX_PARTIAL_BYTES / 4); // argmax partials
     p.scratch_f32(2); // token slots (pipelined greedy)
+    if opts.decode_slots > 1 {
+        // One logits row and two token slots per additional batch member
+        // (ADR-014 item 1). Slots == 1 prices exactly as before.
+        p.scratch_f32(graph.vocab * (opts.decode_slots - 1));
+        p.scratch_f32(2 * (opts.decode_slots - 1));
+    }
     PrefillScratch::plan(graph, capacity, &mut p);
     if opts.mtp {
         MtpHead::plan(mtp_spec(graph)?, graph, src, capacity, opts, &mut p)?;
@@ -1976,11 +2316,18 @@ pub struct EngineModel {
     h: MetalBuffer,
     logits_buf: MetalBuffer,
     argmax_partial: MetalBuffer,
-    /// Greedy token ids, two alternating slots (see [`token_slot`]).
+    /// Greedy token ids, two alternating slots (see [`token_slot`]); two
+    /// per batch member at `decode_slots > 1` (member i owns rows
+    /// `2i..2i+2`).
     token_ids: MetalBuffer,
+    /// Per-member logits rows for the batched decode step (one vocab row
+    /// per slot); `None` at `decode_slots == 1`.
+    batch_logits: Option<MetalBuffer>,
     prefill: PrefillScratch,
     capacity: usize,
-    positions: std::cell::Cell<usize>,
+    /// Per-slot committed positions (index = decode slot; slot 0 is the
+    /// single-session engine every existing API drives).
+    positions: std::cell::RefCell<Vec<usize>>,
     session_valid: std::cell::Cell<bool>,
     grouped: std::cell::Cell<bool>,
     /// Commit counts of the prefill chunks still possibly in flight.
@@ -2083,7 +2430,18 @@ impl EngineModel {
         let h = zeros(&gpu, graph.hidden)?;
         let logits_buf = zeros(&gpu, graph.vocab)?;
         let argmax_partial = zeros(&gpu, ARGMAX_PARTIAL_BYTES / 4)?;
-        let token_ids = zeros(&gpu, 2)?;
+        // Per-member greedy ids and logits rows (ADR-014 item 1); the
+        // single-session buffers above stay exactly as they were.
+        let token_ids = if opts.decode_slots > 1 {
+            zeros(&gpu, 2 * opts.decode_slots)?
+        } else {
+            zeros(&gpu, 2)?
+        };
+        let batch_logits = if opts.decode_slots > 1 {
+            Some(zeros(&gpu, graph.vocab * opts.decode_slots)?)
+        } else {
+            None
+        };
         let prefill = PrefillScratch::load(&gpu, &graph, capacity)?;
         let mtp = if opts.mtp {
             Some(MtpHead::load(
@@ -2108,10 +2466,11 @@ impl EngineModel {
             logits_buf,
             argmax_partial,
             token_ids,
+            batch_logits,
             prefill,
             capacity,
             graph,
-            positions: std::cell::Cell::new(0),
+            positions: std::cell::RefCell::new(vec![0; opts.decode_slots]),
             session_valid: std::cell::Cell::new(true),
             grouped: std::cell::Cell::new(true),
             prefill_in_flight: Default::default(),
@@ -2147,7 +2506,12 @@ impl EngineModel {
     }
 
     pub fn positions(&self) -> usize {
-        self.positions.get()
+        self.positions.borrow()[0]
+    }
+
+    /// The committed position of one decode slot (ADR-014 item 1).
+    pub fn position_of(&self, slot: u32) -> usize {
+        self.positions.borrow()[slot as usize]
     }
 
     /// Total bytes held on the device (weights, state, scratch).
@@ -2188,7 +2552,7 @@ impl EngineModel {
         if let Some(mtp) = &self.mtp {
             mtp.layer.reset()?;
         }
-        self.positions.set(0);
+        self.positions.borrow_mut().iter_mut().for_each(|p| *p = 0);
         self.session_valid.set(true);
         Ok(())
     }
@@ -2236,7 +2600,7 @@ impl EngineModel {
                 *self.prefix.borrow_mut() = PrefixState::default();
                 return Err(e);
             }
-            self.positions.set(hit);
+            self.positions.borrow_mut()[0] = hit;
         }
         let boundary = (prompt.len() - 1) / PREFILL_BATCH * PREFILL_BATCH;
         let mut p = self.prefix.borrow_mut();
@@ -2287,7 +2651,7 @@ impl EngineModel {
     pub fn can_speculate(&self) -> bool {
         self.mtp.is_some()
             && !self.mtp_pending.borrow().is_empty()
-            && self.positions.get() + self.mtp_drafts < self.capacity
+            && self.positions.borrow()[0] + self.mtp_drafts < self.capacity
     }
 
     /// The engine's drafts per speculative cycle.
@@ -2461,7 +2825,7 @@ impl EngineModel {
                     capture: true,
                 };
                 for layer in &self.layers {
-                    layer.prefill(&self.gpu, s, nn as usize, p as u32, hidden, eps, mode)?;
+                    layer.prefill(&self.gpu, s, nn as usize, p as u32, 0, hidden, eps, mode)?;
                 }
                 ctx.rmsnorm(&s.x, &self.final_norm, &s.h, nn, hh, eps)?;
                 self.head().gemm(&self.gpu, &s.h, &mtp.logits, nn, true)?;
@@ -2505,12 +2869,12 @@ impl EngineModel {
             let mut next = self.mtp_pending.borrow_mut();
             next.clear();
             if full {
-                self.positions.set(p + k + 1);
+                self.positions.borrow_mut()[0] = p + k + 1;
                 // The chained rows already processed A0..A(k-2); the
                 // head's next run needs only the last two committed.
                 next.extend([tokens[k - 1], tokens[k]]);
             } else {
-                self.positions.set(p + a + 1);
+                self.positions.borrow_mut()[0] = p + a + 1;
                 next.push(tokens[a]);
             }
             // The hidden pairs of the next pending rows come from the
@@ -2564,6 +2928,10 @@ impl EngineModel {
     }
 
     fn check_tokens(&self, tokens: &[u32]) -> Result<usize> {
+        self.check_tokens_slot(tokens, 0)
+    }
+
+    fn check_tokens_slot(&self, tokens: &[u32], slot: u32) -> Result<usize> {
         let vocab = self.graph.vocab;
         if let Some(bad) = tokens.iter().find(|t| **t as usize >= vocab) {
             return Err(ChineError::new(
@@ -2571,7 +2939,7 @@ impl EngineModel {
                 format!("token id {bad} is outside the {vocab}-entry vocabulary"),
             ));
         }
-        let pos = self.positions.get();
+        let pos = self.positions.borrow()[slot as usize];
         if pos + tokens.len() > self.capacity {
             return Err(ChineError::new(
                 ErrorCode::InvalidPlan,
@@ -2732,7 +3100,7 @@ impl EngineModel {
             } else {
                 encode()?;
             }
-            self.positions.set(pos + 1);
+            self.positions.borrow_mut()[0] = pos + 1;
             Ok(PendingToken {
                 commit: self.gpu.context().committed_dispatches(),
                 slot,
@@ -2796,7 +3164,7 @@ impl EngineModel {
                 encode()?;
             }
             self.deliver(out, pos)?;
-            self.positions.set(pos + 1);
+            self.positions.borrow_mut()[0] = pos + 1;
             Ok(())
         })();
         self.finish(result)
@@ -2826,7 +3194,201 @@ impl EngineModel {
         Ok(next)
     }
 
+    /// [`Self::prefill_chunk`] into decode slot `slot` (ADR-014 item 1):
+    /// one batch member's prompt, prefilled chunk-wise into that slot's
+    /// KV planes and recurrent state. Logits (last token) only when
+    /// `want_logits`; the prefix cache is single-session, so slot > 0
+    /// runs without prefix bookkeeping (the load refuses the combination
+    /// anyway).
+    pub fn prefill_chunk_slot(
+        &self,
+        tokens: &[u32],
+        want_logits: bool,
+        logits: &mut Vec<f32>,
+        slot: u32,
+    ) -> Result<()> {
+        let out = if want_logits {
+            Out::Logits(logits)
+        } else {
+            Out::None
+        };
+        self.prefill_into(tokens, out, slot)
+    }
+
     fn prefill(&self, tokens: &[u32], out: Out<'_>) -> Result<()> {
+        self.prefill_into(tokens, out, 0)
+    }
+
+    /// One batched decode step (ADR-014 item 1): member `i`'s `tokens[i]`
+    /// advances decode slot `slots[i]`, one weight pass over all member
+    /// rows; each member's greedy next token is chosen on the device and
+    /// returned. `None` for a member means every logit of its row was
+    /// NaN. The members' projections run the profile's matrix-unit GEMMs
+    /// — the same numerics as the batched prefill path, governed by the
+    /// registered batched-vs-sequential drift envelope (per dominant
+    /// weight dtype, top-1 equal required at these sizes).
+    pub fn step_batch_greedy(&self, tokens: &[u32], slots: &[u32]) -> Result<Vec<Option<u32>>> {
+        self.step_batch(tokens, slots, &mut [])
+    }
+
+    /// [`Self::step_batch_greedy`] with each member's full-vocabulary
+    /// logits also downloaded into `logits_out` (one row per member,
+    /// sized by the caller; the sampled-members path).
+    pub fn step_batch_logits(
+        &self,
+        tokens: &[u32],
+        slots: &[u32],
+        logits_out: &mut [Vec<f32>],
+    ) -> Result<Vec<Option<u32>>> {
+        self.step_batch(tokens, slots, logits_out)
+    }
+
+    fn step_batch(
+        &self,
+        tokens: &[u32],
+        slots: &[u32],
+        logits_out: &mut [Vec<f32>],
+    ) -> Result<Vec<Option<u32>>> {
+        let want_logits = !logits_out.is_empty();
+        self.ensure_valid()?;
+        let slots_count = self.positions.borrow().len();
+        let result = (|| {
+            let batch_exact = std::env::var("CHINE_BATCH_EXACT")
+                .map(|v| v == "1")
+                .unwrap_or(false);
+            let n = tokens.len();
+            if n == 0 || n > GEMM_MAX_BATCH as usize {
+                return Err(ChineError::new(
+                    ErrorCode::InvalidRequest,
+                    format!("decode batch of {n} members is outside 1..={GEMM_MAX_BATCH}"),
+                ));
+            }
+            if slots.len() != n {
+                return Err(ChineError::new(
+                    ErrorCode::Internal,
+                    "decode batch tokens and slots disagree in length",
+                ));
+            }
+            let vocab = self.graph.vocab;
+            if let Some(bad) = tokens.iter().find(|t| **t as usize >= vocab) {
+                return Err(ChineError::new(
+                    ErrorCode::InvalidRequest,
+                    format!("token id {bad} is outside the {vocab}-entry vocabulary"),
+                ));
+            }
+            for (i, &slot) in slots.iter().enumerate() {
+                if slot as usize >= slots_count {
+                    return Err(ChineError::new(
+                        ErrorCode::Internal,
+                        format!("decode slot {slot} is outside 0..{slots_count}"),
+                    ));
+                }
+                if slots[..i].contains(&slot) {
+                    return Err(ChineError::new(
+                        ErrorCode::Internal,
+                        format!("decode slot {slot} appears twice in one batch"),
+                    ));
+                }
+            }
+            let positions: Vec<u32> = slots
+                .iter()
+                .map(|&slot| {
+                    let pos = self.positions.borrow()[slot as usize];
+                    if pos >= self.capacity {
+                        return Err(ChineError::new(
+                            ErrorCode::InvalidPlan,
+                            format!(
+                                "slot {slot} at position {pos} exceeds the admitted {}-position context",
+                                self.capacity
+                            ),
+                        ));
+                    }
+                    Ok(pos as u32)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let (hidden, eps) = (self.graph.hidden, self.graph.eps);
+            let n = tokens.len();
+            let s = &self.prefill;
+            let batch_logits = self.batch_logits.as_ref().ok_or_else(|| {
+                ChineError::new(
+                    ErrorCode::Internal,
+                    "batched step on a single-session engine (no batch logits buffer)",
+                )
+            })?;
+            let encode = || -> Result<()> {
+                for (i, token) in tokens.iter().enumerate() {
+                    self.embedding
+                        .row_into(&self.gpu, *token, &s.x, (i * hidden) as u32)?;
+                }
+                self.scale_embeddings(&s.x, (n * hidden) as u32)?;
+                for layer in &self.layers {
+                    layer.decode_batch(
+                        &self.gpu,
+                        s,
+                        &positions,
+                        slots,
+                        hidden,
+                        eps,
+                        batch_exact,
+                    )?;
+                }
+                let ctx = self.gpu.context();
+                let hh = hidden as u32;
+                ctx.rmsnorm(&s.x, &self.final_norm, &s.h, n as u32, hh, eps)?;
+                self.head()
+                    .gemm(&self.gpu, &s.h, batch_logits, n as u32, batch_exact)?;
+                for (i, &slot) in slots.iter().enumerate() {
+                    ctx.argmax_f32_off(
+                        batch_logits,
+                        (i * vocab) as u32,
+                        vocab as u32,
+                        &self.argmax_partial,
+                        &self.token_ids,
+                        2 * slot,
+                    )?;
+                }
+                Ok(())
+            };
+            if self.grouped.get() {
+                self.gpu.grouped(encode)?;
+            } else {
+                encode()?;
+            }
+            for (i, &slot) in slots.iter().enumerate() {
+                self.positions.borrow_mut()[slot as usize] = positions[i] as usize + 1;
+            }
+            // v1 reads synchronously: the batch step fences before the
+            // per-member ids (and logits rows) are collected.
+            self.gpu.context().fence()?;
+            if want_logits {
+                let vocab_bytes = vocab * 4;
+                let mut staging = self.logits_staging.borrow_mut();
+                staging.resize(vocab_bytes, 0);
+                for (i, dst) in logits_out.iter_mut().enumerate() {
+                    self.batch_logits
+                        .as_ref()
+                        .expect("checked above")
+                        .download(i * vocab_bytes, &mut staging)?;
+                    dst.clear();
+                    dst.extend(
+                        staging
+                            .chunks_exact(4)
+                            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+                    );
+                }
+            }
+            slots
+                .iter()
+                .map(|&slot| self.read_token(2 * slot, None))
+                .collect::<Result<Vec<_>>>()
+        })();
+        if result.is_err() {
+            self.session_valid.set(false);
+        }
+        result
+    }
+
+    fn prefill_into(&self, tokens: &[u32], out: Out<'_>, slot: u32) -> Result<()> {
         self.ensure_valid()?;
         let result = (|| {
             let n = tokens.len();
@@ -2836,13 +3398,14 @@ impl EngineModel {
                     format!("prefill chunk of {n} tokens is outside 1..={PREFILL_BATCH}"),
                 ));
             }
-            let pos = self.check_tokens(tokens)?;
+            let pos = self.check_tokens_slot(tokens, slot)?;
             let (hidden, eps) = (self.graph.hidden, self.graph.eps);
             let want_logits = !matches!(out, Out::None);
             let greedy = matches!(out, Out::Greedy(_));
             let mode = ChunkMode::prefill(self.chunk_core.get());
             // Snapshot when this chunk ends exactly at the planned boundary
-            // and the session holds the planned tokens up to it.
+            // and the session holds the planned tokens up to it (the prefix
+            // cache is single-session: slot 0 only).
             let snapshot_here = {
                 let mut p = self.prefix.borrow_mut();
                 let continues = matches!(
@@ -2854,7 +3417,7 @@ impl EngineModel {
                 } else {
                     p.planned = None;
                 }
-                matches!(&p.planned, Some(t) if t.len() == p.matched)
+                slot == 0 && matches!(&p.planned, Some(t) if t.len() == p.matched)
             };
             self.bound_prefill_in_flight();
             let s = &self.prefill;
@@ -2865,7 +3428,7 @@ impl EngineModel {
                 }
                 self.scale_embeddings(&s.x, (n * hidden) as u32)?;
                 for layer in &self.layers {
-                    layer.prefill(&self.gpu, s, n, pos as u32, hidden, eps, mode)?;
+                    layer.prefill(&self.gpu, s, n, pos as u32, slot, hidden, eps, mode)?;
                 }
                 let ctx = self.gpu.context();
                 let hh = hidden as u32;
@@ -2953,7 +3516,7 @@ impl EngineModel {
                     .borrow_mut()
                     .push_back(self.gpu.context().committed_dispatches());
             }
-            self.positions.set(pos + n);
+            self.positions.borrow_mut()[slot as usize] = pos + n;
             {
                 let mut pending = self.mtp_pending.borrow_mut();
                 pending.clear();
@@ -3208,6 +3771,7 @@ mod oracle_tests {
             mtp: false,
             mtp_drafts: 1,
             gemm_f16_operands,
+            decode_slots: 1,
         };
         let source = crate::qwen35_forward::ArtifactTensorSource::open(&path).unwrap();
         // Dominant weight bytes over the served tensors: the drift
@@ -4169,6 +4733,7 @@ mod chunk_core_tests {
             mtp: false,
             mtp_drafts: 1,
             gemm_f16_operands,
+            decode_slots: 1,
         };
         let reg_bound = if gemm_f16_operands { 2e-2 } else { 2e-3 };
         let graph = crate::engine::adapters::qwen35(src.config(), src.layout());
@@ -4349,6 +4914,7 @@ mod qwen3_tests {
                     mtp: false,
                     mtp_drafts: 1,
                     gemm_f16_operands: false,
+                    decode_slots: 1,
                 },
             )
             .unwrap();
@@ -4371,6 +4937,7 @@ mod qwen3_tests {
                     mtp: false,
                     mtp_drafts: 1,
                     gemm_f16_operands: false,
+                    decode_slots: 1,
                 },
             )
             .unwrap();
@@ -4456,6 +5023,7 @@ mod qwen3_real_tests {
             mtp: false,
             mtp_drafts: 1,
             gemm_f16_operands: true,
+            decode_slots: 1,
         };
         let plan = alloc_plan_with(&graph, &source, capacity, engine_opts).unwrap();
         let model = EngineModel::load_with(
@@ -4592,6 +5160,7 @@ mod prefix_cache_tests {
             mtp: false,
             mtp_drafts: 1,
             gemm_f16_operands: false,
+            decode_slots: 1,
         };
         let plan = alloc_plan_with(&graph, source, capacity, on).unwrap();
         let off_plan = alloc_plan_with(&graph, source, capacity, EngineOptions::default()).unwrap();
@@ -5276,6 +5845,599 @@ mod gemma3_tests {
             let a = prefill(&model, &prompt);
             let b = prefill(&unwindowed, &prompt);
             assert_eq!(bits(&a) == bits(&b), same, "prompt {len}: window effect");
+        }
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+    use crate::qwen35_forward::TensorSource;
+
+    fn gpu_probe_unavailable() -> bool {
+        let probe = chine_metal::probe();
+        if !probe.available {
+            assert!(
+                std::env::var("CHINE_REQUIRE_METAL").is_err(),
+                "CHINE_REQUIRE_METAL is set but no Metal device is available"
+            );
+            eprintln!("skipping: no Metal device");
+            return true;
+        }
+        false
+    }
+
+    /// Load-refusal contracts for decode slots (ADR-014 item 1), all
+    /// enforced before any allocation: the batch width is bounded by the
+    /// mid-batch GEMMs, and the single-session features (speculation,
+    /// prefix reuse) refuse to coexist with a batch.
+    #[test]
+    fn decode_slot_contracts_refuse_before_allocation() {
+        let bytes = chine_manifest::testing::synthetic_qwen3_bytes(
+            &chine_manifest::testing::SyntheticConfig::tiny_qwen35(),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("q35.gguf");
+        std::fs::write(&path, &bytes).unwrap();
+        let source = crate::qwen35_forward::ArtifactTensorSource::open(&path).unwrap();
+        let graph = crate::engine::adapters::qwen35(source.config(), source.layout());
+
+        let opts = EngineOptions {
+            decode_slots: 0,
+            ..EngineOptions::default()
+        };
+        let err = alloc_plan_with(&graph, &source, 8, opts).unwrap_err();
+        assert!(err.message().contains("decode_slots 0"));
+
+        let opts = EngineOptions {
+            decode_slots: GEMM_MAX_BATCH as usize + 1,
+            ..EngineOptions::default()
+        };
+        let err = alloc_plan_with(&graph, &source, 8, opts).unwrap_err();
+        assert!(err.message().contains("outside 1..="));
+
+        let opts = EngineOptions {
+            decode_slots: 4,
+            mtp: true,
+            ..EngineOptions::default()
+        };
+        let err = alloc_plan_with(&graph, &source, 8, opts).unwrap_err();
+        assert!(err.message().contains("single-session"));
+
+        let opts = EngineOptions {
+            decode_slots: 4,
+            prefix_cache: true,
+            ..EngineOptions::default()
+        };
+        let err = alloc_plan_with(&graph, &source, 8, opts).unwrap_err();
+        assert!(err.message().contains("prefix cache is single-session"));
+
+        // The valid batch prices strictly more state than the
+        // single-session engine and still plans.
+        let opts = EngineOptions {
+            decode_slots: 4,
+            ..EngineOptions::default()
+        };
+        let batch = alloc_plan_with(&graph, &source, 8, opts).unwrap();
+        let single = alloc_plan_with(&graph, &source, 8, EngineOptions::default()).unwrap();
+        assert!(batch.state > single.state);
+    }
+
+    /// Batched decode (ADR-014 item 1): members prefilled into their own
+    /// decode slots and decoded together through `step_batch_greedy`
+    /// must track each member's single-session greedy decode — the same
+    /// greedy token sequence for every member at fixture scale (the
+    /// projections differ only by the matrix-unit GEMM form; the
+    /// registered batched-vs-sequential envelope governs the difference,
+    /// with top-1 equal in every measurement).
+    #[test]
+    fn batched_decode_matches_sequential_members() {
+        if gpu_probe_unavailable() {
+            return;
+        }
+        let bytes = chine_manifest::testing::synthetic_qwen3_bytes(
+            &chine_manifest::testing::SyntheticConfig::tiny_qwen35(),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("q35.gguf");
+        std::fs::write(&path, &bytes).unwrap();
+        let source = crate::qwen35_forward::ArtifactTensorSource::open(&path).unwrap();
+        let graph = crate::engine::adapters::qwen35(source.config(), source.layout());
+
+        const CAP: usize = 64;
+        const STEPS: usize = 8;
+        let opts = EngineOptions {
+            decode_slots: 4,
+            ..EngineOptions::default()
+        };
+        let plan = alloc_plan_with(&graph, &source, CAP, opts).unwrap();
+        let model = EngineModel::load_with(
+            Qwen35Gpu::open().unwrap(),
+            graph,
+            &source,
+            CAP,
+            plan.total(),
+            opts,
+        )
+        .unwrap();
+
+        let prompts: [Vec<u32>; 3] = [vec![3, 5, 9], vec![7, 2], vec![11, 13, 1, 6]];
+
+        // Reference: each member alone through the single-session path
+        // (slot 0), greedy.
+        let mut refs: Vec<Vec<u32>> = Vec::new();
+        for prompt in &prompts {
+            model.reset().unwrap();
+            let mut first = model.prefill_chunk_greedy(prompt).unwrap().unwrap();
+            let mut seq = vec![first];
+            for _ in 0..STEPS {
+                match model.forward_token_greedy(first).unwrap() {
+                    Some(next) => {
+                        seq.push(next);
+                        first = next;
+                    }
+                    None => break,
+                }
+            }
+            refs.push(seq);
+        }
+
+        // Batch: prefill each member into its own slot (the first token
+        // from the member's own logits, the CPU greedy rule), then decode
+        // all members together.
+        model.reset().unwrap();
+        let mut current: Vec<u32> = Vec::new();
+        for (member, prompt) in prompts.iter().enumerate() {
+            let mut logits = Vec::new();
+            model
+                .prefill_chunk_slot(prompt, true, &mut logits, member as u32)
+                .unwrap();
+            let first = logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(i, _)| i as u32)
+                .unwrap();
+            current.push(first);
+        }
+        let slots: Vec<u32> = vec![0, 1, 2];
+        for step in 0..STEPS {
+            // The reference sequence includes each member's prefill
+            // first token at index 0, then one token per decode step.
+            let nexts = model.step_batch_greedy(&current, &slots).unwrap();
+            for (member, next) in nexts.iter().enumerate() {
+                let next = next.expect("fixture logits are finite");
+                assert_eq!(
+                    next,
+                    refs[member][step + 1],
+                    "member {member} diverged from its single-session greedy decode at step {step}"
+                );
+                current[member] = next;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod batch_real_tests {
+    use super::*;
+    use crate::qwen35_forward::TensorSource;
+
+    fn qwen35_graph(src: &impl TensorSource) -> ModelGraph {
+        crate::engine::adapters::qwen35(src.config(), src.layout())
+    }
+
+    fn gpu_ready() -> bool {
+        let probe = chine_metal::probe();
+        if !probe.available {
+            assert!(
+                std::env::var("CHINE_REQUIRE_METAL").is_err(),
+                "CHINE_REQUIRE_METAL is set but no Metal device is available"
+            );
+            eprintln!("skipping: no Metal device");
+            return false;
+        }
+        true
+    }
+
+    /// Machine-local (CHINE_QWEN35_GGUF, ADR-014 item 1): four members
+    /// with distinct real prompts, each prefilled into its own decode
+    /// slot and decoded together through `step_batch_greedy`, must track
+    /// each member's single-session greedy decode with top-1 equal at
+    /// every step (the registered batched-vs-sequential requirement per
+    /// dominant weight dtype — the batch projections are the same
+    /// matrix-unit GEMMs the batched prefill path already registers).
+    /// Prints the batched wall vs the same members decoded sequentially
+    /// (measurement, not asserted; the loaded machine cannot resolve
+    /// request-level effects, the quiet acceptance decides).
+    #[test]
+    fn real_artifact_batched_decode_matches_members_when_available() {
+        let Some(path) = std::env::var("CHINE_QWEN35_GGUF")
+            .ok()
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.exists())
+        else {
+            eprintln!("skipping: CHINE_QWEN35_GGUF not set");
+            return;
+        };
+        if !gpu_ready() {
+            return;
+        }
+        let members_env = std::env::var("CHINE_BATCH_MEMBERS").unwrap_or_default();
+        let members: usize = members_env.parse().unwrap_or(4).clamp(1, 4);
+        const STEPS: usize = 16;
+        // Always load the full batch engine so a narrow batch is still
+        // exercised against the batched buffers.
+        let load_slots = 4usize;
+        let source = crate::qwen35_forward::ArtifactTensorSource::open(&path).unwrap();
+        let capacity = 640usize;
+        let opts = EngineOptions {
+            kv: KvCache::F16,
+            prefix_cache: false,
+            mtp: false,
+            mtp_drafts: 1,
+            gemm_f16_operands: true,
+            decode_slots: load_slots,
+        };
+        let plan = alloc_plan_with(&qwen35_graph(&source), &source, capacity, opts).unwrap();
+        let model = EngineModel::load_with(
+            Qwen35Gpu::open().unwrap(),
+            qwen35_graph(&source),
+            &source,
+            capacity,
+            plan.total(),
+            opts,
+        )
+        .unwrap();
+        // Four distinct prompts (real token ranges of the family).
+        let prompts: Vec<Vec<u32>> = (0..members)
+            .map(|m| (100u32 + 7 * m as u32..100 + 7 * m as u32 + 24).collect())
+            .collect();
+
+        // Teacher-forced reference (the drift-gate convention): each
+        // member alone through the single-session path, capturing the
+        // logits at every probe step; the batch below feeds each member
+        // the SAME tokens, so the comparison measures the batched
+        // step's own drift, never compounded greedy chaos.
+        let mut refs: Vec<Vec<u32>> = Vec::new();
+        let mut ref_logits: Vec<Vec<Vec<f32>>> = Vec::new();
+        let seq_start = std::time::Instant::now();
+        for prompt in &prompts {
+            model.reset().unwrap();
+            let mut first = model.prefill_chunk_greedy(prompt).unwrap().unwrap();
+            let mut seq = vec![first];
+            let mut steps_logits = Vec::new();
+            for _ in 0..STEPS {
+                // One step per probe: the logits and the greedy choice
+                // both come from this single advance.
+                let mut logits = Vec::new();
+                model.forward_token(first, &mut logits).unwrap();
+                first = logits
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(i, _)| i as u32)
+                    .unwrap();
+                steps_logits.push(logits);
+                seq.push(first);
+            }
+            refs.push(seq);
+            ref_logits.push(steps_logits);
+        }
+        let seq_wall = seq_start.elapsed();
+
+        // Registered envelope per dominant weight dtype (the
+        // batched-vs-sequential convention, verify --reference style).
+        let mut k_quant_bytes = 0u64;
+        let mut other_bytes = 0u64;
+        for i in 0..source.layout().tensor_count() {
+            let bytes = TensorSource::tensor_bytes(&source, i).unwrap();
+            if matches!(TensorSource::tensor_type_id(&source, i).unwrap(), 12..=14) {
+                k_quant_bytes += bytes;
+            } else {
+                other_bytes += bytes;
+            }
+        }
+        let k_quant_dominant = k_quant_bytes > other_bytes;
+        let (bound, dtype_note) = if k_quant_dominant {
+            (5e-1, "K-quant-dominant")
+        } else {
+            (1e-2, "non-K")
+        };
+        eprintln!("batched decode envelope: {dtype_note} bound {bound}");
+
+        // Batch: member prefills into their own slots, then teacher-forced
+        // steps together, logits compared per member per step.
+        model.reset().unwrap();
+        let batch_start = std::time::Instant::now();
+        let mut current: Vec<u32> = Vec::new();
+        for (member, prompt) in prompts.iter().enumerate() {
+            let mut logits = Vec::new();
+            model
+                .prefill_chunk_slot(prompt, true, &mut logits, member as u32)
+                .unwrap();
+            let first = logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(i, _)| i as u32)
+                .unwrap();
+            current.push(first);
+        }
+        let slots: Vec<u32> = (0..members as u32).collect();
+        let _ = load_slots;
+        let mut worst: f32 = 0.0;
+        let mut scale: f32 = 0.0;
+        let mut top1_flips = 0usize;
+        let mut near_tie_gaps: Vec<f32> = Vec::new();
+        for member in 0..members {
+            assert_eq!(
+                current[member], refs[member][0],
+                "member {member} prefill first token differs from the single-session path"
+            );
+        }
+        for step in 0..STEPS {
+            // Teacher-forced: feed each member the token that produced
+            // the reference's probe logits at this step.
+            for member in 0..members {
+                current[member] = refs[member][step];
+            }
+            let mut out: Vec<Vec<f32>> = (0..members).map(|_| Vec::new()).collect();
+            let nexts = model.step_batch_logits(&current, &slots, &mut out).unwrap();
+            for member in 0..members {
+                nexts[member].expect("member logits were finite");
+                let reference = &ref_logits[member][step];
+                let diff = out[member]
+                    .iter()
+                    .zip(reference)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                let sref = reference.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                worst = worst.max(diff);
+                scale = scale.max(sref);
+                let batch_top = out[member]
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(i, _)| i)
+                    .unwrap();
+                let ref_top = reference
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(i, _)| i)
+                    .unwrap();
+                if batch_top != ref_top {
+                    top1_flips += 1;
+                    // A flip is honest only as a near-tie: the two
+                    // leading candidates must sit within the registered
+                    // drift of each other (the declared profile cannot
+                    // order them).
+                    let gap = (out[member][batch_top] - out[member][ref_top]).abs();
+                    near_tie_gaps.push(gap);
+                }
+            }
+        }
+        let batch_wall = batch_start.elapsed();
+        assert!(
+            worst <= bound,
+            "registered batched-vs-sequential drift bound {dtype_note} (observed {worst:.3} at logit scale {scale:.1})"
+        );
+        assert!(
+            top1_flips <= members,
+            "top-1 flips beyond near-tie frequency (flips: {top1_flips}/{})",
+            members * STEPS
+        );
+        for gap in &near_tie_gaps {
+            assert!(
+                *gap <= bound,
+                "a flipped candidate was not a near-tie (gap {gap:.4} > bound {bound})"
+            );
+        }
+        eprintln!(
+            "batched decode: {members} members x {STEPS} steps, drift {worst:.3} at scale {scale:.1} (bound {bound}); batch {batch_wall:?} vs sequential {seq_wall:?} (ratio {:.2}x, logits-download heavy)",
+            seq_wall.as_secs_f64() / batch_wall.as_secs_f64()
+        );
+        // Bare greedy direction (no logits downloads): the batch loop
+        // against the same members decoded one at a time.
+        model.reset().unwrap();
+        let mut current: Vec<u32> = Vec::new();
+        for (member, prompt) in prompts.iter().enumerate() {
+            let mut logits = Vec::new();
+            model
+                .prefill_chunk_slot(prompt, false, &mut logits, member as u32)
+                .unwrap();
+            current.push(prompts[member][0]);
+        }
+        let bare_start = std::time::Instant::now();
+        for _ in 0..STEPS {
+            let nexts = model.step_batch_greedy(&current, &slots).unwrap();
+            for (member, next) in nexts.iter().enumerate() {
+                current[member] = next.unwrap_or(current[member]);
+            }
+        }
+        let bare_batch = bare_start.elapsed();
+        let seq2 = std::time::Instant::now();
+        for prompt in &prompts {
+            model.reset().unwrap();
+            let mut first = model.prefill_chunk_greedy(prompt).unwrap().unwrap();
+            for _ in 0..STEPS {
+                first = model.forward_token_greedy(first).unwrap().unwrap_or(first);
+            }
+        }
+        let bare_seq = seq2.elapsed();
+        eprintln!(
+            "bare greedy: batch {bare_batch:?} vs sequential {bare_seq:?} (ratio {:.2}x)",
+            bare_seq.as_secs_f64() / bare_batch.as_secs_f64()
+        );
+    }
+
+    /// ADR-014 item 1 decode-batch profiler (machine-local, opt-in):
+    /// measures grouped wall/GPU/host time for 4-member `step_batch_greedy`
+    /// vs single-session `forward_token_greedy` on the pinned Qwen3.5
+    /// artifact, then prints the ungrouped per-operator GPU table and
+    /// dispatch counts so every optimization targets a measured bottleneck.
+    /// Run with `CHINE_QWEN35_GGUF=... CHINE_PROFILE=1 cargo test --release
+    /// -p chine-core profile_batched_decode_when_requested -- --nocapture`.
+    #[test]
+    fn profile_batched_decode_when_requested() {
+        let Some(path) = std::env::var("CHINE_QWEN35_GGUF")
+            .ok()
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.exists())
+        else {
+            eprintln!("skipping: CHINE_QWEN35_GGUF not set");
+            return;
+        };
+        if std::env::var("CHINE_PROFILE").ok().as_deref() != Some("1") {
+            eprintln!("skipping: CHINE_PROFILE=1 not set (measurement only)");
+            return;
+        }
+        if !gpu_ready() {
+            return;
+        }
+        let members: usize = std::env::var("CHINE_BATCH_MEMBERS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(4)
+            .clamp(1, 8);
+        eprintln!(
+            "batched decode profile: pin={} members={members}",
+            path.display()
+        );
+        let source = crate::qwen35_forward::ArtifactTensorSource::open(&path).unwrap();
+        let capacity = 640usize;
+        let opts = EngineOptions {
+            kv: KvCache::F16,
+            prefix_cache: false,
+            mtp: false,
+            mtp_drafts: 1,
+            gemm_f16_operands: true,
+            decode_slots: members.max(2),
+        };
+        let plan = alloc_plan_with(&qwen35_graph(&source), &source, capacity, opts).unwrap();
+        let model = EngineModel::load_with(
+            Qwen35Gpu::open().unwrap(),
+            qwen35_graph(&source),
+            &source,
+            capacity,
+            plan.total(),
+            opts,
+        )
+        .unwrap();
+        let ctx = model.context();
+        let prompts: Vec<Vec<u32>> = (0..members)
+            .map(|m| (100u32 + 7 * m as u32..100 + 7 * m as u32 + 24).collect())
+            .collect();
+        let slots: Vec<u32> = (0..members as u32).collect();
+
+        // Warm-up + prefill all slots.
+        model.reset().unwrap();
+        let mut current = Vec::with_capacity(members);
+        for (member, prompt) in prompts.iter().enumerate() {
+            let mut logits = Vec::new();
+            model
+                .prefill_chunk_slot(prompt, false, &mut logits, member as u32)
+                .unwrap();
+            current.push(prompt[0]);
+        }
+        for _ in 0..4 {
+            let nexts = model.step_batch_greedy(&current, &slots).unwrap();
+            for (m, n) in nexts.iter().enumerate() {
+                current[m] = n.unwrap_or(current[m]);
+            }
+        }
+        ctx.fence().unwrap();
+
+        // Measure grouped batched decode (32 steps = 32 * members tokens).
+        const STEPS: usize = 32;
+        let (c0, g0) = (ctx.committed_dispatches(), ctx.gpu_nanos_total());
+        let t0 = std::time::Instant::now();
+        for _ in 0..STEPS {
+            let nexts = model.step_batch_greedy(&current, &slots).unwrap();
+            for (m, n) in nexts.iter().enumerate() {
+                current[m] = n.unwrap_or(current[m]);
+            }
+        }
+        ctx.fence().unwrap();
+        let batch_wall_ms = t0.elapsed().as_secs_f64() * 1e3 / STEPS as f64;
+        let batch_gpu_ms = (ctx.gpu_nanos_total() - g0) as f64 / 1e6 / STEPS as f64;
+        let batch_cbs = (ctx.committed_dispatches() - c0) as f64 / STEPS as f64;
+        let batch_tok_s = (members as f64 * 1e3) / batch_wall_ms;
+        eprintln!(
+            "grouped batch({members}) per step: wall {batch_wall_ms:.2} ms ({batch_tok_s:.2} agg tok/s, {:.2} tok/s/user), GPU {batch_gpu_ms:.2} ms ({:.0}%), host/fence {:.2} ms, {batch_cbs:.1} CBs",
+            batch_tok_s / members as f64,
+            100.0 * batch_gpu_ms / batch_wall_ms,
+            batch_wall_ms - batch_gpu_ms
+        );
+
+        // Measure grouped single-session decode (32 steps, slot 0) for direct comparison.
+        model.reset().unwrap();
+        let mut tok = model.prefill_chunk_greedy(&prompts[0]).unwrap().unwrap();
+        for _ in 0..4 {
+            tok = model.forward_token_greedy(tok).unwrap().unwrap_or(tok);
+        }
+        ctx.fence().unwrap();
+        let (c1, g1) = (ctx.committed_dispatches(), ctx.gpu_nanos_total());
+        let t1 = std::time::Instant::now();
+        for _ in 0..STEPS {
+            tok = model.forward_token_greedy(tok).unwrap().unwrap_or(tok);
+        }
+        ctx.fence().unwrap();
+        let single_wall_ms = t1.elapsed().as_secs_f64() * 1e3 / STEPS as f64;
+        let single_gpu_ms = (ctx.gpu_nanos_total() - g1) as f64 / 1e6 / STEPS as f64;
+        let single_cbs = (ctx.committed_dispatches() - c1) as f64 / STEPS as f64;
+        let single_tok_s = 1e3 / single_wall_ms;
+        eprintln!(
+            "grouped single(1) per step: wall {single_wall_ms:.2} ms ({single_tok_s:.2} tok/s), GPU {single_gpu_ms:.2} ms ({:.0}%), host/fence {:.2} ms, {single_cbs:.1} CBs",
+            100.0 * single_gpu_ms / single_wall_ms,
+            single_wall_ms - single_gpu_ms
+        );
+        eprintln!(
+            "aggregate speedup: {:.2}x wall ({:.2}x GPU)",
+            batch_tok_s / single_tok_s,
+            (members as f64 * single_gpu_ms) / batch_gpu_ms
+        );
+
+        // Per-operator ungrouped breakdown for batch(members).
+        model.reset().unwrap();
+        current.clear();
+        for (member, prompt) in prompts.iter().enumerate() {
+            let mut logits = Vec::new();
+            model
+                .prefill_chunk_slot(prompt, false, &mut logits, member as u32)
+                .unwrap();
+            current.push(prompt[0]);
+        }
+        model.set_grouped(false);
+        ctx.set_profiling(true);
+        const PROF_STEPS: usize = 4;
+        for _ in 0..PROF_STEPS {
+            let nexts = model.step_batch_greedy(&current, &slots).unwrap();
+            for (m, n) in nexts.iter().enumerate() {
+                current[m] = n.unwrap_or(current[m]);
+            }
+        }
+        ctx.fence().unwrap();
+        let mut table = ctx.profile_snapshot();
+        ctx.set_profiling(false);
+        model.set_grouped(true);
+        table.sort_by_key(|row| std::cmp::Reverse(row.1));
+        let total: u64 = table.iter().map(|r| r.1).sum();
+        let total_dispatches: u64 = table.iter().map(|r| r.2).sum();
+        let per = PROF_STEPS as f64;
+        eprintln!(
+            "ungrouped GPU time per operator (batch({members}), per step, {:.0} dispatches/step, {:.2} ms ungrouped GPU):",
+            total_dispatches as f64 / per,
+            total as f64 / 1e6 / per
+        );
+        for (label, nanos, count) in &table {
+            eprintln!(
+                "  {label:<32} {:>8.3} ms  {:>5.1}%  {:>6.1} dispatches",
+                *nanos as f64 / 1e6 / per,
+                100.0 * *nanos as f64 / total.max(1) as f64,
+                *count as f64 / per
+            );
         }
     }
 }

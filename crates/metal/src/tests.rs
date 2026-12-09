@@ -4590,3 +4590,57 @@ fn f32_gemm_mma_f16op_matches_the_f32_reference_within_tolerance() {
     }
     eprintln!("f32 mma f16op worst relative {worst_rel:.3e} (bound 1e-3)");
 }
+
+#[test]
+fn argmax_f32_off_selects_each_row_and_refuses_out_of_bounds() {
+    let Some(ctx) = metal_context() else {
+        return;
+    };
+    let vocab = 137usize;
+    let rows = 4usize;
+    let mut data = vec![-1.0f32; rows * vocab];
+    let expected = [0u32, 71, 136, 42];
+    for (r, &idx) in expected.iter().enumerate() {
+        data[r * vocab + idx as usize] = 3.5;
+    }
+    let xb = ctx.buffer(data.len() * 4, true).unwrap();
+    let partial = ctx.buffer(ARGMAX_PARTIAL_BYTES, true).unwrap();
+    let out = ctx.buffer(rows * 4, true).unwrap();
+    xb.upload(0, &f32_bytes(&data)).unwrap();
+    for r in 0..rows {
+        ctx.argmax_f32_off(
+            &xb,
+            (r * vocab) as u32,
+            vocab as u32,
+            &partial,
+            &out,
+            r as u32,
+        )
+        .unwrap();
+    }
+    ctx.fence().unwrap();
+    let mut raw = vec![0u8; rows * 4];
+    out.download(0, &mut raw).unwrap();
+    let got: Vec<u32> = raw
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(got, expected);
+
+    // Out-of-bounds offset must fail closed with a typed error.
+    let err = ctx
+        .argmax_f32_off(
+            &xb,
+            (rows * vocab - 1) as u32,
+            vocab as u32,
+            &partial,
+            &out,
+            0,
+        )
+        .unwrap_err();
+    assert!(
+        err.message().contains("argmax_f32.x"),
+        "expected bounds error on x, got: {}",
+        err.message()
+    );
+}
