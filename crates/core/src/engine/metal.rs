@@ -478,8 +478,20 @@ impl PrefillWidths {
         w
     }
 
+    /// Largest power-of-2 divisor of [`PREFILL_BATCH`] (`16..=512`) whose
+    /// attention score buffer fits inside 64 MiB (keeps `PREFILL_BATCH = 512`
+    /// at ctx <= 2048 while enabling 16K–64K contexts inside 192 MiB workspaces).
+    fn prefill_batch(&self) -> usize {
+        const SCORE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+        let mut n = PREFILL_BATCH;
+        while n > 16 && n.saturating_mul(self.ascr).saturating_mul(4) > SCORE_BUDGET_BYTES {
+            n /= 2;
+        }
+        n
+    }
+
     fn sizes(&self) -> [usize; 22] {
-        let n = PREFILL_BATCH;
+        let n = self.prefill_batch();
         [
             n * self.hidden, // x
             n * self.hidden, // h
@@ -1273,26 +1285,38 @@ impl GdnBlock {
 /// packed f16 KV and a sigmoid output gate. Other variants are refused at
 /// load until their block lands (never approximated).
 /// Declared KV cache precision of attention layers (part of the numerical
-/// profile; never substituted). `F16` stores packed f16 entries (the values
-/// an f16-rounding f32 cache would hold); `F32` stores exact f32 entries.
+/// profile; never substituted). `F16` stores packed f16 entries; `F32` stores
+/// exact f32 entries; `Q8_0` (ADR-014 item 4) stores GGML Q8_0 blocks (34 bytes
+/// per 32 elements = 46.875% KV memory savings vs f16).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KvCache {
     F16,
     F32,
+    Q8_0,
 }
 
 impl KvCache {
-    fn entry_bytes(self) -> usize {
-        match self {
-            Self::F16 => 2,
-            Self::F32 => 4,
-        }
-    }
-
     pub fn as_str(self) -> &'static str {
         match self {
             Self::F16 => "f16",
             Self::F32 => "f32",
+            Self::Q8_0 => "q8_0",
+        }
+    }
+
+    fn metal_kv_fmt(self) -> i32 {
+        match self {
+            Self::F16 => 0,
+            Self::F32 => 1,
+            Self::Q8_0 => 2,
+        }
+    }
+
+    pub(crate) fn row_bytes(self, head_dim: usize) -> usize {
+        match self {
+            Self::F16 => head_dim * 2,
+            Self::F32 => head_dim * 4,
+            Self::Q8_0 => (head_dim / 32) * 34,
         }
     }
 }
@@ -1342,7 +1366,21 @@ impl AttentionBlock {
     }
 
     fn kv_plane_bytes(s: &AttentionSpec, capacity: usize, kv: KvCache) -> u64 {
-        (s.kv_heads * capacity * s.head_dim * kv.entry_bytes()) as u64
+        (s.kv_heads * capacity * kv.row_bytes(s.head_dim)) as u64
+    }
+
+    fn check_kv_supported(s: &AttentionSpec, kv: KvCache) -> Result<()> {
+        if kv == KvCache::Q8_0 && !s.head_dim.is_multiple_of(32) {
+            return Err(ChineError::new(
+                ErrorCode::UnsupportedArchitecture,
+                format!(
+                    "q8_0 KV cache requires head_dim to be a multiple of 32 (got {})",
+                    s.head_dim
+                ),
+            )
+            .with_action("Use --kv-precision f16 or f32 for this artifact."));
+        }
+        Ok(())
     }
 
     /// `[qg, q, gate, k, v, attn, kv_scratch]` in f32 elements; `qg` and
@@ -1367,6 +1405,7 @@ impl AttentionBlock {
         p: &mut Plan,
     ) -> Result<()> {
         let (q_norm, k_norm) = Self::check_supported(s)?;
+        Self::check_kv_supported(s, kv)?;
         for m in [s.q, s.k, s.v, s.o] {
             p.weights += Matrix::plan(src, m)?;
         }
@@ -1397,6 +1436,7 @@ impl AttentionBlock {
         slots: usize,
     ) -> Result<Self> {
         let (q_norm, k_norm) = Self::check_supported(s)?;
+        Self::check_kv_supported(s, kv)?;
         let [qg, q, gate, k, v, attn, kv_scratch] = Self::scratch_elems(s, capacity);
         let plane = Self::kv_plane_bytes(s, capacity, kv) as usize;
         let optional = |elems: usize| -> Result<Option<MetalBuffer>> {
@@ -1542,7 +1582,7 @@ impl AttentionBlock {
         )?;
         let aw = heads * hd;
         let kvw = kv * hd;
-        let f32_cache = self.kv == KvCache::F32;
+        let kv_fmt = self.kv.metal_kv_fmt();
         let scale = 1.0 / (spec.head_dim as f32).sqrt();
         let window = self.window();
         for (i, (&pos, &slot)) in positions.iter().zip(slots).enumerate() {
@@ -1562,7 +1602,7 @@ impl AttentionBlock {
                 hd,
                 spec.rope_dims as u32,
             )?;
-            ctx.qwen35_kv_store_off(
+            ctx.qwen35_kv_store_off_fmt(
                 &s.b,
                 kv_off,
                 &s.c,
@@ -1573,9 +1613,9 @@ impl AttentionBlock {
                 self.cache_cap as u32,
                 hd,
                 kv,
-                f32_cache,
+                kv_fmt,
             )?;
-            ctx.qwen35_attention_off(
+            ctx.qwen35_attention_off_fmt(
                 q,
                 q_off,
                 k_cache,
@@ -1590,7 +1630,7 @@ impl AttentionBlock {
                 heads / kv,
                 scale,
                 window,
-                f32_cache,
+                kv_fmt,
             )?;
         }
         if spec.output_gate {
@@ -1653,35 +1693,64 @@ impl AttentionBlock {
             spec.rope_dims as u32,
             nn,
         )?;
-        let f32_cache = self.kv == KvCache::F32;
-        ctx.qwen35_kv_store_chunk(
-            &s.b,
-            &s.c,
-            k_cache,
-            v_cache,
-            pos0,
-            self.cache_cap as u32,
-            hd,
-            kv,
-            nn,
-            f32_cache,
-        )?;
-        ctx.qwen35_attention_chunk(
-            q,
-            k_cache,
-            v_cache,
-            &s.e,
-            &s.ascr,
-            heads,
-            pos0,
-            self.cache_cap as u32,
-            hd,
-            heads / kv,
-            1.0 / (spec.head_dim as f32).sqrt(),
-            nn,
-            self.window(),
-            f32_cache,
-        )?;
+        if self.kv == KvCache::Q8_0 {
+            ctx.qwen35_kv_store_q8_0_chunk(
+                &s.b,
+                &s.c,
+                k_cache,
+                v_cache,
+                pos0,
+                self.cache_cap as u32,
+                hd,
+                kv,
+                nn,
+            )?;
+            ctx.qwen35_attention_q8_0_chunk(
+                q,
+                k_cache,
+                v_cache,
+                &s.e,
+                &s.ascr,
+                heads,
+                pos0,
+                self.cache_cap as u32,
+                hd,
+                heads / kv,
+                1.0 / (spec.head_dim as f32).sqrt(),
+                nn,
+                self.window(),
+            )?;
+        } else {
+            let f32_cache = self.kv == KvCache::F32;
+            ctx.qwen35_kv_store_chunk(
+                &s.b,
+                &s.c,
+                k_cache,
+                v_cache,
+                pos0,
+                self.cache_cap as u32,
+                hd,
+                kv,
+                nn,
+                f32_cache,
+            )?;
+            ctx.qwen35_attention_chunk(
+                q,
+                k_cache,
+                v_cache,
+                &s.e,
+                &s.ascr,
+                heads,
+                pos0,
+                self.cache_cap as u32,
+                hd,
+                heads / kv,
+                1.0 / (spec.head_dim as f32).sqrt(),
+                nn,
+                self.window(),
+                f32_cache,
+            )?;
+        }
         if spec.output_gate {
             gpu.attn_gate_dev(&s.e, &s.ag, nn * heads * hd)?;
         }
@@ -1812,6 +1881,34 @@ impl AttentionBlock {
                     1,
                     self.window(),
                     true,
+                )?;
+            }
+            KvCache::Q8_0 => {
+                ctx.qwen35_kv_store_q8_0_chunk(
+                    &self.k,
+                    &self.v,
+                    k_cache,
+                    v_cache,
+                    pos,
+                    self.cache_cap as u32,
+                    s.head_dim as u32,
+                    s.kv_heads as u32,
+                    1,
+                )?;
+                ctx.qwen35_attention_q8_0_chunk(
+                    &self.q,
+                    k_cache,
+                    v_cache,
+                    &self.attn,
+                    &self.kv_scratch,
+                    s.heads as u32,
+                    pos,
+                    self.cache_cap as u32,
+                    s.head_dim as u32,
+                    (s.heads / s.kv_heads) as u32,
+                    1.0 / (s.head_dim as f32).sqrt(),
+                    1,
+                    self.window(),
                 )?;
             }
         }
@@ -2419,6 +2516,7 @@ pub struct EngineModel {
     /// per slot); `None` at `decode_slots == 1`.
     batch_logits: Option<MetalBuffer>,
     prefill: PrefillScratch,
+    prefill_batch: usize,
     capacity: usize,
     /// Per-slot committed positions (index = decode slot; slot 0 is the
     /// single-session engine every existing API drives).
@@ -2557,6 +2655,7 @@ impl EngineModel {
         } else {
             None
         };
+        let prefill_batch = PrefillWidths::of(&graph, capacity).prefill_batch();
         let prefill = PrefillScratch::load(&gpu, &graph, capacity)?;
         let mtp = if opts.mtp {
             Some(MtpHead::load(
@@ -2592,6 +2691,7 @@ impl EngineModel {
             token_ids,
             batch_logits,
             prefill,
+            prefill_batch,
             capacity,
             graph,
             positions: std::cell::RefCell::new(vec![0; opts.decode_slots]),
@@ -2610,6 +2710,10 @@ impl EngineModel {
             lookup_drafts: opts.lookup_drafts,
             has_gdn,
         })
+    }
+
+    pub fn prefill_batch(&self) -> usize {
+        self.prefill_batch
     }
 
     /// Block until fewer than [`MAX_PREFILL_IN_FLIGHT`] prefill chunks are
@@ -3778,10 +3882,13 @@ impl EngineModel {
         self.ensure_valid()?;
         let result = (|| {
             let n = tokens.len();
-            if n == 0 || n > PREFILL_BATCH {
+            if n == 0 || n > self.prefill_batch {
                 return Err(ChineError::new(
                     ErrorCode::InvalidRequest,
-                    format!("prefill chunk of {n} tokens is outside 1..={PREFILL_BATCH}"),
+                    format!(
+                        "prefill chunk of {n} tokens is outside 1..={}",
+                        self.prefill_batch
+                    ),
                 ));
             }
             let pos = self.check_tokens_slot(tokens, slot)?;
@@ -5319,8 +5426,7 @@ mod qwen3_tests {
                 * 2
                 * cfg.kv_heads as usize
                 * capacity
-                * cfg.key_length as usize
-                * kv.entry_bytes();
+                * kv.row_bytes(cfg.key_length as usize);
             assert_eq!(plan.state as usize, expected_state, "{kv:?}: KV planes");
             let model = EngineModel::load_with(
                 Qwen35Gpu::open().unwrap(),

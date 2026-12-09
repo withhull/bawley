@@ -15,8 +15,8 @@ use chine_manifest::records::{Confidence, DeviceProfile, LatencyClass, ModelArti
 use chine_manifest::units::Bytes;
 
 use crate::budget::{
-    kv_bytes_for, make_plan_budget, reservation_total, reserve_resident, reserve_streamed_dense,
-    reserve_streamed_moe, split_weights, WeightSplit,
+    kv_bytes_for_layout, make_plan_budget, reservation_total, reserve_resident,
+    reserve_streamed_dense, reserve_streamed_moe, split_weights, WeightSplit,
 };
 use crate::calibration::CalibrationStore;
 use crate::cost::{
@@ -24,6 +24,7 @@ use crate::cost::{
     EstimateInputs, ScheduleEstimate,
 };
 use crate::kernel_registry::KernelRegistry;
+use crate::kv::KvStorageLayout;
 use crate::PlannerPolicy;
 
 /// The workload the plan's latency projection describes (PRD §20.2 standard
@@ -44,6 +45,9 @@ pub struct PlanRequest {
     /// this from the selected engine and its acknowledged execution
     /// options; the planner never assumes a representation on its own.
     pub kv_bytes_per_element: u32,
+    /// Optional block-packed KV layout (e.g. `KvStorageLayout::Q8_0` = 34 B /
+    /// 32 elems). When `None`, derived from `kv_bytes_per_element`.
+    pub kv_layout: Option<KvStorageLayout>,
     /// Decode batch slots (ADR-014 item 1): the number of concurrent
     /// member sessions the executing engine will hold state for. The
     /// planner prices attention KV and recurrent state per slot, so
@@ -193,14 +197,12 @@ pub fn build_plan(
     let overhead = Bytes(policy.overhead_estimate_bytes);
 
     // ---- capacity math ----
+    let kv_layout = request
+        .kv_layout
+        .unwrap_or_else(|| KvStorageLayout::from_bytes_per_element(request.kv_bytes_per_element));
     let geometry = artifact.geometry.as_ref();
     let kv_bytes = geometry.and_then(|_| {
-        kv_bytes_for(
-            geometry,
-            &request.context,
-            request.kv_bytes_per_element,
-            request.decode_slots,
-        )
+        kv_bytes_for_layout(geometry, &request.context, kv_layout, request.decode_slots)
     });
     let geometry_missing = kv_bytes.is_none();
 
@@ -428,14 +430,7 @@ pub fn build_plan(
                     );
                 }
             }
-            push_standard_assumptions(
-                &mut plan,
-                policy,
-                &est,
-                artifact,
-                device,
-                request.kv_bytes_per_element,
-            );
+            push_standard_assumptions(&mut plan, policy, &est, artifact, device, kv_layout);
         }
         _ => {
             // Nothing fits. Reject with the most informative typed reason.
@@ -503,7 +498,7 @@ fn push_standard_assumptions(
     est: &ScheduleEstimate,
     artifact: &ModelArtifact,
     device: &DeviceProfile,
-    kv_bytes_per_element: u32,
+    kv_layout: KvStorageLayout,
 ) {
     plan.assumptions.push(format!(
         "budget arithmetic: reservation {} + overhead estimate {} + safety reserve {} <= {}",
@@ -525,8 +520,8 @@ fn push_standard_assumptions(
         est.ttft_ms.low, est.ttft_ms.high, est.tps.low, est.tps.high, est.tps.mid
     ));
     plan.assumptions.push(format!(
-        "KV state priced at {} bytes per element (the resolved backend storage representation, not a nominal precision) for {} total tokens",
-        kv_bytes_per_element, plan.context.total_context
+        "KV state priced at {} (the resolved backend storage representation, not a nominal precision) for {} total tokens",
+        kv_layout.describe(), plan.context.total_context
     ));
     plan.assumptions.push(
         "no speculation and no mandatory draft; a draft is enabled only after measured benefit"
@@ -569,6 +564,7 @@ mod tests {
             requested_budget: Bytes::parse(budget).unwrap(),
             policy: PlannerPolicy::default(),
             kv_bytes_per_element: 2,
+            kv_layout: None,
             decode_slots: 1,
         }
     }

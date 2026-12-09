@@ -1437,6 +1437,105 @@ ch_qwen35_attention_chunk<half>(CH_ATTN_CHUNK_ARGS(half));
 template [[host_name("ch_qwen35_attention_f32_chunk")]] kernel void
 ch_qwen35_attention_chunk<float>(CH_ATTN_CHUNK_ARGS(float));
 
+/* Generic chunk/decode causal attention over Q8_0 packed KV caches (ADR-014
+ * item 4): 34 bytes per 32 elements ([half d][int8_t qs[32]]). Requires
+ * head_dim % 32 == 0 (validated C-side). */
+kernel void ch_qwen35_attention_q8_0_chunk(device const float *q [[buffer(0)]],
+                                           device const uchar *k_cache [[buffer(1)]],
+                                           device const uchar *v_cache [[buffer(2)]],
+                                           device float *out [[buffer(3)]],
+                                           device float *scratch [[buffer(4)]],
+                                           constant uint &pos0 [[buffer(5)]],
+                                           constant uint &cap [[buffer(6)]],
+                                           constant uint &head_dim [[buffer(7)]],
+                                           constant uint &group [[buffer(8)]],
+                                           constant float &scale [[buffer(9)]],
+                                           constant uint &heads [[buffer(10)]],
+                                           constant uint &window [[buffer(11)]],
+                                           uint2 tg [[threadgroup_position_in_grid]],
+                                           uint tid [[thread_index_in_threadgroup]],
+                                           uint lane [[thread_index_in_simdgroup]],
+                                           uint simd_group [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float reduce_scratch[4];
+    threadgroup float row_stats[2];
+    const uint head = tg.x;
+    const uint t = tg.y;
+    const uint kv_head = head / group;
+    const size_t row = (size_t)t * heads + head;
+    const uint seq = pos0 + t + 1u;
+    const uint start = ch_attn_start(seq, window);
+    const uint blocks = head_dim / 32u;
+    const size_t row_bytes = (size_t)blocks * 34u;
+    const device float *qh = q + row * (size_t)head_dim;
+    const device uchar *kc = k_cache + (size_t)kv_head * (size_t)cap * row_bytes;
+    const device uchar *vc = v_cache + (size_t)kv_head * (size_t)cap * row_bytes;
+    device float *oh = out + row * (size_t)head_dim;
+    device float *head_scratch = scratch + row * (size_t)cap;
+
+    for (uint j = start + simd_group; j < seq; j += 4u) {
+        const device uchar *kr = kc + (size_t)j * row_bytes;
+        float part = 0.0f;
+        for (uint b = 0u; b < blocks; ++b) {
+            const device uchar *kblk = kr + (size_t)b * 34u;
+            const float kd = (float)(*(const device half *)kblk);
+            const float kq = (float)(char)kblk[2u + lane];
+            part += qh[b * 32u + lane] * (kd * kq);
+        }
+        const float s = simd_sum(part) * scale;
+        if (lane == 0u) {
+            head_scratch[j] = s;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+
+    float local_max = -INFINITY;
+    for (uint j = start + tid; j < seq; j += 128u) {
+        local_max = max(local_max, head_scratch[j]);
+    }
+    local_max = simd_max(local_max);
+    if (lane == 0u) {
+        reduce_scratch[simd_group] = local_max;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float m = reduce_scratch[0];
+        for (uint g = 1u; g < 4u; ++g) {
+            m = max(m, reduce_scratch[g]);
+        }
+        row_stats[0] = m;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float row_max = row_stats[0];
+
+    float local_sum = 0.0f;
+    for (uint j = start + tid; j < seq; j += 128u) {
+        local_sum += exp(head_scratch[j] - row_max);
+    }
+    const float denom = ch_reduce_sum_128(local_sum, reduce_scratch, lane, simd_group);
+    if (tid == 0u) {
+        row_stats[1] = denom;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float norm = row_stats[1];
+    for (uint j = start + tid; j < seq; j += 128u) {
+        head_scratch[j] = exp(head_scratch[j] - row_max) / norm;
+    }
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+
+    for (uint d = tid; d < head_dim; d += 128u) {
+        const uint b = d >> 5u;
+        const uint off = d & 31u;
+        float accv = 0.0f;
+        for (uint j = start; j < seq; ++j) {
+            const device uchar *vblk = vc + (size_t)j * row_bytes + (size_t)b * 34u;
+            const float vd = (float)(*(const device half *)vblk);
+            const float vq = (float)(char)vblk[2u + off];
+            accv += head_scratch[j] * (vd * vq);
+        }
+        oh[d] = accv;
+    }
+}
+
 /*
  * Chunk attention over a packed f16 (f32_cache 0) or f32 (1) cache:
  * one threadgroup per (KV head, row) - the prefill path. The G query
@@ -1595,6 +1694,153 @@ template [[host_name("ch_qwen35_attention_gqa_f32_128x2")]] kernel void
 ch_qwen35_attention_gqa<128u, 2u, float>(CH_ATTN_GQA_ARGS(float));
 template [[host_name("ch_qwen35_attention_gqa_f32_128x4")]] kernel void
 ch_qwen35_attention_gqa<128u, 4u, float>(CH_ATTN_GQA_ARGS(float));
+
+/* Fast GQA prefill attention over Q8_0 packed KV caches (ADR-014 item 4).
+ * Requires HD % 32 == 0 and EPL = HD / 32 dividing 32, so each lane's EPL
+ * value dims lie within a single Q8_0 block (one scale load per key). */
+template <uint HD, uint G>
+kernel void ch_qwen35_attention_gqa_q8_0(device const float *q [[buffer(0)]],
+                                         device const uchar *k_cache [[buffer(1)]],
+                                         device const uchar *v_cache [[buffer(2)]],
+                                         device float *out [[buffer(3)]],
+                                         device float *scratch [[buffer(4)]],
+                                         constant uint &pos0 [[buffer(5)]],
+                                         constant uint &cap [[buffer(6)]],
+                                         constant uint &head_dim [[buffer(7)]],
+                                         constant uint &group [[buffer(8)]],
+                                         constant float &scale [[buffer(9)]],
+                                         constant uint &heads [[buffer(10)]],
+                                         constant uint &window [[buffer(11)]],
+                                         uint2 tg [[threadgroup_position_in_grid]],
+                                         uint tid [[thread_index_in_threadgroup]],
+                                         uint lane [[thread_index_in_simdgroup]],
+                                         uint sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint EPL = HD / 32u;
+    constexpr uint BLOCKS = HD / 32u;
+    constexpr size_t ROW_BYTES = (size_t)BLOCKS * 34u;
+    threadgroup float partial[4u * G * HD];
+    threadgroup float qt[G * HD];
+    constexpr uint PT = 256u;
+    threadgroup float pt[G * PT];
+    if (head_dim != HD || group != G) {
+        return;
+    }
+    const uint kv_head = tg.x;
+    const uint t = tg.y;
+    const uint seq = pos0 + t + 1u;
+    const uint start = ch_attn_start(seq, window);
+    const uint d0 = lane * EPL;
+    const uint vblk_idx = d0 >> 5u;
+    const uint vblk_off = d0 & 31u;
+    const size_t row0 = (size_t)t * heads + (size_t)kv_head * G;
+    const device uchar *kc = k_cache + (size_t)kv_head * (size_t)cap * ROW_BYTES;
+    const device uchar *vc = v_cache + (size_t)kv_head * (size_t)cap * ROW_BYTES;
+
+    for (uint idx = tid; idx < G * HD; idx += 128u) {
+        qt[idx] = q[row0 * HD + idx];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint j = start + tid; j < seq; j += 128u) {
+        const device uchar *kr = kc + (size_t)j * ROW_BYTES;
+        float part[G];
+        for (uint h = 0; h < G; ++h) {
+            part[h] = 0.0f;
+        }
+        for (uint b = 0u; b < BLOCKS; ++b) {
+            const device uchar *kblk = kr + (size_t)b * 34u;
+            const float kd = (float)(*(const device half *)kblk);
+            float bpart[G];
+            for (uint h = 0; h < G; ++h) {
+                bpart[h] = 0.0f;
+            }
+            for (uint sub = 0u; sub < 8u; ++sub) {
+                const float4 k4 =
+                    float4(char4(*(const device packed_char4 *)(kblk + 2u + sub * 4u)));
+                const uint d = b * 32u + sub * 4u;
+                for (uint h = 0; h < G; ++h) {
+                    bpart[h] += dot(*(const threadgroup float4 *)(qt + h * HD + d), k4);
+                }
+            }
+            for (uint h = 0; h < G; ++h) {
+                part[h] += kd * bpart[h];
+            }
+        }
+        for (uint h = 0; h < G; ++h) {
+            scratch[(row0 + h) * cap + j] = part[h] * scale;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+
+    for (uint h = sg; h < G; h += 4u) {
+        device float *sh = scratch + (row0 + h) * cap;
+        float m = -INFINITY;
+        for (uint j = start + lane; j < seq; j += 32u) {
+            m = max(m, sh[j]);
+        }
+        m = simd_max(m);
+        float sum = 0.0f;
+        for (uint j = start + lane; j < seq; j += 32u) {
+            sum += exp(sh[j] - m);
+        }
+        const float norm = simd_sum(sum);
+        for (uint j = start + lane; j < seq; j += 32u) {
+            sh[j] = exp(sh[j] - m) / norm;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+
+    float acc[G][EPL];
+    for (uint h = 0; h < G; ++h) {
+        for (uint e = 0; e < EPL; ++e) {
+            acc[h][e] = 0.0f;
+        }
+    }
+    for (uint base = start; base < seq; base += PT) {
+        const uint tile = min(PT, seq - base);
+        for (uint idx = tid; idx < G * PT; idx += 128u) {
+            const uint h = idx / PT;
+            const uint jj = idx % PT;
+            if (jj < tile) {
+                pt[idx] = scratch[(row0 + h) * cap + base + jj];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint jj = sg; jj < tile; jj += 4u) {
+            const uint j = base + jj;
+            const device uchar *vblk = vc + (size_t)j * ROW_BYTES + (size_t)vblk_idx * 34u;
+            const float vd = (float)(*(const device half *)vblk);
+            float vv[EPL];
+            for (uint e = 0; e < EPL; ++e) {
+                vv[e] = vd * (float)(char)vblk[2u + vblk_off + e];
+            }
+            for (uint h = 0; h < G; ++h) {
+                const float p = pt[h * PT + jj];
+                for (uint e = 0; e < EPL; ++e) {
+                    acc[h][e] += p * vv[e];
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint h = 0; h < G; ++h) {
+        for (uint e = 0; e < EPL; ++e) {
+            partial[(sg * G + h) * HD + d0 + e] = acc[h][e];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = tid; idx < G * HD; idx += 128u) {
+        const float total = ((partial[idx] + partial[G * HD + idx]) + partial[2u * G * HD + idx]) +
+                            partial[3u * G * HD + idx];
+        out[row0 * HD + idx] = total;
+    }
+}
+
+template [[host_name("ch_qwen35_attention_gqa_q8_0_256x4")]] kernel void
+ch_qwen35_attention_gqa_q8_0<256u, 4u>(CH_ATTN_GQA_ARGS(uchar));
+template [[host_name("ch_qwen35_attention_gqa_q8_0_128x2")]] kernel void
+ch_qwen35_attention_gqa_q8_0<128u, 2u>(CH_ATTN_GQA_ARGS(uchar));
+template [[host_name("ch_qwen35_attention_gqa_q8_0_128x4")]] kernel void
+ch_qwen35_attention_gqa_q8_0<128u, 4u>(CH_ATTN_GQA_ARGS(uchar));
 
 /*
  * Split-K chunk attention (ADR-011 engine note, 2026-11-22). One
@@ -1873,6 +2119,176 @@ template [[host_name("ch_qwen35_attn_sk_f32_128x2")]] kernel void
 ch_qwen35_attn_sk_partial<float, 128u, 2u>(CH_ATTN_SK_ARGS(float));
 template [[host_name("ch_qwen35_attn_sk_f32_128x4")]] kernel void
 ch_qwen35_attn_sk_partial<float, 128u, 4u>(CH_ATTN_SK_ARGS(float));
+
+/* Split-K decode attention over Q8_0 packed KV caches (ADR-014 item 4).
+ * Produces the exact same [m, l, acc] partial layout as
+ * ch_qwen35_attn_sk_partial, so it reuses ch_qwen35_attn_sk_merge_* directly. */
+template <uint HD, uint G>
+kernel void ch_qwen35_attn_sk_q8_0_partial(device const float *q [[buffer(0)]],
+                                           device const uchar *k_cache [[buffer(1)]],
+                                           device const uchar *v_cache [[buffer(2)]],
+                                           device float *scratch [[buffer(3)]],
+                                           constant uint &pos0 [[buffer(4)]],
+                                           constant uint &cap [[buffer(5)]],
+                                           constant uint &head_dim [[buffer(6)]],
+                                           constant uint &group [[buffer(7)]],
+                                           constant float &scale [[buffer(8)]],
+                                           constant uint &heads [[buffer(9)]],
+                                           constant uint &window [[buffer(10)]],
+                                           uint2 tg [[threadgroup_position_in_grid]],
+                                           uint tid [[thread_index_in_threadgroup]],
+                                           uint lane [[thread_index_in_simdgroup]],
+                                           uint sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint EPL = HD / 32u;
+    constexpr uint BLOCKS = HD / 32u;
+    constexpr size_t ROW_BYTES = (size_t)BLOCKS * 34u;
+    threadgroup float sc[G * CH_ATTN_SK_KT];
+    threadgroup float tgs[G * 2u];
+    threadgroup float qt[G * HD];
+    threadgroup float part_acc[4u * G * 32u * EPL];
+    if (head_dim != HD || group != G) {
+        return;
+    }
+    const uint kv_head = tg.x / CH_ATTN_SK_SLICES;
+    const uint slice = tg.x % CH_ATTN_SK_SLICES;
+    const uint t = tg.y;
+    const uint seq = pos0 + t + 1u;
+    const uint start = ch_attn_start(seq, window);
+    const uint total = seq - start;
+    const uint slices = ch_attn_sk_slices(total);
+    if (slice >= slices) {
+        return;
+    }
+    const uint per = (total + slices - 1u) / slices;
+    const uint jb = start + slice * per;
+    const uint je = jb + per < seq ? jb + per : seq;
+    const uint d0 = lane * EPL;
+    const uint vblk_idx = d0 >> 5u;
+    const uint vblk_off = d0 & 31u;
+    const size_t row0 = (size_t)t * heads + (size_t)kv_head * G;
+    const device uchar *kc = k_cache + (size_t)kv_head * (size_t)cap * ROW_BYTES;
+    const device uchar *vc = v_cache + (size_t)kv_head * (size_t)cap * ROW_BYTES;
+
+    for (uint idx = tid; idx < G * HD; idx += 128u) {
+        qt[idx] = q[row0 * HD + idx];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mrun[G];
+    float lrun[G];
+    float acc[G][EPL];
+    for (uint h = 0; h < G; ++h) {
+        mrun[h] = -INFINITY;
+        lrun[h] = 0.0f;
+        for (uint e = 0; e < EPL; ++e) {
+            acc[h][e] = 0.0f;
+        }
+    }
+    for (uint base = jb; base < je; base += CH_ATTN_SK_KT) {
+        const uint tile = je - base < CH_ATTN_SK_KT ? je - base : CH_ATTN_SK_KT;
+        if (tid < tile) {
+            const device uchar *kr = kc + (size_t)(base + tid) * ROW_BYTES;
+            float part[G];
+            for (uint h = 0; h < G; ++h) {
+                part[h] = 0.0f;
+            }
+            for (uint b = 0u; b < BLOCKS; ++b) {
+                const device uchar *kblk = kr + (size_t)b * 34u;
+                const float kd = (float)(*(const device half *)kblk);
+                float bpart[G];
+                for (uint h = 0; h < G; ++h) {
+                    bpart[h] = 0.0f;
+                }
+                for (uint sub = 0u; sub < 8u; ++sub) {
+                    const float4 k4 =
+                        float4(char4(*(const device packed_char4 *)(kblk + 2u + sub * 4u)));
+                    const uint d = b * 32u + sub * 4u;
+                    for (uint h = 0; h < G; ++h) {
+                        bpart[h] += dot(*(const threadgroup float4 *)(qt + h * HD + d), k4);
+                    }
+                }
+                for (uint h = 0; h < G; ++h) {
+                    part[h] += kd * bpart[h];
+                }
+            }
+            for (uint h = 0; h < G; ++h) {
+                sc[h * CH_ATTN_SK_KT + tid] = part[h] * scale;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint h = sg; h < G; h += 4u) {
+            float mt = -INFINITY;
+            for (uint jj = lane; jj < tile; jj += 32u) {
+                mt = max(mt, sc[h * CH_ATTN_SK_KT + jj]);
+            }
+            mt = simd_max(mt);
+            float lt = 0.0f;
+            for (uint jj = lane; jj < tile; jj += 32u) {
+                lt += exp(sc[h * CH_ATTN_SK_KT + jj] - mt);
+            }
+            lt = simd_sum(lt);
+            if (lane == 0u) {
+                tgs[h * 2u] = mt;
+                tgs[h * 2u + 1u] = lt;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint h = 0; h < G; ++h) {
+            const float mt = tgs[h * 2u];
+            const float lt = tgs[h * 2u + 1u];
+            const float r = mrun[h] == -INFINITY ? 0.0f : exp(mrun[h] - mt);
+            lrun[h] = lrun[h] * r + lt;
+            mrun[h] = mt;
+            for (uint e = 0; e < EPL; ++e) {
+                acc[h][e] *= r;
+            }
+        }
+        for (uint jj = sg; jj < tile; jj += 4u) {
+            const uint j = base + jj;
+            const device uchar *vblk = vc + (size_t)j * ROW_BYTES + (size_t)vblk_idx * 34u;
+            const float vd = (float)(*(const device half *)vblk);
+            float vv[EPL];
+            for (uint e = 0; e < EPL; ++e) {
+                vv[e] = vd * (float)(char)vblk[2u + vblk_off + e];
+            }
+            for (uint h = 0; h < G; ++h) {
+                const float p = exp(sc[h * CH_ATTN_SK_KT + jj] - tgs[h * 2u]);
+                for (uint e = 0; e < EPL; ++e) {
+                    acc[h][e] += p * vv[e];
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint h = 0; h < G; ++h) {
+        for (uint e = 0; e < EPL; ++e) {
+            part_acc[((sg * G + h) * 32u + lane) * EPL + e] = acc[h][e];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint h = 0; h < G; ++h) {
+        device float *pmh = scratch + ((row0 + h) * CH_ATTN_SK_SLICES + slice) * (HD + 2u);
+        if (tid == 0u) {
+            pmh[0] = mrun[h];
+            pmh[1] = lrun[h];
+        }
+        for (uint d = tid; d < HD; d += 128u) {
+            const uint ln = d / EPL;
+            const uint e = d % EPL;
+            const float s0 = part_acc[((0u * G + h) * 32u + ln) * EPL + e];
+            const float s1 = part_acc[((1u * G + h) * 32u + ln) * EPL + e];
+            const float s2 = part_acc[((2u * G + h) * 32u + ln) * EPL + e];
+            const float s3 = part_acc[((3u * G + h) * 32u + ln) * EPL + e];
+            pmh[2u + d] = (s0 + s1) + (s2 + s3);
+        }
+    }
+}
+
+template [[host_name("ch_qwen35_attn_sk_q8_0_256x4")]] kernel void
+ch_qwen35_attn_sk_q8_0_partial<256u, 4u>(CH_ATTN_SK_ARGS(uchar));
+template [[host_name("ch_qwen35_attn_sk_q8_0_128x2")]] kernel void
+ch_qwen35_attn_sk_q8_0_partial<128u, 2u>(CH_ATTN_SK_ARGS(uchar));
+template [[host_name("ch_qwen35_attn_sk_q8_0_128x4")]] kernel void
+ch_qwen35_attn_sk_q8_0_partial<128u, 4u>(CH_ATTN_SK_ARGS(uchar));
 
 #define CH_ATTN_SK_MERGE_ARGS                                                              \
     device const float *scratch [[buffer(0)]], device float *out [[buffer(1)]],             \
@@ -2161,6 +2577,56 @@ template [[host_name("ch_qwen35_kv_store_f16_chunk")]] kernel void
 ch_qwen35_kv_store_chunk<half>(CH_KV_CHUNK_ARGS(half));
 template [[host_name("ch_qwen35_kv_store_f32_chunk")]] kernel void
 ch_qwen35_kv_store_chunk<float>(CH_KV_CHUNK_ARGS(float));
+
+/* Quantize and store a chunk of K/V rows [n, kv_heads, head_dim] into Q8_0
+ * packed planes (34 bytes per 32 elements: [half d][int8_t qs[32]]).
+ * Dispatched with 1 SIMD group (32 threads) per (t, kv_head, block). */
+kernel void ch_qwen35_kv_store_q8_0_chunk(device const float *k_src [[buffer(0)]],
+                                          device const float *v_src [[buffer(1)]],
+                                          device uchar *k_cache [[buffer(2)]],
+                                          device uchar *v_cache [[buffer(3)]],
+                                          constant uint &pos0 [[buffer(4)]],
+                                          constant uint &cap [[buffer(5)]],
+                                          constant uint &head_dim [[buffer(6)]],
+                                          constant uint &kv_heads [[buffer(7)]],
+                                          constant uint &n [[buffer(8)]],
+                                          uint tg [[threadgroup_position_in_grid]],
+                                          uint lane [[thread_index_in_simdgroup]]) {
+    const uint blocks = head_dim / 32u;
+    const uint total_blocks = n * kv_heads * blocks;
+    if (tg >= total_blocks) {
+        return;
+    }
+    const uint b = tg % blocks;
+    const uint rem = tg / blocks;
+    const uint head = rem % kv_heads;
+    const uint t = rem / kv_heads;
+    const size_t src_idx =
+        ((size_t)t * (size_t)kv_heads + (size_t)head) * (size_t)head_dim + (size_t)b * 32u + lane;
+    const size_t dst_blk =
+        ((size_t)head * (size_t)cap + (size_t)pos0 + (size_t)t) * (size_t)blocks + (size_t)b;
+    const size_t dst_off = dst_blk * 34u;
+
+    const float kv = k_src[src_idx];
+    const float kamax = simd_max(fabs(kv));
+    const float kd = kamax / 127.0f;
+    const float kid = kd != 0.0f ? (1.0f / kd) : 0.0f;
+    const char kq = (char)clamp(rint(kv * kid), -127.0f, 127.0f);
+    if (lane == 0u) {
+        *(device half *)(k_cache + dst_off) = (half)kd;
+    }
+    k_cache[dst_off + 2u + lane] = (uchar)kq;
+
+    const float vv = v_src[src_idx];
+    const float vamax = simd_max(fabs(vv));
+    const float vd = vamax / 127.0f;
+    const float vid = vd != 0.0f ? (1.0f / vd) : 0.0f;
+    const char vq = (char)clamp(rint(vv * vid), -127.0f, 127.0f);
+    if (lane == 0u) {
+        *(device half *)(v_cache + dst_off) = (half)vd;
+    }
+    v_cache[dst_off + 2u + lane] = (uchar)vq;
+}
 
 /* ch_qwen35_gdn_chunk with the state column held in registers for the
  * whole chunk (read once, written once) instead of re-read from device

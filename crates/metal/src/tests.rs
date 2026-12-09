@@ -4644,3 +4644,351 @@ fn argmax_f32_off_selects_each_row_and_refuses_out_of_bounds() {
         err.message()
     );
 }
+
+#[test]
+fn q8_0_kv_store_and_attention_match_cpu_reference_across_all_paths() {
+    let Some(ctx) = metal_context() else {
+        return;
+    };
+    let dequant_q8_0_plane =
+        |raw: &[u8], kv_heads: usize, cap: usize, hd: usize, t: usize| -> Vec<f32> {
+            let blocks = hd / 32;
+            let row_bytes = blocks * 34;
+            let mut out = vec![0.0f32; kv_heads * hd];
+            for h in 0..kv_heads {
+                let base = (h * cap + t) * row_bytes;
+                for b in 0..blocks {
+                    let off = base + b * 34;
+                    let d_bits = u16::from_le_bytes([raw[off], raw[off + 1]]);
+                    let d = f16_bits_to_f32(d_bits);
+                    for l in 0..32 {
+                        let q = raw[off + 2 + l] as i8;
+                        out[h * hd + b * 32 + l] = d * (q as f32);
+                    }
+                }
+            }
+            out
+        };
+    let smooth_input = |n: usize, seed: u64| -> Vec<f32> {
+        let mut s = seed ^ 0x9e37_79b9_7f4a_7c15;
+        (0..n)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                ((s as u32) as f32 / (u32::MAX as f32)) * 4.0 - 2.0
+            })
+            .collect()
+    };
+    let cpu_attend = |q: &[f32],
+                      k_rows: &[Vec<f32>],
+                      v_rows: &[Vec<f32>],
+                      heads: usize,
+                      kv_heads: usize,
+                      hd: usize,
+                      pos: usize,
+                      window: usize|
+     -> Vec<f32> {
+        let group = heads / kv_heads;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let seq = pos + 1;
+        let start = if window > 0 && seq > window {
+            seq - window
+        } else {
+            0
+        };
+        let mut out = vec![0.0f32; heads * hd];
+        for h in 0..heads {
+            let kvh = h / group;
+            let qh = &q[h * hd..(h + 1) * hd];
+            let mut scores = Vec::with_capacity(seq - start);
+            let mut max_s = f32::NEG_INFINITY;
+            for k_row in k_rows.iter().take(seq).skip(start) {
+                let kr = &k_row[kvh * hd..(kvh + 1) * hd];
+                let s = qh.iter().zip(kr.iter()).map(|(a, b)| a * b).sum::<f32>() * scale;
+                max_s = max_s.max(s);
+                scores.push(s);
+            }
+            let exps: Vec<f32> = scores.iter().map(|&s| (s - max_s).exp()).collect();
+            let norm: f32 = exps.iter().sum();
+            let oh = &mut out[h * hd..(h + 1) * hd];
+            for (idx, t) in (start..seq).enumerate() {
+                let p = exps[idx] / norm;
+                let vr = &v_rows[t][kvh * hd..(kvh + 1) * hd];
+                for d in 0..hd {
+                    oh[d] += p * vr[d];
+                }
+            }
+        }
+        out
+    };
+
+    // Exercise generic (64x3), GQA/split-K 128x2, 128x4, and 256x4 (with window).
+    for (hd, kv_heads, group, window) in [
+        (64usize, 2usize, 3usize, 0usize),
+        (128, 2, 2, 0),
+        (128, 2, 4, 0),
+        (256, 1, 4, 5),
+    ] {
+        let heads = kv_heads * group;
+        let cap = 64usize;
+        let prefill_n = 7usize;
+        let total_t = prefill_n + 2;
+        let plane_bytes = kv_heads * cap * (hd / 32) * 34;
+
+        let mut q_all = Vec::new();
+        let mut k_all = Vec::new();
+        let mut v_all = Vec::new();
+        for t in 0..total_t {
+            q_all.push(smooth_input(heads * hd, 700 + (t as u64) * 3));
+            k_all.push(smooth_input(kv_heads * hd, 701 + (t as u64) * 3));
+            v_all.push(smooth_input(kv_heads * hd, 702 + (t as u64) * 3));
+        }
+
+        let k_cache = ctx.buffer(plane_bytes, true).unwrap();
+        let v_cache = ctx.buffer(plane_bytes, true).unwrap();
+        let prefill_q: Vec<f32> = q_all[..prefill_n].iter().flatten().copied().collect();
+        let prefill_k: Vec<f32> = k_all[..prefill_n].iter().flatten().copied().collect();
+        let prefill_v: Vec<f32> = v_all[..prefill_n].iter().flatten().copied().collect();
+        let qb = ctx.buffer(prefill_q.len() * 4, true).unwrap();
+        let kb = ctx.buffer(prefill_k.len() * 4, true).unwrap();
+        let vb = ctx.buffer(prefill_v.len() * 4, true).unwrap();
+        let ob = ctx.buffer(prefill_q.len() * 4, true).unwrap();
+        let scr_elems = (prefill_n * heads * cap).max(heads * 16 * (hd + 2));
+        let scratch = ctx.buffer(scr_elems * 4, true).unwrap();
+        qb.upload(0, &f32_bytes(&prefill_q)).unwrap();
+        kb.upload(0, &f32_bytes(&prefill_k)).unwrap();
+        vb.upload(0, &f32_bytes(&prefill_v)).unwrap();
+
+        // 1. Chunk prefill (hits GQA q8_0 on 128x2/128x4/256x4, generic on 64x3).
+        ctx.qwen35_kv_store_q8_0_chunk(
+            &kb,
+            &vb,
+            &k_cache,
+            &v_cache,
+            0,
+            cap as u32,
+            hd as u32,
+            kv_heads as u32,
+            prefill_n as u32,
+        )
+        .unwrap();
+        ctx.qwen35_attention_q8_0_chunk(
+            &qb,
+            &k_cache,
+            &v_cache,
+            &ob,
+            &scratch,
+            heads as u32,
+            0,
+            cap as u32,
+            hd as u32,
+            group as u32,
+            1.0 / (hd as f32).sqrt(),
+            prefill_n as u32,
+            window as u32,
+        )
+        .unwrap();
+        ctx.fence().unwrap();
+        let mut kc_raw = vec![0u8; plane_bytes];
+        let mut vc_raw = vec![0u8; plane_bytes];
+        k_cache.download(0, &mut kc_raw).unwrap();
+        v_cache.download(0, &mut vc_raw).unwrap();
+        let mut k_ref = Vec::new();
+        let mut v_ref = Vec::new();
+        for t in 0..prefill_n {
+            let kd = dequant_q8_0_plane(&kc_raw, kv_heads, cap, hd, t);
+            let vd = dequant_q8_0_plane(&vc_raw, kv_heads, cap, hd, t);
+            // Q8_0 quantization error must be <= 0.55 * (2.0 / 127) ~ 0.01.
+            for (orig, deq) in k_all[t].iter().zip(kd.iter()) {
+                assert!(
+                    (orig - deq).abs() < 0.012,
+                    "k q8_0 quant error: {orig} vs {deq}"
+                );
+            }
+            for (orig, deq) in v_all[t].iter().zip(vd.iter()) {
+                assert!(
+                    (orig - deq).abs() < 0.012,
+                    "v q8_0 quant error: {orig} vs {deq}"
+                );
+            }
+            k_ref.push(kd);
+            v_ref.push(vd);
+        }
+        let mut raw = vec![0u8; prefill_q.len() * 4];
+        ob.download(0, &mut raw).unwrap();
+        let got: Vec<f32> = raw
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        for t in 0..prefill_n {
+            let expected = cpu_attend(&q_all[t], &k_ref, &v_ref, heads, kv_heads, hd, t, window);
+            let slice = &got[t * heads * hd..(t + 1) * heads * hd];
+            let max_diff = slice
+                .iter()
+                .zip(expected.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff <= 1e-5,
+                "q8_0 prefill ({hd}x{group} win={window}) t={t}: max_diff={max_diff}"
+            );
+        }
+
+        // 2. Decode n=1 (hits split-K q8_0 on 128x2/128x4/256x4) AND offset API.
+        let t_dec = prefill_n;
+        let q1 = ctx.buffer(heads * hd * 4, true).unwrap();
+        let k1 = ctx.buffer(kv_heads * hd * 4, true).unwrap();
+        let v1 = ctx.buffer(kv_heads * hd * 4, true).unwrap();
+        let o1 = ctx.buffer(heads * hd * 4, true).unwrap();
+        q1.upload(0, &f32_bytes(&q_all[t_dec])).unwrap();
+        k1.upload(0, &f32_bytes(&k_all[t_dec])).unwrap();
+        v1.upload(0, &f32_bytes(&v_all[t_dec])).unwrap();
+        ctx.qwen35_kv_store_q8_0_chunk(
+            &k1,
+            &v1,
+            &k_cache,
+            &v_cache,
+            t_dec as u32,
+            cap as u32,
+            hd as u32,
+            kv_heads as u32,
+            1,
+        )
+        .unwrap();
+        ctx.qwen35_attention_q8_0_chunk(
+            &q1,
+            &k_cache,
+            &v_cache,
+            &o1,
+            &scratch,
+            heads as u32,
+            t_dec as u32,
+            cap as u32,
+            hd as u32,
+            group as u32,
+            1.0 / (hd as f32).sqrt(),
+            1,
+            window as u32,
+        )
+        .unwrap();
+        ctx.fence().unwrap();
+        k_cache.download(0, &mut kc_raw).unwrap();
+        v_cache.download(0, &mut vc_raw).unwrap();
+        k_ref.push(dequant_q8_0_plane(&kc_raw, kv_heads, cap, hd, t_dec));
+        v_ref.push(dequant_q8_0_plane(&vc_raw, kv_heads, cap, hd, t_dec));
+        let mut raw1 = vec![0u8; heads * hd * 4];
+        o1.download(0, &mut raw1).unwrap();
+        let got1: Vec<f32> = raw1
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let exp1 = cpu_attend(
+            &q_all[t_dec],
+            &k_ref,
+            &v_ref,
+            heads,
+            kv_heads,
+            hd,
+            t_dec,
+            window,
+        );
+        let diff1 = got1
+            .iter()
+            .zip(exp1.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff1 <= 1e-5,
+            "q8_0 decode ({hd}x{group} win={window}): max_diff={diff1}"
+        );
+
+        // 3. Offset batched-decode API with kv_fmt = 2 (q8_0).
+        let t_off = prefill_n + 1;
+        let q2_buf = ctx.buffer(2 * heads * hd * 4, true).unwrap();
+        let k2_buf = ctx.buffer(2 * kv_heads * hd * 4, true).unwrap();
+        let v2_buf = ctx.buffer(2 * kv_heads * hd * 4, true).unwrap();
+        let o2_buf = ctx.buffer(2 * heads * hd * 4, true).unwrap();
+        q2_buf
+            .upload(heads * hd * 4, &f32_bytes(&q_all[t_off]))
+            .unwrap();
+        k2_buf
+            .upload(kv_heads * hd * 4, &f32_bytes(&k_all[t_off]))
+            .unwrap();
+        v2_buf
+            .upload(kv_heads * hd * 4, &f32_bytes(&v_all[t_off]))
+            .unwrap();
+        ctx.qwen35_kv_store_off_fmt(
+            &k2_buf,
+            (kv_heads * hd) as u32,
+            &v2_buf,
+            (kv_heads * hd) as u32,
+            &k_cache,
+            &v_cache,
+            t_off as u32,
+            cap as u32,
+            hd as u32,
+            kv_heads as u32,
+            2,
+        )
+        .unwrap();
+        ctx.qwen35_attention_off_fmt(
+            &q2_buf,
+            (heads * hd) as u32,
+            &k_cache,
+            &v_cache,
+            &o2_buf,
+            (heads * hd) as u32,
+            &scratch,
+            heads as u32,
+            t_off as u32,
+            cap as u32,
+            hd as u32,
+            group as u32,
+            1.0 / (hd as f32).sqrt(),
+            window as u32,
+            2,
+        )
+        .unwrap();
+        ctx.fence().unwrap();
+        k_cache.download(0, &mut kc_raw).unwrap();
+        v_cache.download(0, &mut vc_raw).unwrap();
+        k_ref.push(dequant_q8_0_plane(&kc_raw, kv_heads, cap, hd, t_off));
+        v_ref.push(dequant_q8_0_plane(&vc_raw, kv_heads, cap, hd, t_off));
+        let mut raw2 = vec![0u8; heads * hd * 4];
+        o2_buf.download(heads * hd * 4, &mut raw2).unwrap();
+        let got2: Vec<f32> = raw2
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let exp2 = cpu_attend(
+            &q_all[t_off],
+            &k_ref,
+            &v_ref,
+            heads,
+            kv_heads,
+            hd,
+            t_off,
+            window,
+        );
+        let diff2 = got2
+            .iter()
+            .zip(exp2.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff2 <= 1e-5,
+            "q8_0 off ({hd}x{group} win={window}): max_diff={diff2}"
+        );
+    }
+
+    // Non-multiple-of-32 head_dim must fail closed with a typed error.
+    let k_bad = ctx.buffer(16 * 4, true).unwrap();
+    let v_bad = ctx.buffer(16 * 4, true).unwrap();
+    let kc_bad = ctx.buffer(64, true).unwrap();
+    let vc_bad = ctx.buffer(64, true).unwrap();
+    let err = ctx
+        .qwen35_kv_store_q8_0_chunk(&k_bad, &v_bad, &kc_bad, &vc_bad, 0, 4, 16, 1, 1)
+        .unwrap_err();
+    assert!(err.message().contains("multiple of 32"));
+}

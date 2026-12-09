@@ -375,16 +375,14 @@ impl InferenceBackend for ChineCore {
             .with_action("Select --kernels metal, or drop the metal-f16-act profile."));
         }
         let load_start = Instant::now();
-        let kv_precision = match opts.kv_precision.as_deref() {
-            None | Some("f32") => KvPrecision::F32,
-            Some("f16") => KvPrecision::F16,
-            Some(other) => {
+        if let Some(other) = opts.kv_precision.as_deref() {
+            if !matches!(other, "f32" | "f16" | "q8_0") {
                 return Err(ChineError::new(
                     ErrorCode::InvalidRequest,
-                    format!("unknown kv_precision {other:?}; use \"f32\" or \"f16\""),
-                ))
+                    format!("unknown kv_precision {other:?}; use \"f32\", \"f16\", or \"q8_0\""),
+                ));
             }
-        };
+        }
 
         // ---- identity verification before anything executes ----
         let path = std::path::Path::new(&artifact.path);
@@ -533,7 +531,6 @@ impl InferenceBackend for ChineCore {
                 artifact,
                 &opts,
                 &cfg,
-                kv_precision,
                 &insp,
                 &artifact_file,
                 EngineLoadContext {
@@ -544,6 +541,23 @@ impl InferenceBackend for ChineCore {
                 },
             );
         }
+        let kv_precision = match opts.kv_precision.as_deref() {
+            None | Some("f32") => KvPrecision::F32,
+            Some("f16") => KvPrecision::F16,
+            Some("q8_0") => {
+                return Err(ChineError::new(
+                    ErrorCode::UnsupportedArchitecture,
+                    "q8_0 KV cache is implemented on the Metal path; CPU execution never substitutes a different KV representation",
+                )
+                .with_action("Select --kernels metal for --kv-precision q8_0, or use f16/f32 on CPU."))
+            }
+            Some(other) => {
+                return Err(ChineError::new(
+                    ErrorCode::InvalidRequest,
+                    format!("unknown kv_precision {other:?}; use \"f32\", \"f16\", or \"q8_0\""),
+                ))
+            }
+        };
         let kv_bound = KvState::bytes_for(&cfg, plan.context.total_context);
         if kv_bound > KvState::MAX_KV_BYTES {
             return Err(ChineError::new(
@@ -714,7 +728,7 @@ impl InferenceBackend for ChineCore {
             let spec = SessionSpec {
                 tokenizer: &hybrid.tokenizer,
                 eos_token_id: hybrid.eos_token_id,
-                prefill_batch: engine_metal::PREFILL_BATCH,
+                prefill_batch: hybrid.model.prefill_batch(),
                 start,
                 per_token_delay: self.per_token_delay,
             };
@@ -1517,7 +1531,7 @@ fn run_batch_session(
                 cancelled_during_prefill = true;
                 break;
             }
-            let take = engine_metal::PREFILL_BATCH.min(prompt.len() - pos);
+            let take = model.prefill_batch().min(prompt.len() - pos);
             let last = pos + take == prompt.len();
             let chunk = &prompt[pos..pos + take];
             if last && greedy {
@@ -2025,22 +2039,23 @@ impl ChineCore {
                 "weight-cache and block options apply to CPU weight streaming; the qwen35 Metal path keeps weights resident",
             ));
         }
-        match opts.kv_precision.as_deref() {
-            None | Some("f16") => {}
+        let kv = match opts.kv_precision.as_deref() {
+            None | Some("f16") => KvCache::F16,
+            Some("q8_0") => KvCache::Q8_0,
             Some("f32") => {
                 return Err(ChineError::new(
                     ErrorCode::UnsupportedArchitecture,
-                    "the qwen35 GPU KV cache stores packed f16 only; f32 KV is not implemented on this path and is never substituted",
+                    "the qwen35 GPU KV cache stores packed f16 or q8_0; f32 KV is not implemented on this path and is never substituted",
                 )
-                .with_action("Use the default (f16) KV precision for qwen35."))
+                .with_action("Use f16 (default) or q8_0 KV precision for qwen35."))
             }
             Some(other) => {
                 return Err(ChineError::new(
                     ErrorCode::InvalidRequest,
-                    format!("unknown kv_precision {other:?}; use \"f32\" or \"f16\""),
+                    format!("unknown kv_precision {other:?}; use \"f32\", \"f16\", or \"q8_0\""),
                 ))
             }
-        }
+        };
 
         // The tensor source reads through the verified handle.
         // Reuses the identity-checked inspection (hashes vs the record, full
@@ -2055,7 +2070,7 @@ impl ChineCore {
             insp,
             graph,
             &source,
-            KvCache::F16,
+            kv,
             prefix_cache,
             opts.speculative.unwrap_or(false),
             opts.speculative_lookup.unwrap_or(false),
@@ -2077,7 +2092,6 @@ impl ChineCore {
         artifact: &ArtifactRef,
         opts: &ChineCoreOptions,
         cfg: &model::Qwen3Config,
-        kv_precision: KvPrecision,
         insp: &chine_manifest::gguf::GgufInspection,
         artifact_file: &std::fs::File,
         ctx: EngineLoadContext,
@@ -2087,9 +2101,16 @@ impl ChineCore {
         names.resolve(insp)?;
         let graph = crate::engine::adapters::qwen3(cfg, &names, insp)?;
         let source = crate::engine::GgufWeights::with_inspection(artifact_file, insp)?;
-        let kv = match kv_precision {
-            KvPrecision::F32 => KvCache::F32,
-            KvPrecision::F16 => KvCache::F16,
+        let kv = match opts.kv_precision.as_deref() {
+            None | Some("f32") => KvCache::F32,
+            Some("f16") => KvCache::F16,
+            Some("q8_0") => KvCache::Q8_0,
+            Some(other) => {
+                return Err(ChineError::new(
+                    ErrorCode::InvalidRequest,
+                    format!("unknown kv_precision {other:?}; use \"f32\", \"f16\", or \"q8_0\""),
+                ))
+            }
         };
         let decode_slots = opts.decode_slots.unwrap_or(1);
         let prefix_cache = opts.prefix_cache.unwrap_or(decode_slots <= 1);
@@ -2134,10 +2155,11 @@ impl ChineCore {
         let kv = match opts.kv_precision.as_deref() {
             None | Some("f16") => KvCache::F16,
             Some("f32") => KvCache::F32,
+            Some("q8_0") => KvCache::Q8_0,
             Some(other) => {
                 return Err(ChineError::new(
                     ErrorCode::InvalidRequest,
-                    format!("unknown kv_precision {other:?}; use \"f32\" or \"f16\""),
+                    format!("unknown kv_precision {other:?}; use \"f32\", \"f16\", or \"q8_0\""),
                 ))
             }
         };
@@ -2278,13 +2300,14 @@ impl ChineCore {
         let kv_note = match kv {
             KvCache::F16 => "kv f16 packed",
             KvCache::F32 => "kv f32",
+            KvCache::Q8_0 => "kv q8_0 packed",
         };
         let mut note = format!(
             "chinecore (experimental, uncertified): unified engine (ADR-011), graph {} with {} layers, vocab {}, kernels metal [oracle-f32], {kv_note}, batched prefill x{}; real weights from {} ({} payload), GPU ledger {} = weights {} + state {} + scratch {}",
             model.graph().architecture,
             model.graph().layers.len(),
             model.graph().vocab,
-            engine_metal::PREFILL_BATCH,
+            model.prefill_batch(),
             artifact.path,
             Bytes(ctx.payload),
             Bytes(alloc.total()),
@@ -2400,7 +2423,7 @@ impl ChineCore {
             retained_state_bytes: Some(hybrid.alloc.state),
             trims_applied: Some(hybrid.counters.trims_applied.load(Ordering::Relaxed)),
             gpu_allocated_bytes: Some(hybrid.model.allocated_bytes()),
-            prefill_batch: Some(engine_metal::PREFILL_BATCH as u32),
+            prefill_batch: Some(hybrid.model.prefill_batch() as u32),
             kernel_impl: Some(ResolvedKernels::Metal.as_str().to_string()),
             numerical_profile: Some(hybrid.numerical_profile.to_string()),
             profile: Some(serde_json::json!({

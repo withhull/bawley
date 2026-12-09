@@ -156,6 +156,10 @@ enum Cmd {
         /// token-identical to plain decoding.
         #[arg(long)]
         speculative_lookup: bool,
+        /// Declared KV cache precision (f16, f32, or q8_0 on Metal; ADR-014
+        /// item 4). q8_0 cuts KV memory by ~47% for long contexts (16K–64K).
+        #[arg(long)]
+        kv_precision: Option<String>,
     },
 
     /// Serve the local API on loopback.
@@ -221,6 +225,10 @@ enum Cmd {
         /// Default context length for served requests.
         #[arg(long, default_value_t = 2048)]
         context: u64,
+        /// Declared KV cache precision (f16, f32, or q8_0 on Metal; ADR-014
+        /// item 4). q8_0 cuts KV memory by ~47% for long contexts (16K–64K).
+        #[arg(long)]
+        kv_precision: Option<String>,
     },
 
     /// Verify equivalence: identical token IDs through resident and

@@ -9,7 +9,7 @@ use chine_manifest::plan::{PlanBudget, PlanContext};
 use chine_manifest::records::{ReservationBreakdown, ReserveClass, TensorStats};
 use chine_manifest::units::{Bytes, GIB};
 
-use crate::kv::estimate_kv_bytes;
+use crate::kv::{estimate_kv_bytes_layout, KvStorageLayout};
 use crate::PlannerPolicy;
 
 /// Hardware-adaptive default process budget (ADR-006): a quarter of unified
@@ -158,10 +158,10 @@ pub fn make_plan_budget(
 /// attention KV and recurrent state — one per batch member; the prefix
 /// snapshot stays single-session (1), and `slots == 1` prices exactly the
 /// single-session engine.
-pub fn kv_bytes_for(
+pub fn kv_bytes_for_layout(
     geometry: Option<&chine_manifest::records::ModelGeometry>,
     context: &PlanContext,
-    bytes_per_element: u32,
+    layout: KvStorageLayout,
     decode_slots: u32,
 ) -> Option<u64> {
     let g = geometry?;
@@ -177,7 +177,7 @@ pub fn kv_bytes_for(
         key_length: g.key_length,
         value_length: g.value_length,
     };
-    let attention = estimate_kv_bytes(&kv_geometry, context.total_context, bytes_per_element)?;
+    let attention = estimate_kv_bytes_layout(&kv_geometry, context.total_context, layout)?;
     let live_state = g.state_bytes.unwrap_or(0).checked_mul(slots)?;
     // The single-session prefix snapshot is reserved once regardless of
     // slot count (the batch build refuses prefix reuse anyway).
@@ -187,6 +187,20 @@ pub fn kv_bytes_for(
         .checked_mul(slots)?
         .checked_add(live_state)?
         .checked_add(snapshot)
+}
+
+pub fn kv_bytes_for(
+    geometry: Option<&chine_manifest::records::ModelGeometry>,
+    context: &PlanContext,
+    bytes_per_element: u32,
+    decode_slots: u32,
+) -> Option<u64> {
+    kv_bytes_for_layout(
+        geometry,
+        context,
+        KvStorageLayout::from_bytes_per_element(bytes_per_element),
+        decode_slots,
+    )
 }
 
 #[cfg(test)]

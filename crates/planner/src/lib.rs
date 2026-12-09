@@ -16,6 +16,7 @@ pub mod kernel_registry;
 pub mod kv;
 pub mod plan;
 
+pub use kv::KvStorageLayout;
 pub use plan::{build_plan, PlanRequest};
 
 /// Documented deterministic assumptions behind every estimate. Changing a

@@ -71,6 +71,7 @@ pub fn dispatch(cmd: &Cmd, json: bool, data_dir: Option<&Path>) -> Result<ExitCo
             storage,
             speculative,
             speculative_lookup,
+            kv_precision,
         } => run(
             model,
             prompt.clone(),
@@ -85,6 +86,7 @@ pub fn dispatch(cmd: &Cmd, json: bool, data_dir: Option<&Path>) -> Result<ExitCo
             storage.as_deref(),
             *speculative,
             *speculative_lookup,
+            kv_precision.as_deref(),
             json,
             data_dir,
         ),
@@ -104,6 +106,7 @@ pub fn dispatch(cmd: &Cmd, json: bool, data_dir: Option<&Path>) -> Result<ExitCo
             decode_slots,
             memory_budget,
             context,
+            kv_precision,
         } => serve(
             *port,
             *allow_test_engine,
@@ -120,6 +123,7 @@ pub fn dispatch(cmd: &Cmd, json: bool, data_dir: Option<&Path>) -> Result<ExitCo
             *decode_slots,
             memory_budget.as_deref(),
             *context,
+            kv_precision.as_deref(),
             json,
             data_dir,
         ),
@@ -887,22 +891,28 @@ fn run(
     storage: Option<&str>,
     speculative: bool,
     speculative_lookup: bool,
+    kv_precision: Option<&str>,
     json: bool,
     data_dir: Option<&Path>,
 ) -> Result<ExitCode> {
-    let runtime = open_runtime_with_options(
-        data_dir,
+    let mut execution = execution_options(
         engine,
-        allow_test_engine,
-        execution_options(
-            engine,
-            gpu_layers,
-            kernels,
-            storage,
-            speculative,
-            speculative_lookup,
-        )?,
+        gpu_layers,
+        kernels,
+        storage,
+        speculative,
+        speculative_lookup,
     )?;
+    if let Some(kv) = kv_precision {
+        if !matches!(kv, "f32" | "f16" | "q8_0") {
+            return Err(ChineError::new(
+                ErrorCode::InvalidRequest,
+                format!("unknown --kv-precision {kv:?}; use f32, f16, or q8_0"),
+            ));
+        }
+        execution.kv_precision = Some(kv.to_string());
+    }
+    let runtime = open_runtime_with_options(data_dir, engine, allow_test_engine, execution)?;
     let budget = resolve_budget(&runtime, memory_budget)?;
     let (artifact, adapter) = runtime.resolve_artifact(model)?;
     let plan = runtime.plan_for(&artifact, &adapter, budget, context, max_output)?;
@@ -1132,6 +1142,7 @@ fn serve(
     decode_slots: u32,
     memory_budget: Option<&str>,
     context: u64,
+    kv_precision: Option<&str>,
     json: bool,
     data_dir: Option<&Path>,
 ) -> Result<ExitCode> {
@@ -1146,6 +1157,15 @@ fn serve(
     )?;
     if decode_slots > 1 {
         execution.decode_slots = Some(decode_slots);
+    }
+    if let Some(kv) = kv_precision {
+        if !matches!(kv, "f32" | "f16" | "q8_0") {
+            return Err(ChineError::new(
+                ErrorCode::InvalidRequest,
+                format!("unknown --kv-precision {kv:?}; use f32, f16, or q8_0"),
+            ));
+        }
+        execution.kv_precision = Some(kv.to_string());
     }
     let default_budget = match memory_budget {
         Some(raw) => Some(Bytes::parse(raw)?),
@@ -1275,10 +1295,10 @@ fn bench(
         speculative_lookup,
     )?;
     if let Some(kv) = kv_precision {
-        if !matches!(kv, "f32" | "f16") {
+        if !matches!(kv, "f32" | "f16" | "q8_0") {
             return Err(ChineError::new(
                 ErrorCode::InvalidRequest,
-                format!("unknown --kv-precision {kv:?}; use f32 or f16"),
+                format!("unknown --kv-precision {kv:?}; use f32, f16, or q8_0"),
             ));
         }
         execution.kv_precision = Some(kv.to_string());

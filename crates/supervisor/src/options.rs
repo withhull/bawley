@@ -240,6 +240,42 @@ impl ExecutionOptions {
         }
     }
 
+    /// Exact KV storage layout (`block_bytes` per `block_elems`) in the
+    /// engine's *actual* representation (ADR-014 item 4):
+    ///
+    /// - ChineCore Metal with `q8_0` => 34 B per 32 elements (46.875% smaller
+    ///   than f16); with `f16` => 2 B/elem; with `f32` => 4 B/elem;
+    /// - ChineCore CPU dense keeps f32 (4 B/elem);
+    /// - ChineCore hybrid (qwen35) defaults to packed f16 (2 B/elem);
+    /// - llama.cpp honors its cache type (f16 default);
+    /// - reference-test uses the declared fallback.
+    pub fn kv_storage_layout(
+        &self,
+        kind: EngineKind,
+        hybrid_linear_attention: bool,
+        fallback: u32,
+    ) -> chine_planner::KvStorageLayout {
+        use chine_planner::KvStorageLayout;
+        match kind {
+            EngineKind::ChineCore => {
+                let metal = matches!(self.kernels, Some(KernelSelection::Metal));
+                match self.kv_precision.as_deref() {
+                    Some("q8_0") if metal => KvStorageLayout::Q8_0,
+                    Some("f16") if metal || hybrid_linear_attention => KvStorageLayout::F16,
+                    Some("f32") => KvStorageLayout::F32,
+                    None if hybrid_linear_attention => KvStorageLayout::F16,
+                    _ => KvStorageLayout::F32,
+                }
+            }
+            EngineKind::LlamaCpp => match self.kv_precision.as_deref() {
+                Some("f32") => KvStorageLayout::F32,
+                Some("q8_0") => KvStorageLayout::Q8_0,
+                _ => KvStorageLayout::F16,
+            },
+            EngineKind::ReferenceTest => KvStorageLayout::from_bytes_per_element(fallback),
+        }
+    }
+
     /// Bytes per KV element in the engine's *actual* storage representation.
     /// This is the number the planner must price; a nominal precision is
     /// never used. The width is resolved by backend AND model family:
@@ -507,6 +543,20 @@ mod kv_width_tests {
         assert_eq!(
             llama.kv_bytes_per_element(EngineKind::ReferenceTest, true, 3),
             3
+        );
+
+        let metal_q8 = ExecutionOptions {
+            kernels: Some(KernelSelection::Metal),
+            kv_precision: Some("q8_0".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            metal_q8.kv_storage_layout(EngineKind::ChineCore, false, 2),
+            chine_planner::KvStorageLayout::Q8_0
+        );
+        assert_eq!(
+            metal_q8.kv_storage_layout(EngineKind::ChineCore, true, 2),
+            chine_planner::KvStorageLayout::Q8_0
         );
     }
 }

@@ -86,6 +86,14 @@ struct ch_metal_ctx {
     id<MTLComputePipelineState> pso_q35_attention_gqa_f32_128x4;
     id<MTLComputePipelineState> pso_q35_attention_chunk_f32;
     id<MTLComputePipelineState> pso_q35_kv_store_chunk_f32;
+    id<MTLComputePipelineState> pso_q35_kv_store_chunk_q8_0;
+    id<MTLComputePipelineState> pso_q35_attention_chunk_q8_0;
+    id<MTLComputePipelineState> pso_q35_attn_sk_q8_0_256x4;
+    id<MTLComputePipelineState> pso_q35_attn_sk_q8_0_128x2;
+    id<MTLComputePipelineState> pso_q35_attn_sk_q8_0_128x4;
+    id<MTLComputePipelineState> pso_q35_attention_gqa_q8_0_256x4;
+    id<MTLComputePipelineState> pso_q35_attention_gqa_q8_0_128x2;
+    id<MTLComputePipelineState> pso_q35_attention_gqa_q8_0_128x4;
     id<MTLComputePipelineState> pso_f16row_indirect;
     id<MTLComputePipelineState> pso_f16f32;
     id<MTLComputePipelineState> pso_f32f16;
@@ -529,6 +537,22 @@ ch_metal_ctx *ch_metal_create(const char *msl_source, char *err, size_t err_cap)
             ch_pipeline(ctx, @"ch_qwen35_attention_f32_chunk", &error);
         ctx->pso_q35_kv_store_chunk_f32 =
             ch_pipeline(ctx, @"ch_qwen35_kv_store_f32_chunk", &error);
+        ctx->pso_q35_kv_store_chunk_q8_0 =
+            ch_pipeline(ctx, @"ch_qwen35_kv_store_q8_0_chunk", &error);
+        ctx->pso_q35_attention_chunk_q8_0 =
+            ch_pipeline(ctx, @"ch_qwen35_attention_q8_0_chunk", &error);
+        ctx->pso_q35_attn_sk_q8_0_256x4 =
+            ch_pipeline(ctx, @"ch_qwen35_attn_sk_q8_0_256x4", &error);
+        ctx->pso_q35_attn_sk_q8_0_128x2 =
+            ch_pipeline(ctx, @"ch_qwen35_attn_sk_q8_0_128x2", &error);
+        ctx->pso_q35_attn_sk_q8_0_128x4 =
+            ch_pipeline(ctx, @"ch_qwen35_attn_sk_q8_0_128x4", &error);
+        ctx->pso_q35_attention_gqa_q8_0_256x4 =
+            ch_pipeline(ctx, @"ch_qwen35_attention_gqa_q8_0_256x4", &error);
+        ctx->pso_q35_attention_gqa_q8_0_128x2 =
+            ch_pipeline(ctx, @"ch_qwen35_attention_gqa_q8_0_128x2", &error);
+        ctx->pso_q35_attention_gqa_q8_0_128x4 =
+            ch_pipeline(ctx, @"ch_qwen35_attention_gqa_q8_0_128x4", &error);
         ctx->pso_f16row_indirect = ch_pipeline(ctx, @"ch_f16_row_indirect_f32", &error);
         ctx->pso_f16f32 = ch_pipeline(ctx, @"ch_cast_f16_f32", &error);
         ctx->pso_f32f16 = ch_pipeline(ctx, @"ch_cast_f32_f16", &error);
@@ -613,6 +637,12 @@ ch_metal_ctx *ch_metal_create(const char *msl_source, char *err, size_t err_cap)
             ctx->pso_q35_attention_gqa_f32_128x2 == nil ||
             ctx->pso_q35_attention_gqa_f32_128x4 == nil ||
             ctx->pso_q35_attention_chunk_f32 == nil || ctx->pso_q35_kv_store_chunk_f32 == nil ||
+            ctx->pso_q35_kv_store_chunk_q8_0 == nil || ctx->pso_q35_attention_chunk_q8_0 == nil ||
+            ctx->pso_q35_attn_sk_q8_0_256x4 == nil || ctx->pso_q35_attn_sk_q8_0_128x2 == nil ||
+            ctx->pso_q35_attn_sk_q8_0_128x4 == nil ||
+            ctx->pso_q35_attention_gqa_q8_0_256x4 == nil ||
+            ctx->pso_q35_attention_gqa_q8_0_128x2 == nil ||
+            ctx->pso_q35_attention_gqa_q8_0_128x4 == nil ||
             ctx->pso_f16f32 == nil ||
             ctx->pso_f32f16 == nil || ctx->pso_q8gemv == nil || ctx->pso_q4gemv == nil || ctx->pso_q4gemv_one == nil || ctx->pso_q41gemv == nil || ctx->pso_f16gemv == nil || ctx->pso_f32gemv == nil || ctx->pso_f32gemm == nil || ctx->pso_f32gemm_mma == nil || ctx->pso_f32gemm_mma_f16op == nil ||
             ctx->pso_q8row == nil || ctx->pso_q4row == nil || ctx->pso_q41row == nil || ctx->pso_rmsnorm == nil || ctx->pso_norm_add == nil ||
@@ -3397,25 +3427,43 @@ int ch_metal_qwen35_rope_partial_chunk(ch_metal_ctx *ctx, ch_metal_buffer *q, ch
                             MTLSizeMake(128, 1, 1), err, err_cap, "qwen35_rope_partial_chunk");
 }
 
-/* KV store of a chunk into a packed f16 (f32_cache 0) or f32 (1) cache. */
+/* Byte size of one KV plane for kv_fmt: 0 = f16, 1 = f32, 2 = q8_0. */
+static inline size_t ch_kv_plane_bytes(uint32_t kv_heads, uint32_t cap, uint32_t head_dim,
+                                       int kv_fmt) {
+    if (kv_fmt == 2) {
+        return (size_t)kv_heads * (size_t)cap * (size_t)(head_dim / 32u) * 34u;
+    }
+    return (size_t)kv_heads * (size_t)cap * (size_t)head_dim * (kv_fmt == 1 ? 4u : 2u);
+}
+
+/* KV store of a chunk into a packed f16 (kv_fmt 0), f32 (1), or q8_0 (2) cache. */
 static int ch_kv_store_chunk(ch_metal_ctx *ctx, ch_metal_buffer *k_src, ch_metal_buffer *v_src,
                              ch_metal_buffer *k_cache, ch_metal_buffer *v_cache, uint32_t pos0,
                              uint32_t cap, uint32_t head_dim, uint32_t kv_heads, uint32_t n,
-                             int f32_cache, char *err, size_t err_cap, const char *what) {
+                             int kv_fmt, char *err, size_t err_cap, const char *what) {
     if (n == 0 || head_dim == 0 || kv_heads == 0 || (uint64_t)pos0 + n > cap) {
         return ch_fail(err, err_cap, CH_METAL_ERR_BOUNDS,
                        [NSString stringWithFormat:@"%s: positions beyond the cache capacity", what]);
     }
+    if (kv_fmt == 2 && (head_dim % 32u) != 0u) {
+        return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED,
+                       [NSString stringWithFormat:@"%s: q8_0 KV requires head_dim multiple of 32", what]);
+    }
     size_t rows = (size_t)n * kv_heads * head_dim * 4u;
-    size_t plane = (size_t)kv_heads * cap * head_dim * (f32_cache ? 4u : 2u);
+    size_t plane = ch_kv_plane_bytes(kv_heads, cap, head_dim, kv_fmt);
     ch_arg_buffer bufs[4] = {
         {k_src, rows, "kv_chunk.k", 0}, {v_src, rows, "kv_chunk.v", 0},
         {k_cache, plane, "kv_chunk.k_cache", 0}, {v_cache, plane, "kv_chunk.v_cache", 0},
     };
     uint32_t consts[5] = {pos0, cap, head_dim, kv_heads, n};
+    if (kv_fmt == 2) {
+        return ch_dispatch_args(ctx, ctx->pso_q35_kv_store_chunk_q8_0, bufs, 4, consts, 5,
+                                MTLSizeMake((NSUInteger)n * kv_heads * head_dim, 1, 1),
+                                MTLSizeMake(32, 1, 1), err, err_cap, what);
+    }
     return ch_dispatch_args(ctx,
-                            f32_cache ? ctx->pso_q35_kv_store_chunk_f32
-                                      : ctx->pso_q35_kv_store_chunk,
+                            kv_fmt == 1 ? ctx->pso_q35_kv_store_chunk_f32
+                                        : ctx->pso_q35_kv_store_chunk,
                             bufs, 4, consts, 5,
                             MTLSizeMake((NSUInteger)n * kv_heads * head_dim, 1, 1),
                             MTLSizeMake(128, 1, 1), err, err_cap, what);
@@ -3439,13 +3487,34 @@ int ch_metal_qwen35_kv_store_f32_chunk(ch_metal_ctx *ctx, ch_metal_buffer *k_src
                              n, 1, err, err_cap, "qwen35_kv_store_f32_chunk");
 }
 
+int ch_metal_qwen35_kv_store_q8_0_chunk(ch_metal_ctx *ctx, ch_metal_buffer *k_src,
+                                        ch_metal_buffer *v_src, ch_metal_buffer *k_cache,
+                                        ch_metal_buffer *v_cache, uint32_t pos0, uint32_t cap,
+                                        uint32_t head_dim, uint32_t kv_heads, uint32_t n, char *err,
+                                        size_t err_cap) {
+    return ch_kv_store_chunk(ctx, k_src, v_src, k_cache, v_cache, pos0, cap, head_dim, kv_heads,
+                             n, 2, err, err_cap, "qwen35_kv_store_q8_0_chunk");
+}
+
 /* The grouped attention instance for this geometry and cache type, or
  * nil (the generic chunk kernel then runs). */
 #define CH_ATTN_SK_SLICES 16u
 
 static id<MTLComputePipelineState> ch_attn_sk_partial_pso(ch_metal_ctx *ctx, uint32_t head_dim,
-                                                          uint32_t group, int f32_cache) {
-    if (f32_cache) {
+                                                          uint32_t group, int kv_fmt) {
+    if (kv_fmt == 2) {
+        if (head_dim == 256u && group == 4u) {
+            return ctx->pso_q35_attn_sk_q8_0_256x4;
+        }
+        if (head_dim == 128u && group == 2u) {
+            return ctx->pso_q35_attn_sk_q8_0_128x2;
+        }
+        if (head_dim == 128u && group == 4u) {
+            return ctx->pso_q35_attn_sk_q8_0_128x4;
+        }
+        return nil;
+    }
+    if (kv_fmt == 1) {
         if (head_dim == 16u && group == 2u) {
             return ctx->pso_q35_attn_sk_f32_16x2;
         }
@@ -3473,8 +3542,20 @@ static id<MTLComputePipelineState> ch_attn_sk_partial_pso(ch_metal_ctx *ctx, uin
 }
 
 static id<MTLComputePipelineState> ch_attention_gqa_pso(ch_metal_ctx *ctx, uint32_t head_dim,
-                                                       uint32_t group, int f32_cache) {
-    if (f32_cache) {
+                                                       uint32_t group, int kv_fmt) {
+    if (kv_fmt == 2) {
+        if (head_dim == 256u && group == 4u) {
+            return ctx->pso_q35_attention_gqa_q8_0_256x4;
+        }
+        if (head_dim == 128u && group == 2u) {
+            return ctx->pso_q35_attention_gqa_q8_0_128x2;
+        }
+        if (head_dim == 128u && group == 4u) {
+            return ctx->pso_q35_attention_gqa_q8_0_128x4;
+        }
+        return nil;
+    }
+    if (kv_fmt == 1) {
         if (head_dim == 16u && group == 2u) {
             return ctx->pso_q35_attention_gqa_f32_16x2;
         }
@@ -3501,6 +3582,13 @@ static id<MTLComputePipelineState> ch_attention_gqa_pso(ch_metal_ctx *ctx, uint3
     return nil;
 }
 
+static id<MTLComputePipelineState> ch_attention_generic_pso(ch_metal_ctx *ctx, int kv_fmt) {
+    if (kv_fmt == 2) {
+        return ctx->pso_q35_attention_chunk_q8_0;
+    }
+    return kv_fmt == 1 ? ctx->pso_q35_attention_chunk_f32 : ctx->pso_q35_attention_chunk;
+}
+
 static id<MTLComputePipelineState> ch_attn_sk_merge_pso(ch_metal_ctx *ctx, uint32_t head_dim,
                                                        uint32_t group) {
     if (head_dim == 256u && group == 4u) {
@@ -3518,21 +3606,25 @@ static id<MTLComputePipelineState> ch_attn_sk_merge_pso(ch_metal_ctx *ctx, uint3
     return nil;
 }
 
-/* Chunk attention over a packed f16 (f32_cache 0) or f32 (1) cache. */
+/* Chunk attention over a packed f16 (kv_fmt 0), f32 (1), or q8_0 (2) cache. */
 static int ch_attention_chunk(ch_metal_ctx *ctx, ch_metal_buffer *q, ch_metal_buffer *k_cache,
                               ch_metal_buffer *v_cache, ch_metal_buffer *out,
                               ch_metal_buffer *scratch, uint32_t heads, uint32_t pos0,
                               uint32_t cap, uint32_t head_dim, uint32_t group, float scale,
-                              uint32_t n, uint32_t window, int f32_cache, char *err,
+                              uint32_t n, uint32_t window, int kv_fmt, char *err,
                               size_t err_cap, const char *what) {
     if (n == 0 || heads == 0 || head_dim == 0 || group == 0 || (heads % group) != 0u ||
         (uint64_t)pos0 + n > cap) {
         return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED,
                        [NSString stringWithFormat:@"%s: invalid geometry or positions", what]);
     }
+    if (kv_fmt == 2 && (head_dim % 32u) != 0u) {
+        return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED,
+                       [NSString stringWithFormat:@"%s: q8_0 KV requires head_dim multiple of 32", what]);
+    }
     uint32_t kv_heads = heads / group;
     size_t rows = (size_t)n * heads * head_dim * 4u;
-    size_t plane = (size_t)kv_heads * cap * head_dim * (f32_cache ? 4u : 2u);
+    size_t plane = ch_kv_plane_bytes(kv_heads, cap, head_dim, kv_fmt);
     ch_arg_buffer bufs[5] = {
         {q, rows, "attn_chunk.q", 0}, {k_cache, plane, "attn_chunk.k_cache", 0},
         {v_cache, plane, "attn_chunk.v_cache", 0}, {out, rows, "attn_chunk.out", 0},
@@ -3552,7 +3644,7 @@ static int ch_attention_chunk(ch_metal_ctx *ctx, ch_metal_buffer *q, ch_metal_bu
      * then the merge folds them. The kernels derive each row's slice
      * count from its absolute position, so a position's reduction order
      * is identical in chunked prefill and per-token decode. */
-    id<MTLComputePipelineState> part = ch_attn_sk_partial_pso(ctx, head_dim, group, f32_cache);
+    id<MTLComputePipelineState> part = ch_attn_sk_partial_pso(ctx, head_dim, group, kv_fmt);
     id<MTLComputePipelineState> merge = ch_attn_sk_merge_pso(ctx, head_dim, group);
     if (part != nil && merge != nil && n == 1u) {
         size_t partial_need = (size_t)n * heads * CH_ATTN_SK_SLICES * ((size_t)head_dim + 2u) * 4u;
@@ -3599,24 +3691,15 @@ static int ch_attention_chunk(ch_metal_ctx *ctx, ch_metal_buffer *q, ch_metal_bu
             return ch_frame_commit(ctx, &f, err, err_cap, what);
         }
     }
-    /* Prefill (n > 1): one threadgroup per (KV head, row) - the split-K
-     * partials round trip costs ~4x a chunk call at full slices, so the
-     * chunked path keeps this kernel (llama.cpp makes the same split:
-     * flash-decode partials for single rows, one-group-per-row for
-     * chunks). The two reduction orders differ, so cross-mode logits are
-     * drift-registered (the metal-f16-act precedent); the decode path
-     * itself is CPU-reference-qualified at 1e-6. */
-    id<MTLComputePipelineState> gqa = ch_attention_gqa_pso(ctx, head_dim, group, f32_cache);
+    id<MTLComputePipelineState> gqa = ch_attention_gqa_pso(ctx, head_dim, group, kv_fmt);
     if (gqa != nil) {
         return ch_dispatch_args(ctx, gqa, bufs, 5, consts, 7,
                                 MTLSizeMake((NSUInteger)kv_heads * 128u, n, 1),
                                 MTLSizeMake(128, 1, 1), err, err_cap, what);
     }
-    return ch_dispatch_args(ctx,
-                            f32_cache ? ctx->pso_q35_attention_chunk_f32
-                                      : ctx->pso_q35_attention_chunk,
-                            bufs, 5, consts, 7, MTLSizeMake((NSUInteger)heads * 128u, n, 1),
-                            MTLSizeMake(128, 1, 1), err, err_cap, what);
+    return ch_dispatch_args(ctx, ch_attention_generic_pso(ctx, kv_fmt), bufs, 5, consts, 7,
+                            MTLSizeMake((NSUInteger)heads * 128u, n, 1), MTLSizeMake(128, 1, 1),
+                            err, err_cap, what);
 }
 
 int ch_metal_qwen35_attention_f16_chunk(ch_metal_ctx *ctx, ch_metal_buffer *q,
@@ -3639,6 +3722,17 @@ int ch_metal_qwen35_attention_f32_chunk(ch_metal_ctx *ctx, ch_metal_buffer *q,
     return ch_attention_chunk(ctx, q, k_cache, v_cache, out, scratch, heads, pos0, cap,
                               head_dim, group, scale, n, window, 1, err, err_cap,
                               "qwen35_attention_f32_chunk");
+}
+
+int ch_metal_qwen35_attention_q8_0_chunk(ch_metal_ctx *ctx, ch_metal_buffer *q,
+                                         ch_metal_buffer *k_cache, ch_metal_buffer *v_cache,
+                                         ch_metal_buffer *out, ch_metal_buffer *scratch,
+                                         uint32_t heads, uint32_t pos0, uint32_t cap,
+                                         uint32_t head_dim, uint32_t group, float scale, uint32_t n,
+                                         uint32_t window, char *err, size_t err_cap) {
+    return ch_attention_chunk(ctx, q, k_cache, v_cache, out, scratch, heads, pos0, cap,
+                              head_dim, group, scale, n, window, 2, err, err_cap,
+                              "qwen35_attention_q8_0_chunk");
 }
 
 int ch_metal_set_gdn_chunk_generic(ch_metal_ctx *ctx, int generic) {
@@ -3742,14 +3836,18 @@ int ch_metal_qwen35_rope_partial_off(ch_metal_ctx *ctx, ch_metal_buffer *q, uint
 int ch_metal_qwen35_kv_store_off(ch_metal_ctx *ctx, ch_metal_buffer *k_src, uint32_t k_off,
                                  ch_metal_buffer *v_src, uint32_t v_off, ch_metal_buffer *k_cache,
                                  ch_metal_buffer *v_cache, uint32_t pos, uint32_t cap,
-                                 uint32_t head_dim, uint32_t kv_heads, int f32_cache, char *err,
+                                 uint32_t head_dim, uint32_t kv_heads, int kv_fmt, char *err,
                                  size_t err_cap) {
     if (head_dim == 0 || kv_heads == 0 || pos >= cap) {
         return ch_fail(err, err_cap, CH_METAL_ERR_BOUNDS,
                        @"qwen35_kv_store_off: position beyond cache capacity");
     }
+    if (kv_fmt == 2 && (head_dim % 32u) != 0u) {
+        return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED,
+                       @"qwen35_kv_store_off: q8_0 KV requires head_dim multiple of 32");
+    }
     size_t rows = (size_t)kv_heads * head_dim * 4u;
-    size_t plane = (size_t)kv_heads * cap * head_dim * (f32_cache ? 4u : 2u);
+    size_t plane = ch_kv_plane_bytes(kv_heads, cap, head_dim, kv_fmt);
     ch_arg_buffer bufs[4] = {
         {k_src, rows, "kv_off.k", (size_t)k_off * 4u},
         {v_src, rows, "kv_off.v", (size_t)v_off * 4u},
@@ -3757,34 +3855,45 @@ int ch_metal_qwen35_kv_store_off(ch_metal_ctx *ctx, ch_metal_buffer *k_src, uint
         {v_cache, plane, "kv_off.v_cache", 0},
     };
     uint32_t consts[5] = {pos, cap, head_dim, kv_heads, 1u};
+    if (kv_fmt == 2) {
+        return ch_dispatch_args(ctx, ctx->pso_q35_kv_store_chunk_q8_0, bufs, 4, consts, 5,
+                                MTLSizeMake((NSUInteger)kv_heads * head_dim, 1, 1),
+                                MTLSizeMake(32, 1, 1), err, err_cap, "qwen35_kv_store_q8_0");
+    }
     return ch_dispatch_args(ctx,
-                            f32_cache ? ctx->pso_q35_kv_store_chunk_f32
-                                      : ctx->pso_q35_kv_store_chunk,
+                            kv_fmt == 1 ? ctx->pso_q35_kv_store_chunk_f32
+                                        : ctx->pso_q35_kv_store_chunk,
                             bufs, 4, consts, 5, MTLSizeMake((NSUInteger)kv_heads * head_dim, 1, 1),
                             MTLSizeMake(128, 1, 1), err, err_cap,
-                            f32_cache ? "qwen35_kv_store_f32" : "qwen35_kv_store_f16");
+                            kv_fmt == 1 ? "qwen35_kv_store_f32" : "qwen35_kv_store_f16");
 }
 
 int ch_metal_qwen35_attention_off(ch_metal_ctx *ctx, ch_metal_buffer *q, uint32_t q_off,
                                   ch_metal_buffer *k_cache, ch_metal_buffer *v_cache,
                                   ch_metal_buffer *out, uint32_t out_off, ch_metal_buffer *scratch,
                                   uint32_t heads, uint32_t pos, uint32_t cap, uint32_t head_dim,
-                                  uint32_t group, float scale, uint32_t window, int f32_cache,
+                                  uint32_t group, float scale, uint32_t window, int kv_fmt,
                                   char *err, size_t err_cap) {
-    const char *what = f32_cache ? "qwen35_attention_f32_chunk" : "qwen35_attention_f16_chunk";
+    const char *what = kv_fmt == 2 ? "qwen35_attention_q8_0_chunk"
+                                   : (kv_fmt == 1 ? "qwen35_attention_f32_chunk"
+                                                  : "qwen35_attention_f16_chunk");
     if (heads == 0 || head_dim == 0 || group == 0 || (heads % group) != 0u || pos >= cap) {
         return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED,
                        @"qwen35_attention_off: invalid geometry or position");
     }
+    if (kv_fmt == 2 && (head_dim % 32u) != 0u) {
+        return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED,
+                       @"qwen35_attention_off: q8_0 KV requires head_dim multiple of 32");
+    }
     uint32_t kv_heads = heads / group;
     size_t rows = (size_t)heads * head_dim * 4u;
-    size_t plane = (size_t)kv_heads * cap * head_dim * (f32_cache ? 4u : 2u);
+    size_t plane = ch_kv_plane_bytes(kv_heads, cap, head_dim, kv_fmt);
     size_t qb = (size_t)q_off * 4u;
     size_t ob = (size_t)out_off * 4u;
     uint32_t scale_bits;
     memcpy(&scale_bits, &scale, sizeof scale_bits);
     uint32_t consts[7] = {pos, cap, head_dim, group, scale_bits, heads, window};
-    id<MTLComputePipelineState> part = ch_attn_sk_partial_pso(ctx, head_dim, group, f32_cache);
+    id<MTLComputePipelineState> part = ch_attn_sk_partial_pso(ctx, head_dim, group, kv_fmt);
     id<MTLComputePipelineState> merge = ch_attn_sk_merge_pso(ctx, head_dim, group);
     if (part != nil && merge != nil) {
         size_t partial_need = (size_t)heads * CH_ATTN_SK_SLICES * ((size_t)head_dim + 2u) * 4u;
@@ -3843,16 +3952,14 @@ int ch_metal_qwen35_attention_off(ch_metal_ctx *ctx, ch_metal_buffer *q, uint32_
         {out, rows, "attn_off.out", ob},
         {scratch, (size_t)heads * cap * 4u, "attn_off.scratch", 0},
     };
-    id<MTLComputePipelineState> gqa = ch_attention_gqa_pso(ctx, head_dim, group, f32_cache);
+    id<MTLComputePipelineState> gqa = ch_attention_gqa_pso(ctx, head_dim, group, kv_fmt);
     if (gqa != nil) {
         return ch_dispatch_args(ctx, gqa, bufs, 5, consts, 7,
                                 MTLSizeMake((NSUInteger)kv_heads * 128u, 1, 1),
                                 MTLSizeMake(128, 1, 1), err, err_cap, what);
     }
-    return ch_dispatch_args(ctx,
-                            f32_cache ? ctx->pso_q35_attention_chunk_f32
-                                      : ctx->pso_q35_attention_chunk,
-                            bufs, 5, consts, 7, MTLSizeMake((NSUInteger)heads * 128u, 1, 1),
-                            MTLSizeMake(128, 1, 1), err, err_cap, what);
+    return ch_dispatch_args(ctx, ch_attention_generic_pso(ctx, kv_fmt), bufs, 5, consts, 7,
+                            MTLSizeMake((NSUInteger)heads * 128u, 1, 1), MTLSizeMake(128, 1, 1),
+                            err, err_cap, what);
 }
 

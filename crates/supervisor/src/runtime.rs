@@ -812,6 +812,11 @@ impl Runtime {
                     adapter.traits.hybrid_linear_attention,
                     self.policy.kv_bytes_per_element,
                 ),
+                kv_layout: Some(self.execution.kv_storage_layout(
+                    self.engine_kind,
+                    adapter.traits.hybrid_linear_attention,
+                    self.policy.kv_bytes_per_element,
+                )),
                 decode_slots: self.execution.decode_slots.unwrap_or(1),
             },
             &calibration,

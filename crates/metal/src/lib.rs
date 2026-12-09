@@ -847,7 +847,39 @@ mod imp {
             err: *mut c_char,
             err_cap: usize,
         ) -> c_int;
+        pub fn ch_metal_qwen35_kv_store_q8_0_chunk(
+            ctx: *mut TmMetalCtx,
+            k_src: *mut TmMetalBuffer,
+            v_src: *mut TmMetalBuffer,
+            k_cache: *mut TmMetalBuffer,
+            v_cache: *mut TmMetalBuffer,
+            pos0: u32,
+            cap: u32,
+            head_dim: u32,
+            kv_heads: u32,
+            n: u32,
+            err: *mut c_char,
+            err_cap: usize,
+        ) -> c_int;
         pub fn ch_metal_qwen35_attention_f32_chunk(
+            ctx: *mut TmMetalCtx,
+            q: *mut TmMetalBuffer,
+            k_cache: *mut TmMetalBuffer,
+            v_cache: *mut TmMetalBuffer,
+            out: *mut TmMetalBuffer,
+            scratch: *mut TmMetalBuffer,
+            heads: u32,
+            pos0: u32,
+            cap: u32,
+            head_dim: u32,
+            group: u32,
+            scale: f32,
+            n: u32,
+            window: u32,
+            err: *mut c_char,
+            err_cap: usize,
+        ) -> c_int;
+        pub fn ch_metal_qwen35_attention_q8_0_chunk(
             ctx: *mut TmMetalCtx,
             q: *mut TmMetalBuffer,
             k_cache: *mut TmMetalBuffer,
@@ -1742,9 +1774,10 @@ impl MetalContext {
         })
     }
 
-    /// Single-row KV store at f32 element offsets `k_off`/`v_off`.
+    /// Single-row KV store at f32 element offsets `k_off`/`v_off` with
+    /// explicit format (`0 = f16`, `1 = f32`, `2 = q8_0`).
     #[allow(clippy::too_many_arguments)]
-    pub fn qwen35_kv_store_off(
+    pub fn qwen35_kv_store_off_fmt(
         &self,
         k_src: &MetalBuffer,
         k_off: u32,
@@ -1756,7 +1789,7 @@ impl MetalContext {
         cap: u32,
         head_dim: u32,
         kv_heads: u32,
-        f32_cache: bool,
+        kv_fmt: i32,
     ) -> Result<()> {
         for (b, name) in [
             (k_src, "k_src"),
@@ -1767,7 +1800,6 @@ impl MetalContext {
             self.check_owned(b, name)?;
         }
         let r = (k_src.raw, v_src.raw, k_cache.raw, v_cache.raw);
-        let f32_flag = c_int::from(f32_cache);
         self.operate("qwen35_kv_store_off", move |ctx| {
             let mut err = [0 as c_char; ERR_CAP];
             // SAFETY: raw handles were validated against this context.
@@ -1784,7 +1816,98 @@ impl MetalContext {
                     cap,
                     head_dim,
                     kv_heads,
-                    f32_flag,
+                    kv_fmt as c_int,
+                    err.as_mut_ptr(),
+                    ERR_CAP,
+                )
+            };
+            (code, err)
+        })
+    }
+
+    /// Single-row KV store at f32 element offsets `k_off`/`v_off`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qwen35_kv_store_off(
+        &self,
+        k_src: &MetalBuffer,
+        k_off: u32,
+        v_src: &MetalBuffer,
+        v_off: u32,
+        k_cache: &MetalBuffer,
+        v_cache: &MetalBuffer,
+        pos: u32,
+        cap: u32,
+        head_dim: u32,
+        kv_heads: u32,
+        f32_cache: bool,
+    ) -> Result<()> {
+        self.qwen35_kv_store_off_fmt(
+            k_src,
+            k_off,
+            v_src,
+            v_off,
+            k_cache,
+            v_cache,
+            pos,
+            cap,
+            head_dim,
+            kv_heads,
+            i32::from(f32_cache),
+        )
+    }
+
+    /// Single-row attention at f32 element offsets `q_off`/`out_off` with
+    /// explicit format (`0 = f16`, `1 = f32`, `2 = q8_0`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qwen35_attention_off_fmt(
+        &self,
+        q: &MetalBuffer,
+        q_off: u32,
+        k_cache: &MetalBuffer,
+        v_cache: &MetalBuffer,
+        out: &MetalBuffer,
+        out_off: u32,
+        scratch: &MetalBuffer,
+        heads: u32,
+        pos: u32,
+        cap: u32,
+        head_dim: u32,
+        group: u32,
+        scale: f32,
+        window: u32,
+        kv_fmt: i32,
+    ) -> Result<()> {
+        for (b, name) in [
+            (q, "q"),
+            (k_cache, "k_cache"),
+            (v_cache, "v_cache"),
+            (out, "out"),
+            (scratch, "scratch"),
+        ] {
+            self.check_owned(b, name)?;
+        }
+        let r = (q.raw, k_cache.raw, v_cache.raw, out.raw, scratch.raw);
+        self.operate("qwen35_attention_off", move |ctx| {
+            let mut err = [0 as c_char; ERR_CAP];
+            // SAFETY: raw handles were validated against this context.
+            let code = unsafe {
+                imp::ch_metal_qwen35_attention_off(
+                    ctx,
+                    r.0,
+                    q_off,
+                    r.1,
+                    r.2,
+                    r.3,
+                    out_off,
+                    r.4,
+                    heads,
+                    pos,
+                    cap,
+                    head_dim,
+                    group,
+                    scale,
+                    window,
+                    kv_fmt as c_int,
                     err.as_mut_ptr(),
                     ERR_CAP,
                 )
@@ -1813,44 +1936,23 @@ impl MetalContext {
         window: u32,
         f32_cache: bool,
     ) -> Result<()> {
-        for (b, name) in [
-            (q, "q"),
-            (k_cache, "k_cache"),
-            (v_cache, "v_cache"),
-            (out, "out"),
-            (scratch, "scratch"),
-        ] {
-            self.check_owned(b, name)?;
-        }
-        let r = (q.raw, k_cache.raw, v_cache.raw, out.raw, scratch.raw);
-        let f32_flag = c_int::from(f32_cache);
-        self.operate("qwen35_attention_off", move |ctx| {
-            let mut err = [0 as c_char; ERR_CAP];
-            // SAFETY: raw handles were validated against this context.
-            let code = unsafe {
-                imp::ch_metal_qwen35_attention_off(
-                    ctx,
-                    r.0,
-                    q_off,
-                    r.1,
-                    r.2,
-                    r.3,
-                    out_off,
-                    r.4,
-                    heads,
-                    pos,
-                    cap,
-                    head_dim,
-                    group,
-                    scale,
-                    window,
-                    f32_flag,
-                    err.as_mut_ptr(),
-                    ERR_CAP,
-                )
-            };
-            (code, err)
-        })
+        self.qwen35_attention_off_fmt(
+            q,
+            q_off,
+            k_cache,
+            v_cache,
+            out,
+            out_off,
+            scratch,
+            heads,
+            pos,
+            cap,
+            head_dim,
+            group,
+            scale,
+            window,
+            i32::from(f32_cache),
+        )
     }
 
     /// Causal convolution over `n` token rows `[n, channels]` with the
@@ -2221,6 +2323,53 @@ impl MetalContext {
         )
     }
 
+    /// KV store of `n` chunk rows into a packed Q8_0 cache (34 bytes per 32
+    /// elements; requires `head_dim % 32 == 0`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qwen35_kv_store_q8_0_chunk(
+        &self,
+        k_src: &MetalBuffer,
+        v_src: &MetalBuffer,
+        k_cache: &MetalBuffer,
+        v_cache: &MetalBuffer,
+        pos0: u32,
+        cap: u32,
+        head_dim: u32,
+        kv_heads: u32,
+        n: u32,
+    ) -> Result<()> {
+        for (b, name) in [
+            (k_src, "k_src"),
+            (v_src, "v_src"),
+            (k_cache, "k_cache"),
+            (v_cache, "v_cache"),
+        ] {
+            self.check_owned(b, name)?;
+        }
+        let r = (k_src.raw, v_src.raw, k_cache.raw, v_cache.raw);
+        self.operate("qwen35_kv_store_q8_0_chunk", move |ctx| {
+            let mut err = [0 as c_char; ERR_CAP];
+            // SAFETY: raw handles were validated against this context.
+            let code = unsafe {
+                imp::ch_metal_qwen35_kv_store_q8_0_chunk(
+                    ctx,
+                    r.0,
+                    r.1,
+                    r.2,
+                    r.3,
+                    pos0,
+                    cap,
+                    head_dim,
+                    kv_heads,
+                    n,
+                    err.as_mut_ptr(),
+                    ERR_CAP,
+                )
+            };
+            (code, err)
+        })
+    }
+
     /// KV store of `n` chunk rows at positions `pos0+t` into a packed f16
     /// cache, or an f32 cache (exact copies) when `f32_cache`.
     #[allow(clippy::too_many_arguments)]
@@ -2303,6 +2452,62 @@ impl MetalContext {
             q, k_cache, v_cache, out, scratch, heads, pos0, cap, head_dim, group, scale, n, 0,
             false,
         )
+    }
+
+    /// Causal attention over a packed Q8_0 KV cache (34 bytes per 32 elements;
+    /// requires `head_dim % 32 == 0`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qwen35_attention_q8_0_chunk(
+        &self,
+        q: &MetalBuffer,
+        k_cache: &MetalBuffer,
+        v_cache: &MetalBuffer,
+        out: &MetalBuffer,
+        scratch: &MetalBuffer,
+        heads: u32,
+        pos0: u32,
+        cap: u32,
+        head_dim: u32,
+        group: u32,
+        scale: f32,
+        n: u32,
+        window: u32,
+    ) -> Result<()> {
+        for (b, name) in [
+            (q, "q"),
+            (k_cache, "k_cache"),
+            (v_cache, "v_cache"),
+            (out, "out"),
+            (scratch, "scratch"),
+        ] {
+            self.check_owned(b, name)?;
+        }
+        let r = (q.raw, k_cache.raw, v_cache.raw, out.raw, scratch.raw);
+        self.operate("qwen35_attention_q8_0_chunk", move |ctx| {
+            let mut err = [0 as c_char; ERR_CAP];
+            // SAFETY: raw handles were validated against this context.
+            let code = unsafe {
+                imp::ch_metal_qwen35_attention_q8_0_chunk(
+                    ctx,
+                    r.0,
+                    r.1,
+                    r.2,
+                    r.3,
+                    r.4,
+                    heads,
+                    pos0,
+                    cap,
+                    head_dim,
+                    group,
+                    scale,
+                    n,
+                    window,
+                    err.as_mut_ptr(),
+                    ERR_CAP,
+                )
+            };
+            (code, err)
+        })
     }
 
     /// [`Self::qwen35_attention_f16_chunk`] over a packed f16 cache, or an

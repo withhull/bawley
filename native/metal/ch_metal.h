@@ -515,6 +515,20 @@ int ch_metal_qwen35_attention_f32_chunk(ch_metal_ctx *ctx, ch_metal_buffer *q,
                                         uint32_t head_dim, uint32_t group, float scale, uint32_t n,
                                         uint32_t window, char *err, size_t err_cap);
 
+/* Declared Q8_0 packed KV store and chunk/decode attention (ADR-014 item 4):
+ * 34 bytes per 32 elements ([half d][int8_t qs[32]]). Requires head_dim % 32 == 0. */
+int ch_metal_qwen35_kv_store_q8_0_chunk(ch_metal_ctx *ctx, ch_metal_buffer *k_src,
+                                        ch_metal_buffer *v_src, ch_metal_buffer *k_cache,
+                                        ch_metal_buffer *v_cache, uint32_t pos0, uint32_t cap,
+                                        uint32_t head_dim, uint32_t kv_heads, uint32_t n, char *err,
+                                        size_t err_cap);
+int ch_metal_qwen35_attention_q8_0_chunk(ch_metal_ctx *ctx, ch_metal_buffer *q,
+                                         ch_metal_buffer *k_cache, ch_metal_buffer *v_cache,
+                                         ch_metal_buffer *out, ch_metal_buffer *scratch,
+                                         uint32_t heads, uint32_t pos0, uint32_t cap,
+                                         uint32_t head_dim, uint32_t group, float scale, uint32_t n,
+                                         uint32_t window, char *err, size_t err_cap);
+
 /* Testing switch: use the generic device-memory recurrence kernel instead
  * of the register-resident specialization (results are bit-identical). */
 int ch_metal_set_gdn_chunk_generic(ch_metal_ctx *ctx, int generic);
@@ -541,16 +555,17 @@ int ch_metal_qwen35_rope_partial_off(ch_metal_ctx *ctx, ch_metal_buffer *q, uint
                                      ch_metal_buffer *k, uint32_t k_off, ch_metal_buffer *inv_freq,
                                      uint32_t pos, uint32_t n_q_heads, uint32_t n_kv_heads,
                                      uint32_t head_dim, uint32_t n_rot, char *err, size_t err_cap);
+/* kv_fmt: 0 = f16, 1 = f32, 2 = q8_0 (requires head_dim % 32 == 0). */
 int ch_metal_qwen35_kv_store_off(ch_metal_ctx *ctx, ch_metal_buffer *k_src, uint32_t k_off,
                                  ch_metal_buffer *v_src, uint32_t v_off, ch_metal_buffer *k_cache,
                                  ch_metal_buffer *v_cache, uint32_t pos, uint32_t cap,
-                                 uint32_t head_dim, uint32_t kv_heads, int f32_cache, char *err,
+                                 uint32_t head_dim, uint32_t kv_heads, int kv_fmt, char *err,
                                  size_t err_cap);
 int ch_metal_qwen35_attention_off(ch_metal_ctx *ctx, ch_metal_buffer *q, uint32_t q_off,
                                   ch_metal_buffer *k_cache, ch_metal_buffer *v_cache,
                                   ch_metal_buffer *out, uint32_t out_off, ch_metal_buffer *scratch,
                                   uint32_t heads, uint32_t pos, uint32_t cap, uint32_t head_dim,
-                                  uint32_t group, float scale, uint32_t window, int f32_cache,
+                                  uint32_t group, float scale, uint32_t window, int kv_fmt,
                                   char *err, size_t err_cap);
 
 #ifdef __cplusplus
