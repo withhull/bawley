@@ -488,6 +488,11 @@ int ch_metal_qwen35_rope_partial_chunk(ch_metal_ctx *ctx, ch_metal_buffer *q, ch
                                        uint32_t n_q_heads, uint32_t n_kv_heads,
                                        uint32_t head_dim, uint32_t n_rot, uint32_t n, char *err,
                                        size_t err_cap);
+int ch_metal_qwen35_rope_interleaved_chunk(ch_metal_ctx *ctx, ch_metal_buffer *q,
+                                           ch_metal_buffer *k, ch_metal_buffer *inv_freq,
+                                           uint32_t pos0, uint32_t n_q_heads, uint32_t n_kv_heads,
+                                           uint32_t head_dim, uint32_t n_rot, uint32_t n,
+                                           char *err, size_t err_cap);
 int ch_metal_qwen35_kv_store_f16_chunk(ch_metal_ctx *ctx, ch_metal_buffer *k_src,
                                        ch_metal_buffer *v_src, ch_metal_buffer *k_cache,
                                        ch_metal_buffer *v_cache, uint32_t pos0, uint32_t cap,
@@ -555,6 +560,12 @@ int ch_metal_qwen35_rope_partial_off(ch_metal_ctx *ctx, ch_metal_buffer *q, uint
                                      ch_metal_buffer *k, uint32_t k_off, ch_metal_buffer *inv_freq,
                                      uint32_t pos, uint32_t n_q_heads, uint32_t n_kv_heads,
                                      uint32_t head_dim, uint32_t n_rot, char *err, size_t err_cap);
+int ch_metal_qwen35_rope_interleaved_off(ch_metal_ctx *ctx, ch_metal_buffer *q, uint32_t q_off,
+                                         ch_metal_buffer *k, uint32_t k_off,
+                                         ch_metal_buffer *inv_freq, uint32_t pos,
+                                         uint32_t n_q_heads, uint32_t n_kv_heads,
+                                         uint32_t head_dim, uint32_t n_rot, char *err,
+                                         size_t err_cap);
 /* kv_fmt: 0 = f16, 1 = f32, 2 = q8_0 (requires head_dim % 32 == 0). */
 int ch_metal_qwen35_kv_store_off(ch_metal_ctx *ctx, ch_metal_buffer *k_src, uint32_t k_off,
                                  ch_metal_buffer *v_src, uint32_t v_off, ch_metal_buffer *k_cache,

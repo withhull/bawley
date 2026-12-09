@@ -769,6 +769,21 @@ mod imp {
             err: *mut c_char,
             err_cap: usize,
         ) -> c_int;
+        pub fn ch_metal_qwen35_rope_interleaved_off(
+            ctx: *mut TmMetalCtx,
+            q: *mut TmMetalBuffer,
+            q_off: u32,
+            k: *mut TmMetalBuffer,
+            k_off: u32,
+            inv_freq: *mut TmMetalBuffer,
+            pos: u32,
+            n_q_heads: u32,
+            n_kv_heads: u32,
+            head_dim: u32,
+            n_rot: u32,
+            err: *mut c_char,
+            err_cap: usize,
+        ) -> c_int;
         pub fn ch_metal_qwen35_kv_store_off(
             ctx: *mut TmMetalCtx,
             k_src: *mut TmMetalBuffer,
@@ -806,6 +821,20 @@ mod imp {
             err_cap: usize,
         ) -> c_int;
         pub fn ch_metal_qwen35_rope_partial_chunk(
+            ctx: *mut TmMetalCtx,
+            q: *mut TmMetalBuffer,
+            k: *mut TmMetalBuffer,
+            inv_freq: *mut TmMetalBuffer,
+            pos0: u32,
+            n_q_heads: u32,
+            n_kv_heads: u32,
+            head_dim: u32,
+            n_rot: u32,
+            n: u32,
+            err: *mut c_char,
+            err_cap: usize,
+        ) -> c_int;
+        pub fn ch_metal_qwen35_rope_interleaved_chunk(
             ctx: *mut TmMetalCtx,
             q: *mut TmMetalBuffer,
             k: *mut TmMetalBuffer,
@@ -1766,6 +1795,90 @@ impl MetalContext {
                     n_kv_heads,
                     head_dim,
                     n_rot,
+                    err.as_mut_ptr(),
+                    ERR_CAP,
+                )
+            };
+            (code, err)
+        })
+    }
+
+    /// Single-row interleaved RoPE (Llama/Mistral) at f32 offsets `q_off`/`k_off`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qwen35_rope_interleaved_off(
+        &self,
+        q: &MetalBuffer,
+        q_off: u32,
+        k: &MetalBuffer,
+        k_off: u32,
+        inv_freq: &MetalBuffer,
+        pos: u32,
+        n_q_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        n_rot: u32,
+    ) -> Result<()> {
+        for (b, name) in [(q, "q"), (k, "k"), (inv_freq, "inv_freq")] {
+            self.check_owned(b, name)?;
+        }
+        let r = (q.raw, k.raw, inv_freq.raw);
+        self.operate("qwen35_rope_interleaved_off", move |ctx| {
+            let mut err = [0 as c_char; ERR_CAP];
+            // SAFETY: raw handles were validated against this context.
+            let code = unsafe {
+                imp::ch_metal_qwen35_rope_interleaved_off(
+                    ctx,
+                    r.0,
+                    q_off,
+                    r.1,
+                    k_off,
+                    r.2,
+                    pos,
+                    n_q_heads,
+                    n_kv_heads,
+                    head_dim,
+                    n_rot,
+                    err.as_mut_ptr(),
+                    ERR_CAP,
+                )
+            };
+            (code, err)
+        })
+    }
+
+    /// Chunk interleaved RoPE (Llama/Mistral) for `n` rows at positions `pos0..pos0+n`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qwen35_rope_interleaved_chunk(
+        &self,
+        q: &MetalBuffer,
+        k: &MetalBuffer,
+        inv_freq: &MetalBuffer,
+        pos0: u32,
+        n_q_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        n_rot: u32,
+        n: u32,
+    ) -> Result<()> {
+        for (b, name) in [(q, "q"), (k, "k"), (inv_freq, "inv_freq")] {
+            self.check_owned(b, name)?;
+        }
+        let r = (q.raw, k.raw, inv_freq.raw);
+        self.operate("qwen35_rope_interleaved_chunk", move |ctx| {
+            let mut err = [0 as c_char; ERR_CAP];
+            // SAFETY: raw handles were validated against this context.
+            let code = unsafe {
+                imp::ch_metal_qwen35_rope_interleaved_chunk(
+                    ctx,
+                    r.0,
+                    r.1,
+                    r.2,
+                    pos0,
+                    n_q_heads,
+                    n_kv_heads,
+                    head_dim,
+                    n_rot,
+                    n,
                     err.as_mut_ptr(),
                     ERR_CAP,
                 )

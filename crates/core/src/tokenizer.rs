@@ -350,7 +350,7 @@ impl Tokenizer {
             TokenizerModel::Gpt2 => {
                 matches!(
                     self.pretokenizer.as_str(),
-                    "gpt2" | "gpt-2" | "qwen2" | "qwen35"
+                    "gpt2" | "gpt-2" | "qwen2" | "qwen35" | "llama-bpe" | "llama3"
                 )
             }
             TokenizerModel::SentencePiece => self.byte_coverage,
@@ -431,6 +431,7 @@ impl Tokenizer {
             TokenizerModel::Gpt2 => {
                 let segments = match self.pretokenizer.as_str() {
                     "qwen2" | "qwen35" => pretokenize_qwen2(span),
+                    "llama-bpe" | "llama3" => pretokenize_llama3(span),
                     _ => pretokenize(span),
                 };
                 for segment in segments {
@@ -854,6 +855,17 @@ fn effective_token_type(text: &str, raw: u8) -> u8 {
 /// Implements the exact cl100k/qwen2 pattern pinned in llama.cpp b11695:
 /// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
 pub fn pretokenize_qwen2(text: &str) -> Vec<String> {
+    pretokenize_cl100k(text, 1)
+}
+
+/// Llama 3 (`tokenizer.ggml.pre = "llama-bpe" | "llama3"`) pre-tokenization.
+/// Implements the exact llama3/cl100k pattern pinned in llama.cpp b11695:
+/// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+pub fn pretokenize_llama3(text: &str) -> Vec<String> {
+    pretokenize_cl100k(text, 3)
+}
+
+fn pretokenize_cl100k(text: &str, max_digits: usize) -> Vec<String> {
     const CONTRACTIONS: [&str; 7] = ["'re", "'ve", "'ll", "'s", "'t", "'m", "'d"];
     let chars: Vec<char> = text.chars().collect();
     let n = chars.len();
@@ -903,10 +915,14 @@ pub fn pretokenize_qwen2(text: &str) -> Vec<String> {
             i = end;
             continue;
         }
-        // 3. \p{N} (single digit)
+        // 3. \p{N}{1,max_digits}
         if is_number(c) {
-            out.push(c.to_string());
-            i += 1;
+            let mut end = i + 1;
+            while end < n && end - i < max_digits && is_number(chars[end]) {
+                end += 1;
+            }
+            out.push(chars[i..end].iter().collect());
+            i = end;
             continue;
         }
         // 4.  ?[^\s\p{L}\p{N}]+[\r\n]*
@@ -1282,6 +1298,19 @@ mod tests {
             pretokenize_qwen2("hello, world!"),
             vec!["hello", ",", " world", "!"]
         );
+    }
+
+    #[test]
+    fn pretokenize_llama3_groups_up_to_three_digits() {
+        assert_eq!(
+            pretokenize_llama3("123456 78 9"),
+            vec!["123", "456", " ", "78", " ", "9"]
+        );
+        assert_eq!(
+            pretokenize_llama3("Don'T 2026-12-09\r\n  hi  "),
+            vec!["Don", "'T", " ", "202", "6", "-", "12", "-", "09", "\r\n", " ", " hi", "  "]
+        );
+        assert_eq!(pretokenize_llama3(" Ⅻ"), vec![" ", "Ⅻ"]);
     }
 
     fn build_synthetic_spm_gguf(add_space_prefix: bool, add_bos_token: bool) -> GgufInspection {

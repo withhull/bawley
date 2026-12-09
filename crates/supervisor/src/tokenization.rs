@@ -122,7 +122,7 @@ pub fn open_encoder(model_path: &Path, lib_path: Option<&str>) -> Result<Artifac
         return Err(ChineError::new(
             ErrorCode::UnsupportedArchitecture,
             format!(
-                "artifact declares pre-tokenizer {:?}; chine's built-in tokenizer is exact only for verified pre-tokenizers (gpt2, qwen2, qwen35, SentencePiece)",
+                "artifact declares pre-tokenizer {:?}; chine's built-in tokenizer is exact only for verified pre-tokenizers (gpt2, qwen2, qwen35, llama-bpe, SentencePiece)",
                 tokenizer.pretokenizer
             ),
         )

@@ -79,6 +79,8 @@ fn qwen35_layer(cfg: &Qwen35Config, layer: &crate::qwen35::Qwen35Layer) -> Layer
             head_dim: cfg.head_dim as usize,
             rope_dims: cfg.rope_dims as usize,
             rope_base: cfg.rope_base,
+            rope_interleaved: false,
+            rope_freqs: None,
             output_gate: true,
             window: None,
         }),
@@ -166,6 +168,8 @@ pub fn qwen3(cfg: &Qwen3Config, names: &TensorNames, insp: &GgufInspection) -> R
                 head_dim: cfg.key_length as usize,
                 rope_dims: cfg.key_length as usize,
                 rope_base: cfg.rope_base,
+                rope_interleaved: false,
+                rope_freqs: None,
                 output_gate: false,
                 window: None,
             }),
@@ -305,6 +309,8 @@ pub fn gemma3(insp: &GgufInspection) -> Result<ModelGraph> {
                 } else {
                     GEMMA3_SWA_ROPE_BASE
                 },
+                rope_interleaved: false,
+                rope_freqs: None,
                 output_gate: false,
                 window: if global { None } else { Some(window) },
             }),
@@ -329,6 +335,155 @@ pub fn gemma3(insp: &GgufInspection) -> Result<ModelGraph> {
         layers,
         final_norm: index("output_norm.weight")?,
         head: embedding,
+        mtp: None,
+        eos_token_id: insp
+            .get_u64("tokenizer.ggml.eos_token_id")
+            .map(|v| v as u32),
+    })
+}
+
+/// Llama / Mistral / DeepSeek-R1-Distill-Llama (`general.architecture =
+/// "llama"`): grouped-query attention with interleaved RoPE (and optional
+/// `rope_freqs.weight` scaling for Llama 3.1/3.2), no per-head Q/K RMS norms,
+/// SwiGLU FFNs, tied or untied output head.
+pub fn llama(insp: &GgufInspection) -> Result<ModelGraph> {
+    let refuse = |what: String| {
+        ChineError::new(ErrorCode::UnsupportedArchitecture, what)
+            .with_action("Use a standard dense llama-architecture GGUF; unsupported variants are never approximated.")
+    };
+    let num = |key: &str| -> Result<usize> {
+        insp.get_u64(&format!("llama.{key}"))
+            .map(|v| v as usize)
+            .ok_or_else(|| refuse(format!("llama artifact lacks llama.{key}")))
+    };
+    if insp.get_u64("llama.expert_count").unwrap_or(0) > 0 {
+        return Err(refuse(
+            "llama artifact declares MoE experts (Mixtral); use a MoE adapter".into(),
+        ));
+    }
+    let (layers_n, hidden, ffn) = (
+        num("block_count")?,
+        num("embedding_length")?,
+        num("feed_forward_length")?,
+    );
+    let (heads, kv_heads) = (
+        num("attention.head_count")?,
+        num("attention.head_count_kv")?,
+    );
+    if heads == 0
+        || kv_heads == 0
+        || !heads.is_multiple_of(kv_heads)
+        || !hidden.is_multiple_of(heads)
+    {
+        return Err(refuse(format!(
+            "llama attention geometry (hidden {hidden}, heads {heads}, kv heads {kv_heads}) is invalid"
+        )));
+    }
+    let default_hd = hidden / heads;
+    let key_len = insp
+        .get_u64("llama.attention.key_length")
+        .map(|v| v as usize)
+        .unwrap_or(default_hd);
+    let value_len = insp
+        .get_u64("llama.attention.value_length")
+        .map(|v| v as usize)
+        .unwrap_or(default_hd);
+    if key_len != value_len || key_len == 0 {
+        return Err(refuse(format!(
+            "llama attention head lengths (key {key_len}, value {value_len}) must be equal and positive"
+        )));
+    }
+    let rope_dims = insp
+        .get_u64("llama.rope.dimension_count")
+        .map(|v| v as usize)
+        .unwrap_or(key_len);
+    if rope_dims == 0 || rope_dims > key_len || !rope_dims.is_multiple_of(2) {
+        return Err(refuse(format!(
+            "llama rope.dimension_count {rope_dims} is invalid for head_dim {key_len}"
+        )));
+    }
+    let eps = insp
+        .get_f32("llama.attention.layer_norm_rms_epsilon")
+        .unwrap_or(1e-5);
+    let rope_base = insp.get_f32("llama.rope.freq_base").unwrap_or(10_000.0);
+    let window = insp
+        .get_u64("llama.attention.sliding_window")
+        .filter(|&w| w > 0)
+        .map(|w| w as usize);
+
+    let find_opt = |name: &str| -> Option<Tensor> {
+        insp.tensors
+            .iter()
+            .position(|t| t.name == name)
+            .map(|index| Tensor { index })
+    };
+    let index = |name: &str| -> Result<Tensor> {
+        find_opt(name).ok_or_else(|| {
+            refuse(format!(
+                "artifact is missing required tensor {name:?} for llama"
+            ))
+        })
+    };
+    let rope_freqs = find_opt("rope_freqs.weight");
+    let embedding = index("token_embd.weight")?;
+    let vocab = insp.tensors[embedding.index]
+        .dims
+        .get(1)
+        .copied()
+        .ok_or_else(|| refuse("token embedding is not 2-D".into()))? as usize;
+    let head = find_opt("output.weight").unwrap_or(embedding);
+
+    let mut layers = Vec::with_capacity(layers_n);
+    for l in 0..layers_n {
+        let p = |s: &str| format!("blk.{l}.{s}.weight");
+        let q_bias = find_opt(&format!("blk.{l}.attn_q.bias"));
+        let k_bias = find_opt(&format!("blk.{l}.attn_k.bias"));
+        let v_bias = find_opt(&format!("blk.{l}.attn_v.bias"));
+        if q_bias.is_some() || k_bias.is_some() || v_bias.is_some() {
+            return Err(refuse(format!(
+                "blk.{l} carries QKV biases, which the llama graph does not execute yet"
+            )));
+        }
+        layers.push(LayerSpec {
+            pre_norm: index(&p("attn_norm"))?,
+            mixer: MixerSpec::Attention(AttentionSpec {
+                q: index(&p("attn_q"))?,
+                k: index(&p("attn_k"))?,
+                v: index(&p("attn_v"))?,
+                o: index(&p("attn_output"))?,
+                q_norm: find_opt(&p("attn_q_norm")),
+                k_norm: find_opt(&p("attn_k_norm")),
+                heads,
+                kv_heads,
+                head_dim: key_len,
+                rope_dims,
+                rope_base,
+                rope_interleaved: true,
+                rope_freqs,
+                output_gate: false,
+                window,
+            }),
+            mixer_out_norm: None,
+            post_norm: index(&p("ffn_norm"))?,
+            ffn: FfnSpec::SwiGlu {
+                gate: index(&p("ffn_gate"))?,
+                up: index(&p("ffn_up"))?,
+                down: index(&p("ffn_down"))?,
+                width: ffn,
+            },
+            ffn_out_norm: None,
+        });
+    }
+    Ok(ModelGraph {
+        architecture: "llama".to_string(),
+        hidden,
+        vocab,
+        eps,
+        embedding,
+        embedding_scale: None,
+        layers,
+        final_norm: index("output_norm.weight")?,
+        head,
         mtp: None,
         eos_token_id: insp
             .get_u64("tokenizer.ggml.eos_token_id")

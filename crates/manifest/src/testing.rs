@@ -104,6 +104,25 @@ impl SyntheticConfig {
         }
     }
 
+    pub fn tiny_llama() -> Self {
+        Self {
+            arch: "llama".into(),
+            name: "chine-fixture-llama-tiny".into(),
+            layers: 2,
+            hidden: 96,
+            heads: 4,
+            kv_heads: 2,
+            head_dim: 32,
+            ffn: 128,
+            vocab: 512,
+            context: 4096,
+            expert_count: None,
+            expert_used: None,
+            quantize_experts: false,
+            hybrid: None,
+        }
+    }
+
     pub fn tiny_qwen3moe() -> Self {
         Self {
             arch: "qwen3moe".into(),
@@ -364,8 +383,10 @@ fn build(cfg: &SyntheticConfig) -> Result<Vec<u8>> {
                 &[q_out, cfg.hidden as u64],
                 1,
             )?);
-            tensors.push(tensor(&p("attn_q_norm.weight"), &[cfg.head_dim as u64], 0)?);
-            tensors.push(tensor(&p("attn_k_norm.weight"), &[cfg.head_dim as u64], 0)?);
+            if cfg.arch != "llama" {
+                tensors.push(tensor(&p("attn_q_norm.weight"), &[cfg.head_dim as u64], 0)?);
+                tensors.push(tensor(&p("attn_k_norm.weight"), &[cfg.head_dim as u64], 0)?);
+            }
             tensors.push(tensor(&p("ffn_norm.weight"), &[cfg.hidden as u64], 0)?);
             if gemma {
                 tensors.push(tensor(

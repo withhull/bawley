@@ -1329,8 +1329,8 @@ struct AttentionBlock {
     k_w: Matrix,
     v_w: Matrix,
     o_w: Matrix,
-    q_norm: MetalBuffer,
-    k_norm: MetalBuffer,
+    q_norm: Option<MetalBuffer>,
+    k_norm: Option<MetalBuffer>,
     inv_freq: MetalBuffer,
     /// Packed KV planes per decode slot (ADR-014 item 1); one pair at
     /// `decode_slots == 1` — the single-session engine.
@@ -1349,13 +1349,14 @@ struct AttentionBlock {
 }
 
 impl AttentionBlock {
-    fn check_supported(s: &AttentionSpec) -> Result<(Tensor, Tensor)> {
+    fn check_supported(s: &AttentionSpec) -> Result<(Option<Tensor>, Option<Tensor>)> {
         match (s.q_norm, s.k_norm) {
-            (Some(q_norm), Some(k_norm)) => Ok((q_norm, k_norm)),
+            (Some(q_norm), Some(k_norm)) => Ok((Some(q_norm), Some(k_norm))),
+            (None, None) => Ok((None, None)),
             _ => Err(ChineError::new(
                 ErrorCode::UnsupportedArchitecture,
                 format!(
-                    "attention variant (output gate {}, q_norm {}, k_norm {}) has no engine block yet; only attention with Q/K norms is implemented",
+                    "attention variant (output gate {}, q_norm {}, k_norm {}) has asymmetric Q/K norms; unsupported",
                     s.output_gate,
                     s.q_norm.is_some(),
                     s.k_norm.is_some()
@@ -1409,8 +1410,10 @@ impl AttentionBlock {
         for m in [s.q, s.k, s.v, s.o] {
             p.weights += Matrix::plan(src, m)?;
         }
-        p.weights_f32(vector_len(src, q_norm)?);
-        p.weights_f32(vector_len(src, k_norm)?);
+        if let (Some(q_norm), Some(k_norm)) = (q_norm, k_norm) {
+            p.weights_f32(vector_len(src, q_norm)?);
+            p.weights_f32(vector_len(src, k_norm)?);
+        }
         // The RoPE frequency table is derived by the engine, not artifact
         // weight bytes, so it is priced as scratch (the planner's weights
         // reservation is exactly the artifact's tensors).
@@ -1452,17 +1455,37 @@ impl AttentionBlock {
         let v_caches = (0..slots)
             .map(|_| gpu.buffer(plane))
             .collect::<Result<Vec<_>>>()?;
+        let mut inv_freq_vals = crate::qwen35_ops::rope_inv_freq_partial(s.rope_dims, s.rope_base);
+        if let Some(rf) = s.rope_freqs {
+            let factors = src.read_vector(rf.index)?;
+            if factors.len() != inv_freq_vals.len() {
+                return Err(ChineError::new(
+                    ErrorCode::InvalidArtifact,
+                    format!(
+                        "rope_freqs.weight has {} elements, expected {}",
+                        factors.len(),
+                        inv_freq_vals.len()
+                    ),
+                ));
+            }
+            for (v, f) in inv_freq_vals.iter_mut().zip(factors.iter()) {
+                if *f == 0.0 || !f.is_finite() {
+                    return Err(ChineError::new(
+                        ErrorCode::InvalidArtifact,
+                        "rope_freqs.weight contains a zero or non-finite factor",
+                    ));
+                }
+                *v /= *f;
+            }
+        }
         Ok(Self {
             q_w: Matrix::load(gpu, src, s.q)?,
             k_w: Matrix::load(gpu, src, s.k)?,
             v_w: Matrix::load(gpu, src, s.v)?,
             o_w: Matrix::load(gpu, src, s.o)?,
-            q_norm: vector(gpu, src, q_norm)?,
-            k_norm: vector(gpu, src, k_norm)?,
-            inv_freq: floats(
-                gpu,
-                &crate::qwen35_ops::rope_inv_freq_partial(s.rope_dims, s.rope_base),
-            )?,
+            q_norm: q_norm.map(|t| vector(gpu, src, t)).transpose()?,
+            k_norm: k_norm.map(|t| vector(gpu, src, t)).transpose()?,
+            inv_freq: floats(gpu, &inv_freq_vals)?,
             k_caches,
             v_caches,
             qg: optional(qg)?,
@@ -1568,18 +1591,20 @@ impl AttentionBlock {
         } else {
             &s.a
         };
-        ctx.qk_norm(
-            q,
-            &self.q_norm,
-            q,
-            &s.b,
-            &self.k_norm,
-            &s.b,
-            nn * heads,
-            nn * kv,
-            hd,
-            self.eps,
-        )?;
+        if let (Some(q_norm), Some(k_norm)) = (&self.q_norm, &self.k_norm) {
+            ctx.qk_norm(
+                q,
+                q_norm,
+                q,
+                &s.b,
+                k_norm,
+                &s.b,
+                nn * heads,
+                nn * kv,
+                hd,
+                self.eps,
+            )?;
+        }
         let aw = heads * hd;
         let kvw = kv * hd;
         let kv_fmt = self.kv.metal_kv_fmt();
@@ -1590,18 +1615,33 @@ impl AttentionBlock {
             let q_off = idx * aw;
             let kv_off = idx * kvw;
             let (k_cache, v_cache) = (&self.k_caches[slot as usize], &self.v_caches[slot as usize]);
-            ctx.qwen35_rope_partial_off(
-                q,
-                q_off,
-                &s.b,
-                kv_off,
-                &self.inv_freq,
-                pos,
-                heads,
-                kv,
-                hd,
-                spec.rope_dims as u32,
-            )?;
+            if spec.rope_interleaved {
+                ctx.qwen35_rope_interleaved_off(
+                    q,
+                    q_off,
+                    &s.b,
+                    kv_off,
+                    &self.inv_freq,
+                    pos,
+                    heads,
+                    kv,
+                    hd,
+                    spec.rope_dims as u32,
+                )?;
+            } else {
+                ctx.qwen35_rope_partial_off(
+                    q,
+                    q_off,
+                    &s.b,
+                    kv_off,
+                    &self.inv_freq,
+                    pos,
+                    heads,
+                    kv,
+                    hd,
+                    spec.rope_dims as u32,
+                )?;
+            }
             ctx.qwen35_kv_store_off_fmt(
                 &s.b,
                 kv_off,
@@ -1668,31 +1708,46 @@ impl AttentionBlock {
         } else {
             &s.a
         };
-        // One launch for both per-head norms (bit-identical to the two
-        // rmsnorm calls it replaces; the metal-crate gate pins the bits).
-        ctx.qk_norm(
-            q,
-            &self.q_norm,
-            q,
-            &s.b,
-            &self.k_norm,
-            &s.b,
-            nn * heads,
-            nn * kv,
-            hd,
-            self.eps,
-        )?;
-        ctx.qwen35_rope_partial_chunk(
-            q,
-            &s.b,
-            &self.inv_freq,
-            pos0,
-            heads,
-            kv,
-            hd,
-            spec.rope_dims as u32,
-            nn,
-        )?;
+        // One launch for both per-head norms (when the architecture has Q/K norms).
+        if let (Some(q_norm), Some(k_norm)) = (&self.q_norm, &self.k_norm) {
+            ctx.qk_norm(
+                q,
+                q_norm,
+                q,
+                &s.b,
+                k_norm,
+                &s.b,
+                nn * heads,
+                nn * kv,
+                hd,
+                self.eps,
+            )?;
+        }
+        if spec.rope_interleaved {
+            ctx.qwen35_rope_interleaved_chunk(
+                q,
+                &s.b,
+                &self.inv_freq,
+                pos0,
+                heads,
+                kv,
+                hd,
+                spec.rope_dims as u32,
+                nn,
+            )?;
+        } else {
+            ctx.qwen35_rope_partial_chunk(
+                q,
+                &s.b,
+                &self.inv_freq,
+                pos0,
+                heads,
+                kv,
+                hd,
+                spec.rope_dims as u32,
+                nn,
+            )?;
+        }
         if self.kv == KvCache::Q8_0 {
             ctx.qwen35_kv_store_q8_0_chunk(
                 &s.b,
@@ -1765,30 +1820,45 @@ impl AttentionBlock {
         if let (Some(qg), Some(gate)) = (&self.qg, &self.gate) {
             gpu.q_gate_split_dev(qg, &self.q, gate, s.heads as u32, s.head_dim as u32)?;
         }
-        // One launch for both per-head norms (bit-identical to the two
-        // rmsnorm calls it replaces).
-        ctx.qk_norm(
-            &self.q,
-            &self.q_norm,
-            &self.q,
-            &self.k,
-            &self.k_norm,
-            &self.k,
-            s.heads as u32,
-            s.kv_heads as u32,
-            s.head_dim as u32,
-            self.eps,
-        )?;
-        gpu.rope_partial_dev(
-            &self.q,
-            &self.k,
-            &self.inv_freq,
-            pos,
-            s.heads as u32,
-            s.kv_heads as u32,
-            s.head_dim as u32,
-            s.rope_dims as u32,
-        )?;
+        // One launch for both per-head norms (when the architecture has Q/K norms).
+        if let (Some(q_norm), Some(k_norm)) = (&self.q_norm, &self.k_norm) {
+            ctx.qk_norm(
+                &self.q,
+                q_norm,
+                &self.q,
+                &self.k,
+                k_norm,
+                &self.k,
+                s.heads as u32,
+                s.kv_heads as u32,
+                s.head_dim as u32,
+                self.eps,
+            )?;
+        }
+        if s.rope_interleaved {
+            ctx.qwen35_rope_interleaved_chunk(
+                &self.q,
+                &self.k,
+                &self.inv_freq,
+                pos,
+                s.heads as u32,
+                s.kv_heads as u32,
+                s.head_dim as u32,
+                s.rope_dims as u32,
+                1,
+            )?;
+        } else {
+            gpu.rope_partial_dev(
+                &self.q,
+                &self.k,
+                &self.inv_freq,
+                pos,
+                s.heads as u32,
+                s.kv_heads as u32,
+                s.head_dim as u32,
+                s.rope_dims as u32,
+            )?;
+        }
         match self.kv {
             // Sliding-window decode goes through the chunk ABI (the only
             // one that carries `window`); at n = 1 the native dispatch
@@ -7821,6 +7891,87 @@ mod lookup_tests {
         }
         if ran == 0 {
             eprintln!("skipping: set CHINE_QWEN35_GGUF / CHINE_QWEN3_GGUF / CHINE_GEMMA3_GGUF");
+        }
+    }
+
+    #[test]
+    fn llama_graph_runs_all_kv_precisions_and_matches_prefill_to_decode() {
+        if !gpu_or_skip() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tiny-llama.gguf");
+        let cfg = chine_manifest::testing::SyntheticConfig::tiny_llama();
+        let bytes = chine_manifest::testing::synthetic_qwen3_bytes(&cfg);
+        std::fs::write(&path, &bytes).unwrap();
+        let insp =
+            chine_manifest::gguf::inspect(&path, &chine_manifest::gguf::Limits::default()).unwrap();
+        let graph = super::super::adapters::llama(&insp).unwrap();
+        assert_eq!(graph.architecture, "llama");
+        assert_eq!(graph.layers.len(), 2);
+        let file = std::fs::File::open(&path).unwrap();
+        let source = super::super::GgufWeights::with_inspection(&file, &insp).unwrap();
+
+        let prompt: Vec<u32> = vec![5, 17, 42, 101, 203, 9, 88];
+        let capacity = 64usize;
+        for kv in [KvCache::F32, KvCache::F16, KvCache::Q8_0] {
+            let opts = EngineOptions {
+                kv,
+                prefix_cache: true,
+                mtp: false,
+                mtp_drafts: 1,
+                lookup_drafts: 0,
+                decode_slots: 1,
+                gemm_f16_operands: false,
+            };
+            let plan = alloc_plan_with(&graph, &source, capacity, opts).unwrap();
+            let model = EngineModel::load_with(
+                Qwen35Gpu::open().unwrap(),
+                graph.clone(),
+                &source,
+                capacity,
+                plan.total(),
+                opts,
+            )
+            .unwrap();
+            assert_eq!(
+                model.gpu.context().allocated_bytes(),
+                plan.total(),
+                "llama {kv:?}: ledger == plan"
+            );
+
+            // Sequential token-by-token decode.
+            let mut seq_logits = Vec::new();
+            for &tok in &prompt {
+                model.forward_token(tok, &mut seq_logits).unwrap();
+            }
+            let seq_next = model.forward_token_greedy(12).unwrap().unwrap();
+
+            // Chunked prefill + greedy step must agree cleanly.
+            model.reset().unwrap();
+            let mut chunk_logits = Vec::new();
+            model
+                .prefill_chunk(&prompt, true, &mut chunk_logits)
+                .unwrap();
+            let chunk_next = model.forward_token_greedy(12).unwrap().unwrap();
+
+            let max_diff = seq_logits
+                .iter()
+                .zip(&chunk_logits)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-3,
+                "llama {kv:?}: chunked prefill vs sequential decode max_diff={max_diff}"
+            );
+            assert_eq!(seq_next, chunk_next, "llama {kv:?}: greedy token mismatch");
+
+            // Prefix cache multi-turn hit must reproduce exact logits.
+            let mut turn2 = prompt.clone();
+            turn2.push(12);
+            turn2.push(33);
+            let hit = model.begin_request(&turn2).unwrap();
+            assert_eq!(hit, prompt.len() + 1, "llama {kv:?}: live multi-turn hit");
         }
     }
 }

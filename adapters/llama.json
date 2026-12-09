@@ -1,0 +1,50 @@
+{
+  "schema_version": 2,
+  "id": "llama",
+  "display_name": "Llama / Mistral / DeepSeek-Llama dense (GGUF)",
+  "family": "llama",
+  "architecture": "llama",
+  "traits": {
+    "dense": true,
+    "moe": false,
+    "hybrid_linear_attention": false,
+    "ternary_quantized": false
+  },
+  "status": "specified",
+  "certification": {
+    "state": "unmeasured",
+    "notes": [
+      "Unified-engine Metal adapter for general.architecture = \"llama\" (Llama 2/3/3.1/3.2/3.3, Mistral, DeepSeek-R1-Distill-Llama).",
+      "Interleaved RoPE with optional rope_freqs.weight scaling, no Q/K head norms, SwiGLU FFN, tied or untied output head."
+    ]
+  },
+  "required_kernels": ["K01", "K02", "K03", "K08"],
+  "required_transforms": [],
+  "metadata_requirements": [
+    { "key": "general.architecture", "kind": "string", "required": true },
+    { "key": "llama.block_count", "kind": "u32", "required": true },
+    { "key": "llama.context_length", "kind": "u32", "required": true },
+    { "key": "llama.embedding_length", "kind": "u32", "required": true },
+    { "key": "llama.attention.head_count", "kind": "u32", "required": true },
+    { "key": "llama.attention.head_count_kv", "kind": "u32", "required": true },
+    { "key": "llama.feed_forward_length", "kind": "u32", "required": true },
+    { "key": "llama.attention.key_length", "kind": "u32", "required": false },
+    { "key": "llama.attention.value_length", "kind": "u32", "required": false },
+    { "key": "general.name", "kind": "string", "required": false },
+    { "key": "tokenizer.ggml.tokens", "kind": "array", "required": true },
+    { "key": "tokenizer.ggml.merges", "kind": "array", "required": false },
+    { "key": "tokenizer.ggml.model", "kind": "string", "required": false }
+  ],
+  "kv": {
+    "layers_key": "llama.block_count",
+    "head_count_key": "llama.attention.head_count",
+    "kv_head_count_key": "llama.attention.head_count_kv",
+    "embedding_key": "llama.embedding_length",
+    "key_length_key": "llama.attention.key_length",
+    "value_length_key": "llama.attention.value_length"
+  },
+  "notes": [
+    "Grouped-query attention with interleaved RoPE (no Q/K norms) and SwiGLU FFNs.",
+    "Dense execution processes every required weight without approximation."
+  ]
+}

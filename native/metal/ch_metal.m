@@ -64,6 +64,7 @@ struct ch_metal_ctx {
     id<MTLComputePipelineState> pso_q35_gdn_chunk;
     id<MTLComputePipelineState> pso_q35_gdn_chunk_k128;
     id<MTLComputePipelineState> pso_q35_rope_chunk;
+    id<MTLComputePipelineState> pso_q35_rope_interleaved_chunk;
     id<MTLComputePipelineState> pso_q35_kv_store_chunk;
     id<MTLComputePipelineState> pso_q35_attention_chunk;
     id<MTLComputePipelineState> pso_q35_attn_sk_256x4;
@@ -499,6 +500,8 @@ ch_metal_ctx *ch_metal_create(const char *msl_source, char *err, size_t err_cap)
         ctx->pso_q35_gdn_chunk = ch_pipeline(ctx, @"ch_qwen35_gdn_chunk", &error);
         ctx->pso_q35_gdn_chunk_k128 = ch_pipeline(ctx, @"ch_qwen35_gdn_chunk_k128", &error);
         ctx->pso_q35_rope_chunk = ch_pipeline(ctx, @"ch_qwen35_rope_partial_chunk", &error);
+        ctx->pso_q35_rope_interleaved_chunk =
+            ch_pipeline(ctx, @"ch_qwen35_rope_interleaved_chunk", &error);
         ctx->pso_q35_kv_store_chunk = ch_pipeline(ctx, @"ch_qwen35_kv_store_f16_chunk", &error);
         ctx->pso_q35_attention_chunk = ch_pipeline(ctx, @"ch_qwen35_attention_f16_chunk", &error);
         ctx->pso_q35_attn_sk_256x4 = ch_pipeline(ctx, @"ch_qwen35_attn_sk_256x4", &error);
@@ -621,7 +624,7 @@ ch_metal_ctx *ch_metal_create(const char *msl_source, char *err, size_t err_cap)
             ctx->pso_q35_conv_chunk == nil || ctx->pso_q35_conv_chunk_shift == nil ||
             ctx->pso_q35_split_qkv_chunk == nil || ctx->pso_q35_beta_decay_chunk == nil ||
             ctx->pso_q35_gdn_chunk == nil || ctx->pso_q35_gdn_chunk_k128 == nil ||
-            ctx->pso_q35_rope_chunk == nil ||
+            ctx->pso_q35_rope_chunk == nil || ctx->pso_q35_rope_interleaved_chunk == nil ||
             ctx->pso_q35_kv_store_chunk == nil || ctx->pso_q35_attention_chunk == nil ||
             ctx->pso_q35_attn_sk_256x4 == nil || ctx->pso_q35_attn_sk_16x2 == nil ||
             ctx->pso_q35_attn_sk_128x2 == nil || ctx->pso_q35_attn_sk_128x4 == nil ||
@@ -3427,6 +3430,28 @@ int ch_metal_qwen35_rope_partial_chunk(ch_metal_ctx *ctx, ch_metal_buffer *q, ch
                             MTLSizeMake(128, 1, 1), err, err_cap, "qwen35_rope_partial_chunk");
 }
 
+int ch_metal_qwen35_rope_interleaved_chunk(ch_metal_ctx *ctx, ch_metal_buffer *q,
+                                           ch_metal_buffer *k, ch_metal_buffer *inv_freq,
+                                           uint32_t pos0, uint32_t n_q_heads, uint32_t n_kv_heads,
+                                           uint32_t head_dim, uint32_t n_rot, uint32_t n,
+                                           char *err, size_t err_cap) {
+    if (n == 0 || head_dim == 0 || n_rot == 0 || n_rot > head_dim || (n_rot % 2u) != 0u ||
+        n_rot / 2u > 128u) {
+        return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED,
+                       @"qwen35_rope_interleaved_chunk: invalid geometry");
+    }
+    ch_arg_buffer bufs[3] = {
+        {q, (size_t)n * n_q_heads * head_dim * 4u, "rope_chunk.q", 0},
+        {k, (size_t)n * n_kv_heads * head_dim * 4u, "rope_chunk.k", 0},
+        {inv_freq, (size_t)(n_rot / 2u) * 4u, "rope_chunk.inv_freq", 0},
+    };
+    uint32_t consts[5] = {pos0, n_q_heads, n_kv_heads, head_dim, n_rot};
+    return ch_dispatch_args(ctx, ctx->pso_q35_rope_interleaved_chunk, bufs, 3, consts, 5,
+                            MTLSizeMake((NSUInteger)(n_q_heads + n_kv_heads) * 128u, n, 1),
+                            MTLSizeMake(128, 1, 1), err, err_cap,
+                            "qwen35_rope_interleaved_chunk");
+}
+
 /* Byte size of one KV plane for kv_fmt: 0 = f16, 1 = f32, 2 = q8_0. */
 static inline size_t ch_kv_plane_bytes(uint32_t kv_heads, uint32_t cap, uint32_t head_dim,
                                        int kv_fmt) {
@@ -3831,6 +3856,28 @@ int ch_metal_qwen35_rope_partial_off(ch_metal_ctx *ctx, ch_metal_buffer *q, uint
     return ch_dispatch_args(ctx, ctx->pso_q35_rope_chunk, bufs, 3, consts, 5,
                             MTLSizeMake((NSUInteger)(n_q_heads + n_kv_heads) * 128u, 1, 1),
                             MTLSizeMake(128, 1, 1), err, err_cap, "qwen35_rope_partial");
+}
+
+int ch_metal_qwen35_rope_interleaved_off(ch_metal_ctx *ctx, ch_metal_buffer *q, uint32_t q_off,
+                                         ch_metal_buffer *k, uint32_t k_off,
+                                         ch_metal_buffer *inv_freq, uint32_t pos,
+                                         uint32_t n_q_heads, uint32_t n_kv_heads,
+                                         uint32_t head_dim, uint32_t n_rot, char *err,
+                                         size_t err_cap) {
+    if (head_dim == 0 || n_rot == 0 || n_rot > head_dim || (n_rot % 2u) != 0u ||
+        n_rot / 2u > 128u) {
+        return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED,
+                       @"qwen35_rope_interleaved_off: invalid geometry");
+    }
+    ch_arg_buffer bufs[3] = {
+        {q, (size_t)n_q_heads * head_dim * 4u, "rope_off.q", (size_t)q_off * 4u},
+        {k, (size_t)n_kv_heads * head_dim * 4u, "rope_off.k", (size_t)k_off * 4u},
+        {inv_freq, (size_t)(n_rot / 2u) * 4u, "rope_off.inv_freq", 0},
+    };
+    uint32_t consts[5] = {pos, n_q_heads, n_kv_heads, head_dim, n_rot};
+    return ch_dispatch_args(ctx, ctx->pso_q35_rope_interleaved_chunk, bufs, 3, consts, 5,
+                            MTLSizeMake((NSUInteger)(n_q_heads + n_kv_heads) * 128u, 1, 1),
+                            MTLSizeMake(128, 1, 1), err, err_cap, "qwen35_rope_interleaved");
 }
 
 int ch_metal_qwen35_kv_store_off(ch_metal_ctx *ctx, ch_metal_buffer *k_src, uint32_t k_off,

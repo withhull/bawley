@@ -4992,3 +4992,122 @@ fn q8_0_kv_store_and_attention_match_cpu_reference_across_all_paths() {
         .unwrap_err();
     assert!(err.message().contains("multiple of 32"));
 }
+
+#[test]
+fn rope_interleaved_matches_cpu_reference_chunk_and_off() {
+    let Some(ctx) = metal_context() else {
+        return;
+    };
+    let (n, heads, kv_heads, hd, n_rot, pos0) = (5usize, 4usize, 2usize, 64usize, 64usize, 7u32);
+    let base = 500_000.0f32;
+    let inv_freq: Vec<f32> = (0..n_rot / 2)
+        .map(|i| base.powf(-2.0 * (i as f32) / (n_rot as f32)))
+        .collect();
+    let cpu_interleaved = |buf: &mut [f32], n_heads: usize, pos: u32| {
+        for h in 0..n_heads {
+            let row = &mut buf[h * hd..(h + 1) * hd];
+            for (i, &freq) in inv_freq.iter().enumerate() {
+                let angle = (pos as f32) * freq;
+                let (s, c) = angle.sin_cos();
+                let a = row[2 * i];
+                let b = row[2 * i + 1];
+                row[2 * i] = a * c - b * s;
+                row[2 * i + 1] = a * s + b * c;
+            }
+        }
+    };
+    let q_init: Vec<f32> = (0..n * heads * hd)
+        .map(|i| ((i as f32) * 0.13).sin())
+        .collect();
+    let k_init: Vec<f32> = (0..n * kv_heads * hd)
+        .map(|i| ((i as f32) * 0.17).cos())
+        .collect();
+    let mut q_ref = q_init.clone();
+    let mut k_ref = k_init.clone();
+    for t in 0..n {
+        cpu_interleaved(
+            &mut q_ref[t * heads * hd..(t + 1) * heads * hd],
+            heads,
+            pos0 + t as u32,
+        );
+        cpu_interleaved(
+            &mut k_ref[t * kv_heads * hd..(t + 1) * kv_heads * hd],
+            kv_heads,
+            pos0 + t as u32,
+        );
+    }
+
+    let qb = ctx.buffer(q_init.len() * 4, true).unwrap();
+    let kb = ctx.buffer(k_init.len() * 4, true).unwrap();
+    let fb = ctx.buffer(inv_freq.len() * 4, true).unwrap();
+    qb.upload(0, &f32_bytes(&q_init)).unwrap();
+    kb.upload(0, &f32_bytes(&k_init)).unwrap();
+    fb.upload(0, &f32_bytes(&inv_freq)).unwrap();
+    ctx.qwen35_rope_interleaved_chunk(
+        &qb,
+        &kb,
+        &fb,
+        pos0,
+        heads as u32,
+        kv_heads as u32,
+        hd as u32,
+        n_rot as u32,
+        n as u32,
+    )
+    .unwrap();
+    ctx.fence().unwrap();
+    let mut q_raw = vec![0u8; q_init.len() * 4];
+    let mut k_raw = vec![0u8; k_init.len() * 4];
+    qb.download(0, &mut q_raw).unwrap();
+    kb.download(0, &mut k_raw).unwrap();
+    let q_got: Vec<f32> = q_raw
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    let k_got: Vec<f32> = k_raw
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    let q_diff = q_got
+        .iter()
+        .zip(&q_ref)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    let k_diff = k_got
+        .iter()
+        .zip(&k_ref)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(q_diff < 1e-6, "interleaved chunk q_diff={q_diff}");
+    assert!(k_diff < 1e-6, "interleaved chunk k_diff={k_diff}");
+
+    // Also verify row-offset variant on row 2.
+    qb.upload(0, &f32_bytes(&q_init)).unwrap();
+    kb.upload(0, &f32_bytes(&k_init)).unwrap();
+    ctx.qwen35_rope_interleaved_off(
+        &qb,
+        (2 * heads * hd) as u32,
+        &kb,
+        (2 * kv_heads * hd) as u32,
+        &fb,
+        pos0 + 2,
+        heads as u32,
+        kv_heads as u32,
+        hd as u32,
+        n_rot as u32,
+    )
+    .unwrap();
+    ctx.fence().unwrap();
+    qb.download(2 * heads * hd * 4, &mut q_raw[..heads * hd * 4])
+        .unwrap();
+    let q_off: Vec<f32> = q_raw[..heads * hd * 4]
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    let off_diff = q_off
+        .iter()
+        .zip(&q_ref[2 * heads * hd..3 * heads * hd])
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(off_diff < 1e-6, "interleaved off diff={off_diff}");
+}

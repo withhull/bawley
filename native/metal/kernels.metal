@@ -2539,6 +2539,39 @@ kernel void ch_qwen35_rope_partial_chunk(device float *q [[buffer(0)]],
     row[lane + half_rot] = a * s + b * c;
 }
 
+/* Interleaved (adjacent-pair) RoPE for Llama / Mistral / DeepSeek architectures:
+ * rotates (row[2*lane], row[2*lane + 1]) for lane in 0..n_rot/2. */
+kernel void ch_qwen35_rope_interleaved_chunk(device float *q [[buffer(0)]],
+                                             device float *k [[buffer(1)]],
+                                             device const float *inv_freq [[buffer(2)]],
+                                             constant uint &pos0 [[buffer(3)]],
+                                             constant uint &n_q_heads [[buffer(4)]],
+                                             constant uint &n_kv_heads [[buffer(5)]],
+                                             constant uint &head_dim [[buffer(6)]],
+                                             constant uint &n_rot [[buffer(7)]],
+                                             uint2 tg [[threadgroup_position_in_grid]],
+                                             uint lane [[thread_index_in_threadgroup]]) {
+    const uint half_rot = n_rot / 2u;
+    if (lane >= half_rot) {
+        return;
+    }
+    const uint head = tg.x;
+    const uint t = tg.y;
+    const bool is_q = head < n_q_heads;
+    const uint local_head = is_q ? head : head - n_q_heads;
+    device float *row = is_q
+        ? q + ((size_t)t * n_q_heads + local_head) * (size_t)head_dim
+        : k + ((size_t)t * n_kv_heads + local_head) * (size_t)head_dim;
+    const float angle = (float)(pos0 + t) * inv_freq[lane];
+    const float c = cos(angle);
+    const float s = sin(angle);
+    const uint idx = 2u * lane;
+    const float a = row[idx];
+    const float b = row[idx + 1u];
+    row[idx] = a * c - b * s;
+    row[idx + 1u] = a * s + b * c;
+}
+
 /* KV store of a chunk's rows [n, kv_heads, head_dim] at positions
  * pos0+t: packed f16 (same rounding as ch_qwen35_kv_store_f16) or f32
  * (an exact copy). */

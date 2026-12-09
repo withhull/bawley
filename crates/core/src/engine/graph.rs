@@ -28,6 +28,12 @@ pub struct AttentionSpec {
     /// `rope_dims`; equal to `head_dim` for full rotation).
     pub rope_dims: usize,
     pub rope_base: f32,
+    /// Interleaved adjacent-pair RoPE `(x[2i], x[2i+1])` for Llama / Mistral
+    /// when `true`; NeoX split-half `(x[i], x[i + half])` when `false`.
+    pub rope_interleaved: bool,
+    /// Optional per-pair RoPE frequency divisor tensor (`rope_freqs.weight`,
+    /// used by Llama 3.1 / 3.2 frequency scaling).
+    pub rope_freqs: Option<Tensor>,
     /// Sigmoid gate on the attention output from the joint Q projection.
     pub output_gate: bool,
     /// Sliding-window attention: each query attends only the last `window`
