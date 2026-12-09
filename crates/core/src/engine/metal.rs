@@ -1824,6 +1824,24 @@ impl GdnBlock {
         Ok(())
     }
 
+    fn host_snapshot_bytes(&self) -> usize {
+        self.states[0].len() + self.hists[0].len()
+    }
+
+    fn save_host_state(&self) -> Result<(Vec<u8>, Vec<u8>)> {
+        let mut state = vec![0u8; self.states[0].len()];
+        let mut hist = vec![0u8; self.hists[0].len()];
+        self.states[0].download(0, &mut state)?;
+        self.hists[0].download(0, &mut hist)?;
+        Ok((state, hist))
+    }
+
+    fn restore_host_state(&self, state: &[u8], hist: &[u8]) -> Result<()> {
+        self.states[0].upload(0, state)?;
+        self.hists[0].upload(0, hist)?;
+        Ok(())
+    }
+
     /// Copy the live state into the snapshot (`save`) or back (restore),
     /// on the device, in queue order with the surrounding chunks.
     fn copy_snapshot(&self, gpu: &Qwen35Gpu, save: bool) -> Result<()> {
@@ -2470,6 +2488,60 @@ impl AttentionBlock {
         Ok(())
     }
 
+    fn host_snapshot_bytes(&self, len: usize) -> usize {
+        2 * self.spec.kv_heads * len * self.kv.row_bytes(self.spec.head_dim)
+    }
+
+    fn save_kv_prefix(&self, len: usize) -> Result<(Vec<u8>, Vec<u8>)> {
+        let row_bytes = self.kv.row_bytes(self.spec.head_dim);
+        let head_stride = self.cache_cap * row_bytes;
+        let span = len * row_bytes;
+        let mut k = vec![0u8; self.spec.kv_heads * span];
+        let mut v = vec![0u8; self.spec.kv_heads * span];
+        if span > 0 {
+            for h in 0..self.spec.kv_heads {
+                self.k_caches[0].download(h * head_stride, &mut k[h * span..(h + 1) * span])?;
+                self.v_caches[0].download(h * head_stride, &mut v[h * span..(h + 1) * span])?;
+            }
+        }
+        Ok((k, v))
+    }
+
+    fn restore_kv_prefix(
+        &self,
+        saved_len: usize,
+        restore_len: usize,
+        k: &[u8],
+        v: &[u8],
+    ) -> Result<()> {
+        if restore_len > saved_len || restore_len > self.cache_cap {
+            return Err(ChineError::new(
+                ErrorCode::Internal,
+                format!(
+                    "KV prefix restore length {restore_len} exceeds saved {saved_len} or capacity {}",
+                    self.cache_cap
+                ),
+            ));
+        }
+        let row_bytes = self.kv.row_bytes(self.spec.head_dim);
+        let head_stride = self.cache_cap * row_bytes;
+        let saved_span = saved_len * row_bytes;
+        let copy_span = restore_len * row_bytes;
+        if copy_span > 0 {
+            for h in 0..self.spec.kv_heads {
+                self.k_caches[0].upload(
+                    h * head_stride,
+                    &k[h * saved_span..h * saved_span + copy_span],
+                )?;
+                self.v_caches[0].upload(
+                    h * head_stride,
+                    &v[h * saved_span..h * saved_span + copy_span],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// The kernels' window argument: 0 is full causal attention.
     fn window(&self) -> u32 {
         self.spec.window.map_or(0, |w| w as u32)
@@ -3066,6 +3138,45 @@ impl Layer {
         }
     }
 
+    fn host_snapshot_bytes(&self, live_len: usize) -> usize {
+        match &self.mixer {
+            Mixer::Gdn(b) => b.host_snapshot_bytes(),
+            Mixer::Attention(b) => b.host_snapshot_bytes(live_len),
+        }
+    }
+
+    fn save_host_state(&self, live_len: usize) -> Result<LayerHostSnapshot> {
+        match &self.mixer {
+            Mixer::Gdn(b) => {
+                let (state, hist) = b.save_host_state()?;
+                Ok(LayerHostSnapshot::Gdn { state, hist })
+            }
+            Mixer::Attention(b) => {
+                let (k, v) = b.save_kv_prefix(live_len)?;
+                Ok(LayerHostSnapshot::Attention {
+                    saved_len: live_len,
+                    k,
+                    v,
+                })
+            }
+        }
+    }
+
+    fn restore_host_state(&self, snap: &LayerHostSnapshot, restore_len: usize) -> Result<()> {
+        match (&self.mixer, snap) {
+            (Mixer::Gdn(b), LayerHostSnapshot::Gdn { state, hist }) => {
+                b.restore_host_state(state, hist)
+            }
+            (Mixer::Attention(b), LayerHostSnapshot::Attention { saved_len, k, v }) => {
+                b.restore_kv_prefix(*saved_len, restore_len, k, v)
+            }
+            _ => Err(ChineError::new(
+                ErrorCode::Internal,
+                "mismatched layer host snapshot kind during LRU prefix restore",
+            )),
+        }
+    }
+
     /// Save or restore this layer's prefix snapshot. Attention layers hold
     /// nothing extra: their KV rows below the prefix boundary stay in place
     /// and are never overwritten by a request that extends the prefix.
@@ -3639,6 +3750,173 @@ pub struct EngineModel {
     stream_stage: std::cell::RefCell<Vec<u8>>,
     /// Leading layer count kept permanently resident on the GPU.
     resident_layers: usize,
+    /// Bounded host-RAM multi-conversation LRU prefix cache (ADR-014 item 2):
+    /// preserves alternating conversations at zero extra GPU ledger bytes.
+    prefix_lru: std::cell::RefCell<PrefixLruCache>,
+}
+
+/// Default bounded host-RAM cap for the multi-conversation LRU prefix cache
+/// (128 MiB across up to 8 conversations; zero extra GPU memory).
+pub const DEFAULT_PREFIX_LRU_BYTES: usize = 128 * 1024 * 1024;
+pub const DEFAULT_PREFIX_LRU_SLOTS: usize = 8;
+
+enum LayerHostSnapshot {
+    Attention {
+        saved_len: usize,
+        k: Vec<u8>,
+        v: Vec<u8>,
+    },
+    Gdn {
+        state: Vec<u8>,
+        hist: Vec<u8>,
+    },
+}
+
+impl LayerHostSnapshot {
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Attention { k, v, .. } => k.len() + v.len(),
+            Self::Gdn { state, hist } => state.len() + hist.len(),
+        }
+    }
+}
+
+struct PrefixLruEntry {
+    tokens: Vec<u32>,
+    layers: Vec<LayerHostSnapshot>,
+    bytes: usize,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct PrefixLruCache {
+    entries: Vec<PrefixLruEntry>,
+    total_bytes: usize,
+    max_bytes: usize,
+    max_entries: usize,
+    tick: u64,
+}
+
+impl PrefixLruCache {
+    fn new(max_bytes: usize, max_entries: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            total_bytes: 0,
+            max_bytes,
+            max_entries,
+            tick: 0,
+        }
+    }
+
+    fn set_budget(&mut self, max_bytes: usize, max_entries: usize) {
+        self.max_bytes = max_bytes;
+        self.max_entries = max_entries;
+        self.evict_to_fit(0);
+    }
+
+    fn evict_to_fit(&mut self, incoming: usize) {
+        while !self.entries.is_empty()
+            && (self.entries.len() > self.max_entries
+                || (self.max_entries > 0 && incoming > 0 && self.entries.len() >= self.max_entries)
+                || self.total_bytes.saturating_add(incoming) > self.max_bytes)
+        {
+            if let Some((idx, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used)
+            {
+                let removed = self.entries.swap_remove(idx);
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn insert(&mut self, tokens: Vec<u32>, layers: Vec<LayerHostSnapshot>) {
+        if self.max_entries == 0 || tokens.is_empty() {
+            return;
+        }
+        let bytes = layers.iter().map(LayerHostSnapshot::bytes).sum::<usize>()
+            + tokens.len().saturating_mul(4);
+        if bytes > self.max_bytes {
+            return;
+        }
+        // Supersede identical or strictly shorter prefixes of the same conversation.
+        let mut i = 0;
+        while i < self.entries.len() {
+            if self.entries[i].tokens == tokens || tokens.starts_with(&self.entries[i].tokens) {
+                let removed = self.entries.swap_remove(i);
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            } else {
+                i += 1;
+            }
+        }
+        self.evict_to_fit(bytes);
+        if self.entries.len() >= self.max_entries
+            || self.total_bytes.saturating_add(bytes) > self.max_bytes
+        {
+            return;
+        }
+        self.tick += 1;
+        self.total_bytes += bytes;
+        self.entries.push(PrefixLruEntry {
+            tokens,
+            layers,
+            bytes,
+            last_used: self.tick,
+        });
+    }
+
+    fn find_best(&self, prompt: &[u32], has_gdn: bool) -> Option<(usize, usize)> {
+        if prompt.len() < 2 {
+            return None;
+        }
+        let mut best: Option<(usize, usize, u64)> = None;
+        for (idx, e) in self.entries.iter().enumerate() {
+            let match_len = if has_gdn {
+                if prompt.len() > e.tokens.len() && prompt.starts_with(&e.tokens) {
+                    e.tokens.len()
+                } else {
+                    0
+                }
+            } else {
+                e.tokens
+                    .iter()
+                    .zip(prompt.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count()
+                    .min(prompt.len() - 1)
+            };
+            if match_len == 0 {
+                continue;
+            }
+            let better = match best {
+                None => true,
+                Some((_, b_len, b_tick)) => {
+                    match_len > b_len || (match_len == b_len && e.last_used > b_tick)
+                }
+            };
+            if better {
+                best = Some((idx, match_len, e.last_used));
+            }
+        }
+        best.map(|(idx, len, _)| (idx, len))
+    }
+
+    fn take(&mut self, idx: usize) -> PrefixLruEntry {
+        let entry = self.entries.swap_remove(idx);
+        self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
+        entry
+    }
+
+    fn clear(&mut self) -> usize {
+        let n = self.entries.len();
+        self.entries.clear();
+        self.total_bytes = 0;
+        n
+    }
 }
 
 /// The prefix cache's host-side bookkeeping (ADR-012 step 2 + ADR-014 item 2).
@@ -3870,6 +4148,11 @@ impl EngineModel {
             stream_source: None,
             stream_stage: Default::default(),
             resident_layers: res_layers,
+            prefix_lru: std::cell::RefCell::new(if opts.prefix_cache {
+                PrefixLruCache::new(DEFAULT_PREFIX_LRU_BYTES, DEFAULT_PREFIX_LRU_SLOTS)
+            } else {
+                PrefixLruCache::default()
+            }),
         })
     }
 
@@ -3973,13 +4256,69 @@ impl EngineModel {
         self.chunk_core.set(chunk);
     }
 
-    /// Zero every session state and the position counter. Waits for any
-    /// in-flight step first (a pipelined step may still be running when a
-    /// request ends at EOS or a stop sequence).
-    pub fn reset(&self) -> Result<()> {
+    /// Configure the host-RAM budget and slot count of the multi-conversation
+    /// LRU prefix cache (evicting LRU entries immediately if shrunk).
+    pub fn set_prefix_lru_budget(&self, max_bytes: usize, max_entries: usize) {
+        self.prefix_lru
+            .borrow_mut()
+            .set_budget(max_bytes, max_entries);
+    }
+
+    /// Evict all host-RAM LRU prefix cache entries (called by the memory
+    /// governor under pressure); returns the number of evicted conversations.
+    pub fn clear_prefix_lru(&self) -> usize {
+        self.prefix_lru.borrow_mut().clear()
+    }
+
+    /// Current `(cached_conversations, host_bytes)` held in the LRU prefix cache.
+    pub fn prefix_lru_stats(&self) -> (usize, usize) {
+        let lru = self.prefix_lru.borrow();
+        (lru.entries.len(), lru.total_bytes)
+    }
+
+    /// Snapshot the outgoing live slot-0 state into the bounded host-RAM LRU
+    /// prefix cache if it fits within the configured budget.
+    fn save_live_to_lru(&self) -> Result<()> {
+        if !self.prefix_cache || !self.session_valid.get() || self.mtp.is_some() {
+            return Ok(());
+        }
+        let (max_bytes, max_entries) = {
+            let lru = self.prefix_lru.borrow();
+            (lru.max_bytes, lru.max_entries)
+        };
+        if max_entries == 0 || max_bytes == 0 {
+            return Ok(());
+        }
+        let live_tokens = self.prefix.borrow().live_tokens.clone();
+        let live_len = live_tokens.len();
+        if live_len == 0 || live_len != self.positions.borrow()[0] {
+            return Ok(());
+        }
+        let est_bytes = self
+            .layers
+            .iter()
+            .map(|l| l.host_snapshot_bytes(live_len))
+            .sum::<usize>()
+            .saturating_add(live_len.saturating_mul(4));
+        if est_bytes > max_bytes {
+            return Ok(());
+        }
+        self.drain()?;
+        let layers = self
+            .layers
+            .iter()
+            .map(|l| l.save_host_state(live_len))
+            .collect::<Result<Vec<_>>>()?;
+        self.prefix_lru.borrow_mut().insert(live_tokens, layers);
+        Ok(())
+    }
+
+    /// Zero every live GPU session state without clearing the multi-conversation
+    /// host-RAM LRU prefix cache.
+    fn reset_live_state(&self) -> Result<()> {
         self.drain()?;
         self.prefill_in_flight.borrow_mut().clear();
-        // Zeroing the KV planes invalidates the prefix snapshot.
+        // Zeroing the KV planes invalidates the live/GPU prefix snapshot.
         *self.prefix.borrow_mut() = PrefixState::default();
         self.mtp_pending.borrow_mut().clear();
         for layer in &self.layers {
@@ -3991,6 +4330,14 @@ impl EngineModel {
         self.positions.borrow_mut().iter_mut().for_each(|p| *p = 0);
         self.session_valid.set(true);
         Ok(())
+    }
+
+    /// Zero every session state, the position counter, and the LRU prefix
+    /// cache. Waits for any in-flight step first (a pipelined step may still
+    /// be running when a request ends at EOS or a stop sequence).
+    pub fn reset(&self) -> Result<()> {
+        self.prefix_lru.borrow_mut().clear();
+        self.reset_live_state()
     }
 
     /// Start a request for `prompt` (ADR-012 step 2 + ADR-014 item 2).
@@ -4064,44 +4411,81 @@ impl EngineModel {
             }
         };
 
-        let hit = match hit_kind {
-            HitKind::LiveContinuation(n) => {
-                self.drain()?;
-                self.prefill_in_flight.borrow_mut().clear();
-                self.mtp_pending.borrow_mut().clear();
-                n
+        let live_len = match hit_kind {
+            HitKind::LiveContinuation(n) | HitKind::DenseLcp(n) | HitKind::Snapshot(n) => n,
+            HitKind::Miss => 0,
+        };
+        let lru_hit = if self.mtp.is_none() {
+            self.prefix_lru.borrow().find_best(prompt, self.has_gdn)
+        } else {
+            None
+        };
+
+        let hit = if let Some((lru_idx, lru_len)) = lru_hit.filter(|(_, n)| *n > live_len) {
+            // Pop the target conversation out of LRU first so saving the
+            // outgoing live conversation never shifts `lru_idx` or double-counts RAM.
+            let target = self.prefix_lru.borrow_mut().take(lru_idx);
+            self.save_live_to_lru()?;
+            self.drain()?;
+            self.prefill_in_flight.borrow_mut().clear();
+            self.mtp_pending.borrow_mut().clear();
+            for (layer, snap) in self.layers.iter().zip(&target.layers) {
+                layer.restore_host_state(snap, lru_len)?;
             }
-            HitKind::DenseLcp(n) => {
-                self.drain()?;
-                self.prefill_in_flight.borrow_mut().clear();
-                self.mtp_pending.borrow_mut().clear();
-                self.positions.borrow_mut()[0] = n;
-                self.prefix.borrow_mut().live_tokens.truncate(n);
-                n
-            }
-            HitKind::Snapshot(n) => {
-                self.drain()?;
-                self.prefill_in_flight.borrow_mut().clear();
-                self.mtp_pending.borrow_mut().clear();
-                let restore = || -> Result<()> {
-                    for layer in &self.layers {
-                        layer.copy_snapshot(&self.gpu, false)?;
-                    }
-                    self.mtp_snapshot(false)
-                };
-                if let Err(e) = self.gpu.grouped(restore) {
-                    self.session_valid.set(false);
-                    *self.prefix.borrow_mut() = PrefixState::default();
-                    return Err(e);
+            self.positions.borrow_mut()[0] = lru_len;
+            self.session_valid.set(true);
+            let mut p = self.prefix.borrow_mut();
+            p.valid = false;
+            p.tokens.clear();
+            p.live_tokens = prompt[..lru_len].to_vec();
+            lru_len
+        } else {
+            match hit_kind {
+                HitKind::LiveContinuation(n) => {
+                    self.drain()?;
+                    self.prefill_in_flight.borrow_mut().clear();
+                    self.mtp_pending.borrow_mut().clear();
+                    n
                 }
-                self.positions.borrow_mut()[0] = n;
-                let mut p = self.prefix.borrow_mut();
-                p.live_tokens = p.tokens.clone();
-                n
-            }
-            HitKind::Miss => {
-                self.reset()?;
-                0
+                HitKind::DenseLcp(n) => {
+                    // Save the full outgoing conversation before rewinding past
+                    // its branch point so alternating chats sharing a system
+                    // prompt still hit their full history in LRU.
+                    if n < self.prefix.borrow().live_tokens.len() {
+                        self.save_live_to_lru()?;
+                    }
+                    self.drain()?;
+                    self.prefill_in_flight.borrow_mut().clear();
+                    self.mtp_pending.borrow_mut().clear();
+                    self.positions.borrow_mut()[0] = n;
+                    self.prefix.borrow_mut().live_tokens.truncate(n);
+                    n
+                }
+                HitKind::Snapshot(n) => {
+                    self.drain()?;
+                    self.prefill_in_flight.borrow_mut().clear();
+                    self.mtp_pending.borrow_mut().clear();
+                    let restore = || -> Result<()> {
+                        for layer in &self.layers {
+                            layer.copy_snapshot(&self.gpu, false)?;
+                        }
+                        self.mtp_snapshot(false)
+                    };
+                    if let Err(e) = self.gpu.grouped(restore) {
+                        self.session_valid.set(false);
+                        *self.prefix.borrow_mut() = PrefixState::default();
+                        return Err(e);
+                    }
+                    self.positions.borrow_mut()[0] = n;
+                    let mut p = self.prefix.borrow_mut();
+                    p.live_tokens = p.tokens.clone();
+                    n
+                }
+                HitKind::Miss => {
+                    self.save_live_to_lru()?;
+                    self.reset_live_state()?;
+                    0
+                }
             }
         };
 
@@ -9511,5 +9895,231 @@ mod lookup_tests {
         let insp = chine_manifest::gguf::inspect(&p, &Default::default()).unwrap();
         let g = super::super::adapters::qwen3moe(&insp).unwrap();
         check_family("qwen3moe", &p, g, &insp);
+    }
+
+    #[test]
+    fn multi_slot_lru_prefix_cache_preserves_alternating_conversations_across_families() {
+        let Ok(_) = Qwen35Gpu::open() else {
+            if std::env::var("CHINE_REQUIRE_METAL").is_ok() {
+                panic!("CHINE_REQUIRE_METAL=1 set but Metal is unavailable");
+            }
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let capacity = 64usize;
+
+        // Shared 3-token "system prompt" followed by distinct user turns A and B.
+        let conv_a1: Vec<u32> = vec![1, 2, 3, 10, 11, 12, 13, 14];
+        let conv_b1: Vec<u32> = vec![1, 2, 3, 20, 21, 22, 23, 24];
+
+        let check_family = |name: &str,
+                            path: &std::path::Path,
+                            graph: ModelGraph,
+                            insp: &chine_manifest::gguf::GgufInspection,
+                            kv: KvCache| {
+            let f = std::fs::File::open(path).unwrap();
+            let src = super::super::GgufWeights::with_inspection(&f, insp).unwrap();
+            let opts = EngineOptions {
+                kv,
+                prefix_cache: true,
+                gemm_f16_operands: false,
+                ..Default::default()
+            };
+            let plan = alloc_plan_with(&graph, &src, capacity, opts).unwrap();
+            let model = EngineModel::load_with(
+                Qwen35Gpu::open().unwrap(),
+                graph.clone(),
+                &src,
+                capacity,
+                plan.total(),
+                opts,
+            )
+            .unwrap();
+            assert_eq!(
+                model.allocated_bytes(),
+                plan.total(),
+                "{name} {kv:?}: zero extra GPU bytes"
+            );
+
+            // Turn A1 (cold) + generate 1 token.
+            assert_eq!(model.begin_request(&conv_a1).unwrap(), 0);
+            let mut logits = Vec::new();
+            model.prefill_chunk(&conv_a1, true, &mut logits).unwrap();
+            let a_reply = model.forward_token_greedy(15).unwrap().unwrap();
+
+            // Turn B1 (different conversation sharing 3-token system prompt):
+            // saves A1+15 to LRU (even on DenseLcp rewind!), runs B1 + 1 token.
+            let b1_hit = model.begin_request(&conv_b1).unwrap();
+            if model.has_gdn {
+                assert_eq!(b1_hit, 0, "{name}: hybrid switches cleanly on branch");
+            } else {
+                assert_eq!(
+                    b1_hit, 3,
+                    "{name}: dense reuses 3-token shared system prefix"
+                );
+            }
+            assert_eq!(
+                model.prefix_lru_stats().0,
+                1,
+                "{name} {kv:?}: A1+15 saved to LRU on branch"
+            );
+            model
+                .prefill_chunk(&conv_b1[b1_hit..], true, &mut logits)
+                .unwrap();
+            let b_reply = model.forward_token_greedy(25).unwrap().unwrap();
+
+            // Switching BACK to Conversation A turn 2 (shared system prompt + A1 + 15):
+            // must hit LRU at full len (conv_a1.len() + 1 = 9), beating B1's 3-token live LCP!
+            let mut conv_a2 = conv_a1.clone();
+            conv_a2.push(15);
+            conv_a2.push(16);
+            let hit_a2 = model.begin_request(&conv_a2).unwrap();
+            assert_eq!(
+                hit_a2,
+                conv_a1.len() + 1,
+                "{name} {kv:?}: shared-system alternating A -> B -> A hits LRU at full turn-1 length"
+            );
+            let mut lru_a2_logits = Vec::new();
+            model
+                .prefill_chunk(&conv_a2[hit_a2..], true, &mut lru_a2_logits)
+                .unwrap();
+
+            // Disjoint Conversation C forces full switch away from A2 (saving A2 alongside B1 in LRU).
+            let conv_c1: Vec<u32> = vec![30, 31, 32, 33, 34, 35];
+            assert_eq!(model.begin_request(&conv_c1).unwrap(), 0);
+            let (entries, bytes) = model.prefix_lru_stats();
+            assert_eq!(entries, 2, "{name} {kv:?}: both B1 and A2 cached in LRU");
+            assert!(bytes > 0);
+            model.prefill_chunk(&conv_c1, true, &mut logits).unwrap();
+            let _ = model.forward_token_greedy(36).unwrap().unwrap();
+
+            // Now switch BACK to Conversation B turn 2 (extends B1 + 25):
+            // must hit LRU at len = conv_b1.len() + 1 even though C1 is live!
+            let mut conv_b2 = conv_b1.clone();
+            conv_b2.push(25);
+            conv_b2.push(26);
+            conv_b2.push(27);
+            let hit_b2 = model.begin_request(&conv_b2).unwrap();
+            assert_eq!(
+                hit_b2,
+                conv_b1.len() + 1,
+                "{name} {kv:?}: alternating B -> C -> B hits LRU at full turn-1 length"
+            );
+            let mut lru_b2_logits = Vec::new();
+            model
+                .prefill_chunk(&conv_b2[hit_b2..], true, &mut lru_b2_logits)
+                .unwrap();
+            let lru_b2_next = model.forward_token_greedy(28).unwrap().unwrap();
+
+            // Switch BACK to Conversation C turn 2 (extends C1 + 36):
+            // must hit LRU at len = conv_c1.len() + 1 (saved when switching back to B2)!
+            let mut conv_c2 = conv_c1.clone();
+            conv_c2.push(36);
+            conv_c2.push(37);
+            let hit_c2 = model.begin_request(&conv_c2).unwrap();
+            assert_eq!(
+                hit_c2,
+                conv_c1.len() + 1,
+                "{name} {kv:?}: alternating C -> B2 -> C2 hits LRU at full turn-1 length"
+            );
+            let mut lru_c2_logits = Vec::new();
+            model
+                .prefill_chunk(&conv_c2[hit_c2..], true, &mut lru_c2_logits)
+                .unwrap();
+
+            // Compare LRU-restored B2 and C2 against cold prefill: must be bit-identical / < 1e-5!
+            model.reset().unwrap();
+            assert_eq!(model.prefix_lru_stats(), (0, 0), "{name}: reset clears LRU");
+            let mut cold_b2_logits = Vec::new();
+            model
+                .prefill_chunk(&conv_b2, true, &mut cold_b2_logits)
+                .unwrap();
+            let cold_b2_next = model.forward_token_greedy(28).unwrap().unwrap();
+            let b2_diff = lru_b2_logits
+                .iter()
+                .zip(&cold_b2_logits)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                b2_diff < 1e-5,
+                "{name} {kv:?}: LRU-restored B2 vs cold prefill max_diff={b2_diff}"
+            );
+            assert_eq!(
+                lru_b2_next, cold_b2_next,
+                "{name} {kv:?}: B2 greedy mismatch"
+            );
+
+            model.reset().unwrap();
+            let mut cold_c2_logits = Vec::new();
+            model
+                .prefill_chunk(&conv_c2, true, &mut cold_c2_logits)
+                .unwrap();
+            let c2_diff = lru_c2_logits
+                .iter()
+                .zip(&cold_c2_logits)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                c2_diff < 1e-5,
+                "{name} {kv:?}: LRU-restored C2 vs cold prefill max_diff={c2_diff}"
+            );
+
+            // Verify governor trim (`clear_prefix_lru`) and tight slot cap (`max_entries = 1`).
+            model.set_prefix_lru_budget(DEFAULT_PREFIX_LRU_BYTES, 1);
+            model.begin_request(&conv_b1).unwrap();
+            model.prefill_chunk(&conv_b1, true, &mut logits).unwrap();
+            model.begin_request(&conv_c1).unwrap(); // saves conv_b1 (slot 1/1)
+            assert_eq!(model.prefix_lru_stats().0, 1);
+            model.prefill_chunk(&conv_c1, true, &mut logits).unwrap();
+            let conv_d1: Vec<u32> = vec![40, 41, 42, 43];
+            model.begin_request(&conv_d1).unwrap(); // evicts conv_b1, saves conv_c1
+            assert_eq!(model.prefix_lru_stats().0, 1);
+            assert_eq!(model.clear_prefix_lru(), 1);
+            assert_eq!(model.prefix_lru_stats(), (0, 0));
+            let _ = (a_reply, b_reply);
+        };
+
+        // 1. qwen3 (F16 + Q8_0 KV)
+        let p = dir.path().join("q3.gguf");
+        chine_manifest::testing::write_synthetic(&p, &SyntheticConfig::tiny_qwen3()).unwrap();
+        let insp = chine_manifest::gguf::inspect(&p, &Default::default()).unwrap();
+        let reg = chine_manifest::adapter::AdapterRegistry::builtin().unwrap();
+        let (cfg, _) = crate::model::resolve(&insp, &reg).unwrap();
+        let mut names = crate::model::TensorNames::for_layers(cfg.layers);
+        names.resolve(&insp).unwrap();
+        let g = super::super::adapters::qwen3(&cfg, &names, &insp).unwrap();
+        check_family("qwen3", &p, g.clone(), &insp, KvCache::F16);
+        check_family("qwen3", &p, g, &insp, KvCache::Q8_0);
+
+        // 2. qwen35 (hybrid GDN + Attention)
+        let p = dir.path().join("q35.gguf");
+        chine_manifest::testing::write_synthetic(&p, &SyntheticConfig::tiny_qwen35()).unwrap();
+        let insp = chine_manifest::gguf::inspect(&p, &Default::default()).unwrap();
+        let f = std::fs::File::open(&p).unwrap();
+        let q35_src =
+            crate::qwen35_forward::ArtifactTensorSource::with_inspection(&f, &insp).unwrap();
+        let g = super::super::adapters::qwen35(q35_src.config(), q35_src.layout());
+        check_family("qwen35", &p, g, &insp, KvCache::F16);
+
+        // 3. gemma3 (sliding-window + global)
+        let p = dir.path().join("g3.gguf");
+        chine_manifest::testing::write_synthetic(&p, &SyntheticConfig::tiny_gemma3()).unwrap();
+        let insp = chine_manifest::gguf::inspect(&p, &Default::default()).unwrap();
+        let g = super::super::adapters::gemma3(&insp).unwrap();
+        check_family("gemma3", &p, g, &insp, KvCache::F16);
+
+        // 4. llama
+        let p = dir.path().join("ll.gguf");
+        chine_manifest::testing::write_synthetic(&p, &SyntheticConfig::tiny_llama()).unwrap();
+        let insp = chine_manifest::gguf::inspect(&p, &Default::default()).unwrap();
+        let g = super::super::adapters::llama(&insp).unwrap();
+        check_family("llama", &p, g, &insp, KvCache::F16);
+
+        // 5. qwen3moe
+        let p = dir.path().join("moe.gguf");
+        chine_manifest::testing::write_synthetic(&p, &SyntheticConfig::tiny_qwen3moe()).unwrap();
+        let insp = chine_manifest::gguf::inspect(&p, &Default::default()).unwrap();
+        let g = super::super::adapters::qwen3moe(&insp).unwrap();
+        check_family("qwen3moe", &p, g, &insp, KvCache::F16);
     }
 }

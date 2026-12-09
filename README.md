@@ -28,22 +28,30 @@ Positioning and memory tiers: [ADR-006](docs/adr/ADR-006-positioning-and-memory-
 Engineering build; nothing is certified. The full state, with evidence
 per row, is [docs/certification-matrix.md](docs/certification-matrix.md).
 
-- **Orchestration**: implemented and tested — inspect, import, pack, plan
-  (`R + U + H ≤ B` admission), an isolated worker, an OpenAI-style
-  `/v1/chat/completions` endpoint with SSE, `verify --reference` against
-  pinned llama.cpp, labeled bench records.
-- **ChineCore executor**: Qwen3.5 0.8B and 2B, Gemma 3 1B (ADR-013) and
-  dense Qwen3 all run standalone on the unified Metal engine (no
-  `CHINE_LLAMA_LIB` required — native exact `qwen2`/`qwen35` byte-level
-  BPE and `llama`/Gemma 3 SentencePiece BPE tokenizers verified against
-  pinned llama.cpp) with batched prefill, pipelined greedy decoding,
-  concurrent HTTP decode batching (`--decode-slots`), three-tier exact
-  prefix caching, and universal n-gram prompt-lookup speculative greedy
-  decoding (`--speculative-lookup`). The CPU path (scalar + NEON,
-  bounded weight streaming) stays as the CPU executor and arithmetic
-  oracle.
-- **Not built yet**: GPU partial residency and streaming, MoE execution,
-  speculative sampling (greedy MTP speculation is built).
+- **Orchestration & APIs**: implemented and tested — `pull` (hash-verified
+  Hugging Face / URL downloads), direct `.gguf` execution, inspect, import,
+  pack, plan (`R + U + H ≤ B` admission), an isolated worker, OpenAI
+  `/v1/chat/completions` (with `tools` and `response_format` JSON/JSON-Schema
+  enforcement), Anthropic `/v1/messages` (JSON + SSE, `x-api-key`,
+  `tool_use`/`tool_result`), `verify --reference` against pinned llama.cpp,
+  and labeled bench records.
+- **ChineCore executor**: `qwen35` (hybrid GDN + Attention), dense `qwen3`,
+  `gemma3` (ADR-013), `llama` (Llama/Mistral/DeepSeek-Llama, fixture-verified),
+  and `qwen3moe` (sparse MoE with exact top-K routing, fixture + CPU-oracle
+  verified) run standalone on the unified Metal engine (default on Apple
+  Silicon; no `CHINE_LLAMA_LIB` required — native exact `qwen2`/`qwen35`/
+  `llama-bpe` byte-level BPE and `llama`/Gemma 3 SentencePiece BPE tokenizers)
+  with batched prefill, declared `f16`/`f32`/`q8_0` KV cache (`--kv-precision
+  q8_0` cuts KV memory 46.9% for 16K–64K contexts), pipelined greedy decoding,
+  GPU partial residency / layer streaming (`StreamedDense`), concurrent HTTP
+  decode batching (`--decode-slots`), multi-conversation LRU + live prefix
+  caching, and universal n-gram prompt-lookup speculative greedy decoding
+  (`--speculative-lookup`). The CPU path (scalar + NEON, bounded weight
+  streaming) stays as the CPU executor and arithmetic oracle.
+- **Not built yet**: expert-level `StreamedMoe` streaming, speculative
+  sampling at `temperature > 0` (greedy MTP and lookup speculation are built),
+  vision/multimodal inputs, Q2/Q3/Q8_K and IQ formats, Developer ID
+  signing/notarization (G5), and multi-tier hardware certification beyond M3 8 GB.
 - **Hardware exercised**: one MacBook Air M3 8 GB; every number below is
   locally-calibrated on it. Other tiers are unmeasured.
 
@@ -137,16 +145,34 @@ met. The remaining ~4% is the at-512 GEMM kernel deficit (FFN down
   decode arithmetic, output is token-identical to plain greedy. 0.8B
   decode 98–101 vs 76–78 tok/s plain, TTFT +4% (indicative). The 2B has
   no MTP block and is refused.
-- **Multi-turn & partial-prefix cache** (ADR-012 step 2 + ADR-014 item 2):
-  zero-extra-memory live multi-turn continuation (all three families: reuses
-  prior prompt + generated assistant tokens), arbitrary partial-prefix LCP
-  reuse at any token count (dense `qwen3`, sliding-window `gemma3`), and
-  bit-identical 512-token GDN snapshot restore (`qwen35`). End-to-end HTTP
+- **Multi-turn, partial-prefix & multi-conversation LRU cache** (ADR-012
+  step 2 + ADR-014 item 2): zero-extra-GPU-memory live multi-turn
+  continuation (all 5 families: reuses prior prompt + generated assistant
+  tokens), arbitrary partial-prefix LCP reuse at any token count (dense and
+  windowed families), bounded host-RAM multi-conversation LRU snapshot cache
+  (128 MiB / 8 slots, governor-evictable under memory pressure, `< 1e-5` vs
+  cold prefill across alternating conversations), and bit-identical chunk-
+  boundary GDN snapshot restore (`qwen35`). End-to-end HTTP
   `/v1/chat/completions` (~1,150-token context, M3 8 GB, release,
   `1st-tok EXACT`): **20.14×** on `Qwen3-0.6B-Q8_0` (`735 → 36.5 ms`),
   **16.83×** on `Gemma 3 1B Q4_0` (`782 → 46.5 ms`), **5.95×** on
   `Qwen3.5-2B-Q4_K_M` (`1,540 → 259 ms`), and **5.77×** on
   `Qwen3.5-0.8B-Q8_0` (`652 → 113 ms`). Off in `bench`.
+- **Declared `Q8_0` KV cache & adaptive long-context prefill** (`--kv-precision
+  q8_0`, ADR-014 item 4): 46.9% KV memory reduction vs f16 with adaptive
+  chunking keeping attention score scratch ≤ 64 MiB; verified at 16K context
+  on `Qwen3-1.7B-Q8_0`, `Qwen3.5-2B-Q4_K_M`, and `gemma-3-1b-it-Q4_0`.
+- **GPU partial residency / layer streaming** (`StreamedDense`, ADR-014
+  item 7): when a model exceeds the admitted GPU memory budget, leading
+  layers stay resident and tail layers stream through a single bounded GPU
+  pool (`ledger == plan` exact, zero dropped layers). Verified token-for-token
+  identical to `Resident` on `Qwen3-1.7B-Q8_0` (`11/28` resident in `1.05 GiB`
+  GPU ledger @ `1.5GiB` budget) and `Qwen3.5-2B-Q4_K_M` (`0/24` resident in
+  `603.9 MiB` GPU ledger @ `1.0GiB` budget).
+- **Agent & IDE APIs** (ADR-014 item 8): Anthropic `POST /v1/messages` (JSON
+  + SSE, `x-api-key`, `tool_use`/`tool_result`), declared-template tool
+  calling (`qwen3-chatml`, `qwen35-chatml`; explicit refusal on non-tool
+  templates), and token-level logit-masked JSON / JSON-Schema enforcement.
 - **Cold first request** (worker start, full-payload identity check, GPU
   upload, first prefill): 1.13–1.26 s vs llama.cpp's 0.75–1.40 s in the
   same harness (0.8B).
@@ -157,25 +183,24 @@ met. The remaining ~4% is the at-512 GEMM kernel deficit (FFN down
 ## Quickstart
 
 ```bash
-scripts/build.sh         # cargo build + native ABI stub check
-scripts/test.sh          # fmt + clippy -D warnings + full test suite
-scripts/demo.sh          # end-to-end on a generated fixture
-scripts/fetch-llama.sh   # pinned llama.cpp reference + tm shim into .deps/
+scripts/build.sh          # cargo build + native ABI stub check
+scripts/test.sh           # fmt + clippy -D warnings + full test suite
+scripts/demo.sh           # end-to-end on a generated fixture
+scripts/package-macos.sh  # standalone Apple Silicon tarball + SHA256SUMS
+scripts/fetch-llama.sh    # pinned llama.cpp reference + tm shim into .deps/
 ```
 
 ```bash
 chine doctor                                    # device profile, honest labels
-chine inspect model.gguf                        # validate without loading weights
-chine import model.gguf --alias my-model        # atomic, resumable, verified
-chine plan my-model                             # admission, mode, assumptions
-chine run my-model --prompt "..." --engine chinecore --kernels metal
+chine pull Qwen/Qwen3-1.7B-GGUF:Q8_0            # hash-verified pull & import
+chine run ./model.gguf --prompt "..."           # direct .gguf run (Metal default)
+chine run my-model --prompt "..." --kv-precision q8_0 --context 16384
 chine run my-model --prompt "..." --speculative        # MTP greedy, opt-in
 chine run my-model --prompt "..." --speculative-lookup # universal n-gram greedy, opt-in
-chine serve --engine chinecore --kernels metal --decode-slots 4 --memory-budget 4GiB
-chine verify my-model --reference              # ChineCore vs llama.cpp logits
-chine bench my-model --engine chinecore          # labeled benchmark record
-chine serve --engine chinecore --kernels metal   # loopback API on 127.0.0.1:8378
-scripts/bench-baseline.sh model.gguf               # ABBA: ChineCore vs llama.cpp
+chine serve --decode-slots 4 --memory-budget 4GiB      # OpenAI + Anthropic API on 127.0.0.1:8378
+chine verify my-model --reference               # ChineCore vs llama.cpp logits
+chine bench my-model --engine chinecore         # labeled benchmark record
+scripts/bench-baseline.sh model.gguf            # ABBA: ChineCore vs llama.cpp
 ```
 
 `serve` accepts `--keep-alive 5m` (or `0`, or `forever`), per-request
@@ -194,11 +219,11 @@ constrained machines, not the architecture (ADR-006).
 
 | Unified memory | Strategy | State |
 | --- | --- | --- |
-| < 8 GB | Same admission and streaming strategies | unmeasured |
-| 8 GB | Compact weights, strict budgeting, selective streaming | budgeting and admission ✅; resident Metal ✅ (≤ 2B); CPU block streaming ✅ (dense Qwen3); GPU streaming ⛔ Phase 2 |
-| 16–24 GB | Hybrid resident and streamed execution, adaptive caching | ⛔ Phases 2–3 |
-| 32–48 GB | Larger resident models, fast prefill, speculative decoding | resident Metal ✅ (small models); speculation ✅ experimental (MTP greedy) |
-| 64–128 GB+ | Maximum resident execution, batching, low-latency decoding | ⛔ Phases 1, 4 |
+| < 8 GB | Same admission and partial-residency streaming strategies | unmeasured |
+| 8 GB | Compact weights, strict budgeting, partial GPU residency | budgeting & admission ✅; resident Metal ✅ (≤ 2B); GPU partial residency (`StreamedDense`) ✅; CPU block streaming ✅ (dense Qwen3) |
+| 16–24 GB | Resident mid-size models, hybrid partial residency, Q8_0 KV | engine & planner implemented; physical tier unmeasured ⛔ G2 |
+| 32–48 GB | Larger resident & MoE models, fast prefill, speculative decoding | unified Metal engine + `qwen3moe` + speculation implemented; physical tier unmeasured ⛔ G2 |
+| 64–128 GB+ | Maximum resident execution, concurrent batching, low-latency decoding | engine + batching implemented; physical tier unmeasured ⛔ G2 |
 
 8 GB is the tier with measured records — one MacBook Air M3; every other
 tier is unmeasured until a record exists ([docs/claims.md](docs/claims.md),
@@ -210,18 +235,18 @@ ADR-006).
 | --- | --- |
 | `doctor`: device profile from the system; unavailable signals are labeled, never guessed | ✅ |
 | `inspect`: GGUF v2/v3 and Safetensors, validated with checked arithmetic before any allocation | ✅ |
-| `import` / `pack`: resumable chunked-digest imports, atomic publish, lossless packer with per-tile checksums | ✅ |
-| `plan`: `R + U + H ≤ B` admission, KV math, mode selection, typed infeasibility, recorded assumptions | ✅ |
-| `run` / `serve`: isolated worker, framed protocol, streaming, cancellation, bounded queue, loopback HTTP with bearer auth and SSE | ✅ |
+| `pull` / `import` / `pack`: hash-verified Hugging Face/URL pull, resumable chunked-digest imports, atomic publish, lossless packer | ✅ |
+| `plan`: `R + U + H ≤ B` admission, KV math (`f32`/`f16`/`q8_0`), mode selection, partial-residency sizing, typed infeasibility | ✅ |
+| `run` / `serve`: direct `.gguf` run, isolated worker, OpenAI `/v1/chat/completions` + Anthropic `/v1/messages`, tool calling, JSON-Schema enforcement, streaming, cancellation, bearer/`x-api-key` auth | ✅ |
 | `verify`: resident vs streamed, and ChineCore vs llama.cpp on identical token IDs with registered tolerances | ✅ |
 | `bench`: standard-v1 records with cache-state labels and caveats | ✅ |
-| Governor: Normal / Constrained / Paused / Draining / Failed, driven by real memory-pressure and thermal signals | ✅ |
-| Qwen3.5 hybrid on Metal (unified engine): Gated DeltaNet and gated attention, packed f16 KV, batched prefill, device greedy sampling | ✅ experimental; chat and raw completion (pinned 0.8B and 2B templates, text-only subset, thinking off by default) |
-| Dense Qwen3 on Metal (unified engine): f32 or packed f16 KV, batched prefill, device greedy sampling | ✅ experimental; qualified on the pinned Qwen3-0.6B (CPU oracle and llama.cpp envelopes) |
-| Gemma 3 text on Metal (unified engine, ADR-013): sliding-window attention, sandwich norms, GeGLU; raw completion + chat (`gemma3-turns` template recognized, `/v1/chat/completions` gated) | ✅ experimental; logits match pinned llama.cpp Metal (max diff ≤ 0.022–0.026 on the Q8_0 pin, ≤ 0.0114 on the Q4_0 pin); chat renders byte-exactly like Jinja2 and answers on the real pin (image content refused) |
+| Governor: Normal / Constrained / Paused / Draining / Failed, driven by real memory-pressure and thermal signals (evicts LRU prefix cache on trim) | ✅ |
+| Qwen3.5 hybrid, dense Qwen3, Gemma 3 text on Metal (unified engine): resident + `StreamedDense` partial residency, `f32`/`f16`/`q8_0` KV, batched prefill, prefix LRU, lookup/MTP greedy speculation, concurrent decode batching | ✅ experimental; real-artifact verified on M3 8 GB |
+| Llama / Mistral / DeepSeek-Llama (`llama`) & Qwen3-MoE (`qwen3moe`) on Metal (unified engine) | ✅ experimental (fixture + CPU-oracle verified; real-artifact pins pending ⛔ G2) |
 | Dense Qwen3 on CPU: scalar f32 oracle and NEON Q8_0/F16 kernels, bounded weight streaming | ✅ experimental |
+| Packaging: `scripts/package-macos.sh` (system-only linkage verified) + `packaging/chine.rb` Homebrew formula | ✅ local unsigned build; Developer ID signing & notarization ⛔ G5 |
 | Formats executed | CPU: F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q4_K, Q5_K, Q6_K. Metal: F32, F16, Q8_0, Q4_0, Q4_1, Q4_K, Q5_K, Q6_K. Other K-quants (Q2/Q3/Q8_K) and IQ formats are refused with a typed error |
-| GPU partial residency and streaming, MoE execution, compressed (Bonsai) execution | ⛔ Phases 2–3 |
+| Expert-level `StreamedMoe`, `temperature > 0` speculative sampling, vision/multimodal, compressed (Bonsai) execution | ⛔ Phases 2–3 |
 
 ## Architecture
 

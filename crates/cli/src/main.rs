@@ -168,8 +168,8 @@ enum Cmd {
         /// never for arithmetic diagnostics). Requires --engine llama.
         #[arg(long)]
         gpu_layers: Option<i32>,
-        /// Kernel implementation for chinecore: auto (default; NEON where
-        /// available), scalar (force the reference kernels), neon, metal.
+        /// Kernel implementation for chinecore: auto (default; Metal on Apple
+        /// Silicon, NEON on CPU), scalar (force the reference kernels), neon, metal.
         #[arg(long)]
         kernels: Option<String>,
         /// Weight-block storage for chinecore: auto (default; map when
@@ -225,8 +225,8 @@ enum Cmd {
         /// never for arithmetic diagnostics). Requires --engine llama.
         #[arg(long)]
         gpu_layers: Option<i32>,
-        /// Kernel implementation for chinecore: auto (default; NEON where
-        /// available), scalar (force the reference kernels), neon, metal.
+        /// Kernel implementation for chinecore: auto (default; Metal on Apple
+        /// Silicon, NEON on CPU), scalar (force the reference kernels), neon, metal.
         #[arg(long)]
         kernels: Option<String>,
         /// Weight-block storage for chinecore: auto (default; map when
@@ -345,8 +345,8 @@ enum Cmd {
         /// never for arithmetic diagnostics). Requires --engine llama.
         #[arg(long)]
         gpu_layers: Option<i32>,
-        /// Kernel implementation for chinecore: auto (default; NEON where
-        /// available), scalar (force the reference kernels), neon, metal.
+        /// Kernel implementation for chinecore: auto (default; Metal on Apple
+        /// Silicon, NEON on CPU), scalar (force the reference kernels), neon, metal.
         #[arg(long)]
         kernels: Option<String>,
         /// Weight-block storage for chinecore: auto (default; map when

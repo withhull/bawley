@@ -200,6 +200,15 @@ impl ChineCore {
         if requested == applied {
             return 0;
         }
+        if let Some(engine) = self.engine.as_ref() {
+            let evicted = engine.model.clear_prefix_lru();
+            engine
+                .counters
+                .trims_applied
+                .fetch_add(1, Ordering::Relaxed);
+            self.applied_trim_epoch.store(requested, Ordering::Relaxed);
+            return evicted;
+        }
         let Some(loaded) = self.loaded.as_ref() else {
             self.applied_trim_epoch.store(requested, Ordering::Relaxed);
             return 0;
