@@ -246,17 +246,18 @@ impl InferenceBackend for ChineCore {
                 "qwen35".to_string(),
                 "gemma3".to_string(),
                 "llama".to_string(),
+                "qwen3moe".to_string(),
             ],
-            moe: false,
+            moe: true,
             hybrid: true,
             ternary: false,
             requires_gpu: false,
             notes: vec![
                 "Stage 0: dense Qwen3 GGUF, scalar f32 reference kernels, bounded weight streaming (ADR-005)"
                     .to_string(),
-                "Metal (--kernels metal): the unified engine (ADR-011) serves dense qwen3 (f32 or f16 KV) and qwen35 (packed f16 KV), resident, batched prefill"
+                "Metal (--kernels metal): unified engine serves dense qwen3/llama, hybrid qwen35, sliding-window gemma3, and sparse qwen3moe (exact top-K, zero dropped experts)"
                     .to_string(),
-                "MoE and ternary profiles remain separately gated; routing is never substituted"
+                "Ternary profiles remain separately gated; routing is never substituted"
                     .to_string(),
             ],
         }
@@ -530,6 +531,22 @@ impl InferenceBackend for ChineCore {
         }
         if insp.arch_id().as_deref() == Some("llama") {
             return self.load_llama_engine(
+                plan,
+                artifact,
+                &opts,
+                metal_mode,
+                &insp,
+                &artifact_file,
+                EngineLoadContext {
+                    payload,
+                    content_verified,
+                    counters,
+                    load_start,
+                },
+            );
+        }
+        if insp.arch_id().as_deref() == Some("qwen3moe") {
+            return self.load_qwen3moe_engine(
                 plan,
                 artifact,
                 &opts,
@@ -2309,6 +2326,60 @@ impl ChineCore {
         let decode_slots = opts.decode_slots.unwrap_or(1);
         let prefix_cache = opts.prefix_cache.unwrap_or(decode_slots <= 1);
         let kernel_id = format!("E01:llama+{}:metal", dominant_weight_quant(insp));
+        self.load_engine(
+            plan,
+            artifact,
+            insp,
+            graph,
+            &source,
+            kv,
+            prefix_cache,
+            opts.speculative.unwrap_or(false),
+            opts.speculative_lookup.unwrap_or(false),
+            decode_slots,
+            engine_gemm_f16_operands(opts)?,
+            &kernel_id,
+            ctx,
+        )
+    }
+
+    /// Load a verified Qwen3-MoE (`qwen3moe`, ADR-014 item 6) artifact onto
+    /// the unified Metal engine with exact top-K routing (zero dropped experts).
+    #[allow(clippy::too_many_arguments)]
+    fn load_qwen3moe_engine(
+        &mut self,
+        plan: &ExecutionPlan,
+        artifact: &ArtifactRef,
+        opts: &ChineCoreOptions,
+        metal_mode: bool,
+        insp: &chine_manifest::gguf::GgufInspection,
+        artifact_file: &std::fs::File,
+        ctx: EngineLoadContext,
+    ) -> Result<String> {
+        if !metal_mode {
+            return Err(ChineError::new(
+                ErrorCode::UnsupportedArchitecture,
+                "qwen3moe runs on the unified engine's Metal path only; there is no CPU path for it",
+            )
+            .with_action("Select --kernels metal."));
+        }
+        check_resident_engine_options(plan, opts)?;
+        let kv = match opts.kv_precision.as_deref() {
+            None | Some("f16") => KvCache::F16,
+            Some("f32") => KvCache::F32,
+            Some("q8_0") => KvCache::Q8_0,
+            Some(other) => {
+                return Err(ChineError::new(
+                    ErrorCode::InvalidRequest,
+                    format!("unknown kv_precision {other:?}; use \"f32\", \"f16\", or \"q8_0\""),
+                ))
+            }
+        };
+        let graph = crate::engine::adapters::qwen3moe(insp)?;
+        let source = crate::engine::GgufWeights::with_inspection(artifact_file, insp)?;
+        let decode_slots = opts.decode_slots.unwrap_or(1);
+        let prefix_cache = opts.prefix_cache.unwrap_or(decode_slots <= 1);
+        let kernel_id = format!("ADR014:qwen3moe+{}:metal", dominant_weight_quant(insp));
         self.load_engine(
             plan,
             artifact,

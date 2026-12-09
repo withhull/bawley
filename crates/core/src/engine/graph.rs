@@ -74,6 +74,17 @@ pub enum MixerSpec {
     GatedDeltaNet(GatedDeltaNetSpec),
 }
 
+/// Optional shared expert accompanying a routed MoE block (e.g. Qwen3.5-MoE).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SharedExpertSpec {
+    pub gate: Tensor,
+    pub up: Tensor,
+    pub down: Tensor,
+    pub width: usize,
+    /// Optional scalar gate vector `[hidden]` (`sigmoid(dot(gate_inp, h))`).
+    pub gate_inp: Option<Tensor>,
+}
+
 /// The feed-forward block of a layer.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FfnSpec {
@@ -91,6 +102,21 @@ pub enum FfnSpec {
         down: Tensor,
         width: usize,
     },
+    /// Sparse Mixture-of-Experts SwiGLU (ADR-014 item 6): exact softmax over
+    /// all `expert_count` router logits, deterministic top-K (`expert_used`)
+    /// execution with zero dropped experts, optional top-K renormalization,
+    /// and optional shared expert.
+    Moe {
+        router: Tensor,
+        gate_exps: Tensor,
+        up_exps: Tensor,
+        down_exps: Tensor,
+        expert_count: usize,
+        expert_used: usize,
+        width: usize,
+        norm_topk_prob: bool,
+        shared: Option<SharedExpertSpec>,
+    },
 }
 
 /// Gate activation of a gated FFN.
@@ -101,21 +127,31 @@ pub enum GluActivation {
 }
 
 impl FfnSpec {
-    /// `(gate, up, down, width, activation)`.
-    pub fn parts(&self) -> (Tensor, Tensor, Tensor, usize, GluActivation) {
+    /// Intermediate FFN width used for scratch sizing (`0` for MoE since MoE
+    /// owns its own per-expert scratch sized to `expert_ffn`).
+    pub fn dense_width(&self) -> usize {
+        match self {
+            Self::SwiGlu { width, .. } | Self::GeGlu { width, .. } => *width,
+            Self::Moe { .. } => 0,
+        }
+    }
+
+    /// `(gate, up, down, width, activation)` for dense gated FFN variants.
+    pub fn dense_parts(&self) -> Option<(Tensor, Tensor, Tensor, usize, GluActivation)> {
         match self {
             Self::SwiGlu {
                 gate,
                 up,
                 down,
                 width,
-            } => (*gate, *up, *down, *width, GluActivation::Silu),
+            } => Some((*gate, *up, *down, *width, GluActivation::Silu)),
             Self::GeGlu {
                 gate,
                 up,
                 down,
                 width,
-            } => (*gate, *up, *down, *width, GluActivation::GeluTanh),
+            } => Some((*gate, *up, *down, *width, GluActivation::GeluTanh)),
+            Self::Moe { .. } => None,
         }
     }
 }

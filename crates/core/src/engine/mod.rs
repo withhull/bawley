@@ -23,6 +23,11 @@ pub trait WeightSource {
     fn tensor_type_id(&self, tensor_index: usize) -> Result<u32>;
     /// `(in_dim, out_dim)` in GGUF order (`out_dim` 1 for vectors).
     fn tensor_dims(&self, tensor_index: usize) -> Result<(u64, u64)>;
+    /// Third dimension for stacked 3-D tensors (`1` for 1-D/2-D, `expert_count`
+    /// for MoE expert weight stacks `[in_dim, out_dim, expert_count]`).
+    fn tensor_slices(&self, _tensor_index: usize) -> Result<u64> {
+        Ok(1)
+    }
     fn tensor_bytes(&self, tensor_index: usize) -> Result<u64>;
     /// Fill `dst` with `dst.len()` bytes of the tensor from `offset`
     /// (bounded staging; the caller sizes `dst`).
@@ -76,6 +81,10 @@ impl WeightSource for GgufWeights {
     fn tensor_dims(&self, tensor_index: usize) -> Result<(u64, u64)> {
         let m = self.meta_of(tensor_index)?;
         Ok((m.in_dim, m.out_dim))
+    }
+
+    fn tensor_slices(&self, tensor_index: usize) -> Result<u64> {
+        Ok(self.meta_of(tensor_index)?.slice_count)
     }
 
     fn tensor_bytes(&self, tensor_index: usize) -> Result<u64> {

@@ -579,6 +579,19 @@ int ch_metal_qwen35_attention_off(ch_metal_ctx *ctx, ch_metal_buffer *q, uint32_
                                   uint32_t group, float scale, uint32_t window, int kv_fmt,
                                   char *err, size_t err_cap);
 
+/* Offset-aware GEMV over any supported GGML weight type_id (0=F32, 1=F16,
+ * 2=Q4_0, 3=Q4_1, 8=Q8_0, 12=Q4_K, 13=Q5_K, 14=Q6_K) for MoE stacked expert
+ * slices and streamed-layer staging buffers. */
+int ch_metal_gemv_off(ch_metal_ctx *ctx, uint32_t type_id, ch_metal_buffer *w, uint64_t w_off_bytes,
+                      ch_metal_buffer *x, uint64_t x_off_bytes, ch_metal_buffer *y,
+                      uint64_t y_off_bytes, uint32_t rows, uint32_t cols, char *err,
+                      size_t err_cap);
+
+/* Offset-aware f32 AXPY: y[y_off..] += alpha * a[a_off..] over n f32 elems. */
+int ch_metal_f32_axpy_off(ch_metal_ctx *ctx, ch_metal_buffer *a, uint64_t a_off_bytes,
+                          ch_metal_buffer *y, uint64_t y_off_bytes, float alpha, uint32_t n,
+                          char *err, size_t err_cap);
+
 #ifdef __cplusplus
 }
 #endif

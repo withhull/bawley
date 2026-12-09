@@ -5111,3 +5111,119 @@ fn rope_interleaved_matches_cpu_reference_chunk_and_off() {
         .fold(0.0f32, f32::max);
     assert!(off_diff < 1e-6, "interleaved off diff={off_diff}");
 }
+
+#[test]
+fn gemv_off_and_axpy_off_match_direct_slices_across_quant_types() {
+    let Some(ctx) = metal_context() else { return };
+    let (rows, cols, experts) = (48usize, 64usize, 4usize);
+    // Test F16 (1), Q4_0 (2), Q8_0 (8) stacked expert slices with non-zero x/y offsets.
+    let xs: Vec<f32> = (0..3 * cols)
+        .map(|i| ((i as f32) * 0.13).sin() * 0.7)
+        .collect();
+    let xb = ctx.buffer(xs.len() * 4, true).unwrap();
+    xb.upload(0, &f32_bytes(&xs)).unwrap();
+
+    for (type_id, slice_bytes_fn) in [
+        (
+            8u32,
+            Box::new(|e: usize| boundary_weights(rows, cols, 10 + e as u64))
+                as Box<dyn Fn(usize) -> Vec<u8>>,
+        ),
+        (
+            2u32,
+            Box::new(|e: usize| boundary_q4_0_weights(rows, cols, 30 + e as u64)),
+        ),
+        (
+            1u32,
+            Box::new(|e: usize| {
+                let mut raw = Vec::with_capacity(rows * cols * 2);
+                for i in 0..rows * cols {
+                    let v = (((i + e * 17) as f32) * 0.07).cos() * 0.5;
+                    raw.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
+                }
+                raw
+            }),
+        ),
+    ] {
+        let slices: Vec<Vec<u8>> = (0..experts).map(&slice_bytes_fn).collect();
+        let stride = slices[0].len();
+        let mut stacked = Vec::with_capacity(stride * experts);
+        for s in &slices {
+            stacked.extend_from_slice(s);
+        }
+        let wb = ctx.buffer(stacked.len(), true).unwrap();
+        wb.upload(0, &stacked).unwrap();
+
+        let yb_off = ctx.buffer(3 * rows * 4, true).unwrap();
+        yb_off.zero(0, yb_off.len()).unwrap();
+        let acc = ctx.buffer(3 * rows * 4, true).unwrap();
+        acc.zero(0, acc.len()).unwrap();
+
+        let expert = 2usize;
+        let tok_row = 1usize;
+        ctx.gemv_off(
+            type_id,
+            &wb,
+            (expert * stride) as u64,
+            &xb,
+            (tok_row * cols * 4) as u64,
+            &yb_off,
+            (tok_row * rows * 4) as u64,
+            rows as u32,
+            cols as u32,
+        )
+        .unwrap();
+        ctx.f32_axpy_off(
+            &yb_off,
+            (tok_row * rows * 4) as u64,
+            &acc,
+            (tok_row * rows * 4) as u64,
+            0.75,
+            rows as u32,
+        )
+        .unwrap();
+        ctx.fence().unwrap();
+
+        // Direct slice reference.
+        let wb_direct = ctx.buffer(stride, true).unwrap();
+        wb_direct.upload(0, &slices[expert]).unwrap();
+        let xb_direct = ctx.buffer(cols * 4, true).unwrap();
+        xb_direct
+            .upload(0, &f32_bytes(&xs[tok_row * cols..(tok_row + 1) * cols]))
+            .unwrap();
+        let yb_direct = ctx.buffer(rows * 4, true).unwrap();
+        match type_id {
+            8 => ctx
+                .q8_0_gemv(&wb_direct, &xb_direct, &yb_direct, rows as u32, cols as u32)
+                .unwrap(),
+            2 => ctx
+                .q4_0_gemv(&wb_direct, &xb_direct, &yb_direct, rows as u32, cols as u32)
+                .unwrap(),
+            1 => ctx
+                .f16_gemv(&wb_direct, &xb_direct, &yb_direct, rows as u32, cols as u32)
+                .unwrap(),
+            _ => unreachable!(),
+        }
+        ctx.fence().unwrap();
+
+        let mut got_raw = vec![0u8; rows * 4];
+        let mut ref_raw = vec![0u8; rows * 4];
+        let mut acc_raw = vec![0u8; rows * 4];
+        yb_off.download(tok_row * rows * 4, &mut got_raw).unwrap();
+        yb_direct.download(0, &mut ref_raw).unwrap();
+        acc.download(tok_row * rows * 4, &mut acc_raw).unwrap();
+        assert_eq!(
+            got_raw, ref_raw,
+            "type_id {type_id}: gemv_off must be bit-identical"
+        );
+        for i in 0..rows {
+            let g = f32::from_le_bytes(got_raw[4 * i..4 * i + 4].try_into().unwrap());
+            let a = f32::from_le_bytes(acc_raw[4 * i..4 * i + 4].try_into().unwrap());
+            assert!(
+                (a - 0.75 * g).abs() < 1e-6,
+                "axpy_off mismatch at {i}: {a} vs {}",
+                0.75 * g
+            );
+        }
+    }
+}

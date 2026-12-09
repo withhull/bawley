@@ -16,7 +16,8 @@ use chine_metal::{
 };
 
 use super::graph::{
-    AttentionSpec, FfnSpec, GatedDeltaNetSpec, GluActivation, MixerSpec, ModelGraph, Tensor,
+    AttentionSpec, FfnSpec, GatedDeltaNetSpec, GluActivation, MixerSpec, ModelGraph,
+    SharedExpertSpec, Tensor,
 };
 use super::WeightSource;
 use crate::qwen35_gpu::{f32_bytes, GpuAllocPlan, Qwen35Gpu, STAGING_CHUNK_BYTES};
@@ -437,6 +438,8 @@ struct PrefillWidths {
     /// Chunk-wide attention core: q / gate rows and score rows.
     aq: usize,
     ascr: usize,
+    /// Maximum router expert count across MoE layers (0 for dense models).
+    moe_experts: usize,
 }
 
 impl PrefillWidths {
@@ -473,7 +476,10 @@ impl PrefillWidths {
                     w.ascr = w.ascr.max(a.heads * capacity);
                 }
             }
-            w.ffn = w.ffn.max(layer.ffn.parts().3);
+            w.ffn = w.ffn.max(layer.ffn.dense_width());
+            if let FfnSpec::Moe { expert_count, .. } = &layer.ffn {
+                w.moe_experts = w.moe_experts.max(*expert_count);
+            }
         }
         w
     }
@@ -544,18 +550,31 @@ struct PrefillScratch {
     aq: MetalBuffer,
     ag: MetalBuffer,
     ascr: MetalBuffer,
+    /// Shared batched router logits `[prefill_batch, max_experts]` for MoE
+    /// layers (`None` for dense models: zero overhead on dense plans).
+    moe_router: Option<MetalBuffer>,
 }
 
 impl PrefillScratch {
     fn plan(graph: &ModelGraph, capacity: usize, p: &mut Plan) {
-        for elems in PrefillWidths::of(graph, capacity).sizes() {
+        let w = PrefillWidths::of(graph, capacity);
+        for elems in w.sizes() {
             p.scratch_f32(elems);
+        }
+        if w.moe_experts > 0 {
+            p.scratch_f32(w.prefill_batch() * w.moe_experts);
         }
     }
 
     fn load(gpu: &Qwen35Gpu, graph: &ModelGraph, capacity: usize) -> Result<Self> {
+        let w = PrefillWidths::of(graph, capacity);
         let [x, h, h2, a, b, c, d, e, proj, d2, g, u, gconv, gq, gk, gv, gbeta, ggate, gout, aq, ag, ascr] =
-            PrefillWidths::of(graph, capacity).sizes();
+            w.sizes();
+        let moe_router = if w.moe_experts > 0 {
+            Some(zeros(gpu, w.prefill_batch() * w.moe_experts)?)
+        } else {
+            None
+        };
         Ok(Self {
             x: zeros(gpu, x)?,
             h: zeros(gpu, h)?,
@@ -579,6 +598,7 @@ impl PrefillScratch {
             aq: zeros(gpu, aq)?,
             ag: zeros(gpu, ag)?,
             ascr: zeros(gpu, ascr)?,
+            moe_router,
         })
     }
 }
@@ -608,7 +628,12 @@ impl SwiGluBlock {
         src: &dyn WeightSource,
         p: &mut Plan,
     ) -> Result<()> {
-        let (gate, up, down, width, _) = spec.parts();
+        let Some((gate, up, down, width, _)) = spec.dense_parts() else {
+            return Err(ChineError::new(
+                ErrorCode::Internal,
+                "SwiGluBlock::plan called on non-dense FFN",
+            ));
+        };
         p.weights += Matrix::plan(src, gate)? + Matrix::plan(src, up)? + Matrix::plan(src, down)?;
         if let Some(n) = out_norm {
             p.weights_f32(vector_len(src, n)?);
@@ -627,7 +652,12 @@ impl SwiGluBlock {
         hidden: usize,
         eps: f32,
     ) -> Result<Self> {
-        let (gate, up, down, width, act) = spec.parts();
+        let Some((gate, up, down, width, act)) = spec.dense_parts() else {
+            return Err(ChineError::new(
+                ErrorCode::Internal,
+                "SwiGluBlock::load called on non-dense FFN",
+            ));
+        };
         Ok(Self {
             gate: Matrix::load(gpu, src, gate)?,
             up: Matrix::load(gpu, src, up)?,
@@ -695,6 +725,546 @@ impl SwiGluBlock {
             ctx.norm_add(&s.d2, w, &s.x, &s.x, nn, hidden as u32, self.eps)
         } else {
             ctx.f32_axpy(&s.d2, &s.x, 1.0, (n * hidden) as u32)
+        }
+    }
+}
+
+/// 3-D stacked expert weight tensor `[in_dim, out_dim, slices]` uploaded raw
+/// into one GPU buffer; expert `e` occupies `[e * slice_bytes .. (e+1) * slice_bytes]`.
+struct StackedMatrix {
+    buf: MetalBuffer,
+    type_id: u32,
+    in_dim: u64,
+    out_dim: u64,
+    slices: usize,
+    slice_bytes: u64,
+}
+
+impl StackedMatrix {
+    fn plan(src: &dyn WeightSource, t: Tensor) -> Result<u64> {
+        src.tensor_bytes(t.index)
+    }
+
+    fn load(
+        gpu: &Qwen35Gpu,
+        src: &dyn WeightSource,
+        t: Tensor,
+        expected_slices: usize,
+    ) -> Result<Self> {
+        let total = src.tensor_bytes(t.index)?;
+        let type_id = src.tensor_type_id(t.index)?;
+        let (in_dim, out_dim) = src.tensor_dims(t.index)?;
+        let slices = src.tensor_slices(t.index)? as usize;
+        if slices != expected_slices || slices == 0 {
+            return Err(ChineError::new(
+                ErrorCode::InvalidArtifact,
+                format!(
+                    "expert tensor {} has {slices} slices, expected {expected_slices}",
+                    t.index
+                ),
+            ));
+        }
+        if !total.is_multiple_of(slices as u64) {
+            return Err(ChineError::new(
+                ErrorCode::InvalidArtifact,
+                format!(
+                    "expert tensor {} bytes ({total}) is not divisible by {slices} experts",
+                    t.index
+                ),
+            ));
+        }
+        if !matches!(type_id, 0 | 1 | 2 | 3 | 8 | 12 | 13 | 14) {
+            return Err(ChineError::new(
+                ErrorCode::UnsupportedQuantization,
+                format!(
+                    "MoE expert tensor {} has unsupported GGML type {type_id}",
+                    t.index
+                ),
+            ));
+        }
+        let buf = gpu.buffer_uninit(total as usize)?;
+        let mut stage = vec![0u8; STAGING_CHUNK_BYTES.min(total as usize).max(1)];
+        let mut off = 0usize;
+        while off < total as usize {
+            let n = STAGING_CHUNK_BYTES.min(total as usize - off);
+            src.read_tensor_into(t.index, off as u64, &mut stage[..n])?;
+            buf.upload(off, &stage[..n])?;
+            off += n;
+        }
+        Ok(Self {
+            buf,
+            type_id,
+            in_dim,
+            out_dim,
+            slices,
+            slice_bytes: total / slices as u64,
+        })
+    }
+
+    fn gemv_slice(
+        &self,
+        gpu: &Qwen35Gpu,
+        slice: usize,
+        x: &MetalBuffer,
+        x_off_bytes: u64,
+        y: &MetalBuffer,
+        y_off_bytes: u64,
+    ) -> Result<()> {
+        debug_assert!(slice < self.slices);
+        let w_off = (slice as u64) * self.slice_bytes;
+        gpu.context().gemv_off(
+            self.type_id,
+            &self.buf,
+            w_off,
+            x,
+            x_off_bytes,
+            y,
+            y_off_bytes,
+            self.out_dim as u32,
+            self.in_dim as u32,
+        )
+    }
+}
+
+/// Exact MoE router top-K selection: full softmax over all `logits.len()`
+/// experts (f64 accumulation), deterministic lowest-index tie-breaking, zero
+/// dropped experts, and optional top-K probability renormalization.
+fn route_topk(logits: &[f32], k: usize, norm_topk_prob: bool) -> Result<Vec<(usize, f32)>> {
+    if logits.is_empty() || k == 0 || k > logits.len() {
+        return Err(ChineError::new(
+            ErrorCode::Internal,
+            format!("invalid MoE routing: {} logits, k={k}", logits.len()),
+        ));
+    }
+    let mut max_v = f32::NEG_INFINITY;
+    for &v in logits {
+        if !v.is_finite() {
+            return Err(ChineError::new(
+                ErrorCode::Internal,
+                "MoE router produced non-finite logits",
+            ));
+        }
+        if v > max_v {
+            max_v = v;
+        }
+    }
+    let mut probs: Vec<(usize, f64)> = Vec::with_capacity(logits.len());
+    let mut sum = 0.0f64;
+    for (idx, &v) in logits.iter().enumerate() {
+        let p = ((v - max_v) as f64).exp();
+        probs.push((idx, p));
+        sum += p;
+    }
+    if sum <= 0.0 || !sum.is_finite() {
+        return Err(ChineError::new(
+            ErrorCode::Internal,
+            "MoE router softmax denominator is non-finite",
+        ));
+    }
+    for (_, p) in &mut probs {
+        *p /= sum;
+    }
+    probs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    probs.truncate(k);
+    if norm_topk_prob {
+        let top_sum: f64 = probs.iter().map(|(_, p)| *p).sum();
+        if top_sum > 0.0 {
+            for (_, p) in &mut probs {
+                *p /= top_sum;
+            }
+        }
+    }
+    Ok(probs.into_iter().map(|(i, p)| (i, p as f32)).collect())
+}
+
+struct SharedExpertBlock {
+    gate: Matrix,
+    up: Matrix,
+    down: Matrix,
+    gate_inp: Option<MetalBuffer>,
+    gate_scalar: Option<MetalBuffer>,
+    g: MetalBuffer,
+    u: MetalBuffer,
+    width: usize,
+}
+
+impl SharedExpertBlock {
+    fn plan(spec: &SharedExpertSpec, src: &dyn WeightSource, p: &mut Plan) -> Result<()> {
+        p.weights += Matrix::plan(src, spec.gate)?
+            + Matrix::plan(src, spec.up)?
+            + Matrix::plan(src, spec.down)?;
+        if let Some(gi) = spec.gate_inp {
+            p.weights_f32(vector_len(src, gi)?);
+            p.scratch_f32(1);
+        }
+        p.scratch_f32(spec.width);
+        p.scratch_f32(spec.width);
+        Ok(())
+    }
+
+    fn load(gpu: &Qwen35Gpu, src: &dyn WeightSource, spec: &SharedExpertSpec) -> Result<Self> {
+        let gate_inp = spec.gate_inp.map(|t| vector(gpu, src, t)).transpose()?;
+        let gate_scalar = if gate_inp.is_some() {
+            Some(zeros(gpu, 1)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            gate: Matrix::load(gpu, src, spec.gate)?,
+            up: Matrix::load(gpu, src, spec.up)?,
+            down: Matrix::load(gpu, src, spec.down)?,
+            gate_inp,
+            gate_scalar,
+            g: zeros(gpu, spec.width)?,
+            u: zeros(gpu, spec.width)?,
+            width: spec.width,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_row(
+        &self,
+        gpu: &Qwen35Gpu,
+        h: &MetalBuffer,
+        h_off_bytes: u64,
+        out: &MetalBuffer,
+        x: &MetalBuffer,
+        x_off_bytes: u64,
+        hidden: usize,
+    ) -> Result<()> {
+        let ctx = gpu.context();
+        ctx.gemv_off(
+            self.gate.type_id,
+            &self.gate.buf,
+            0,
+            h,
+            h_off_bytes,
+            &self.g,
+            0,
+            self.gate.out_dim as u32,
+            self.gate.in_dim as u32,
+        )?;
+        ctx.gemv_off(
+            self.up.type_id,
+            &self.up.buf,
+            0,
+            h,
+            h_off_bytes,
+            &self.u,
+            0,
+            self.up.out_dim as u32,
+            self.up.in_dim as u32,
+        )?;
+        ctx.silu_mul(&self.g, &self.u, &self.g, self.width as u32)?;
+        ctx.gemv_off(
+            self.down.type_id,
+            &self.down.buf,
+            0,
+            &self.g,
+            0,
+            out,
+            0,
+            self.down.out_dim as u32,
+            self.down.in_dim as u32,
+        )?;
+        let scale = if let (Some(gi), Some(gs)) = (&self.gate_inp, &self.gate_scalar) {
+            ctx.gemv_off(0, gi, 0, h, h_off_bytes, gs, 0, 1, hidden as u32)?;
+            gpu.sync_point(|| {
+                let mut raw = [0u8; 4];
+                gs.download(0, &mut raw)?;
+                let dot = f32::from_le_bytes(raw);
+                Ok(1.0f32 / (1.0f32 + (-dot).exp()))
+            })?
+        } else {
+            1.0f32
+        };
+        ctx.f32_axpy_off(out, 0, x, x_off_bytes, scale, hidden as u32)
+    }
+}
+
+/// Sparse Mixture-of-Experts SwiGLU block (ADR-014 item 6): executes all
+/// `expert_used` routed experts with zero dropped experts and exact softmax
+/// weights, reusing the verified Metal GEMV pipelines at exact expert offsets.
+struct MoeFfnBlock {
+    router: Matrix,
+    gate_exps: StackedMatrix,
+    up_exps: StackedMatrix,
+    down_exps: StackedMatrix,
+    shared: Option<SharedExpertBlock>,
+    out_norm: Option<MetalBuffer>,
+    eps: f32,
+    expert_count: usize,
+    expert_used: usize,
+    width: usize,
+    norm_topk_prob: bool,
+    router_logits: MetalBuffer,
+    g: MetalBuffer,
+    u: MetalBuffer,
+    out: MetalBuffer,
+    acc: Option<MetalBuffer>,
+}
+
+impl MoeFfnBlock {
+    fn plan(
+        spec: &FfnSpec,
+        out_norm: Option<Tensor>,
+        hidden: usize,
+        src: &dyn WeightSource,
+        p: &mut Plan,
+    ) -> Result<()> {
+        let FfnSpec::Moe {
+            router,
+            gate_exps,
+            up_exps,
+            down_exps,
+            expert_count,
+            width,
+            shared,
+            ..
+        } = spec
+        else {
+            return Err(ChineError::new(
+                ErrorCode::Internal,
+                "MoeFfnBlock::plan called on non-MoE FFN",
+            ));
+        };
+        p.weights += Matrix::plan(src, *router)?
+            + StackedMatrix::plan(src, *gate_exps)?
+            + StackedMatrix::plan(src, *up_exps)?
+            + StackedMatrix::plan(src, *down_exps)?;
+        if let Some(sh) = shared {
+            SharedExpertBlock::plan(sh, src, p)?;
+        }
+        if let Some(n) = out_norm {
+            p.weights_f32(vector_len(src, n)?);
+            p.scratch_f32(hidden); // acc
+        }
+        p.scratch_f32(*expert_count); // router_logits
+        p.scratch_f32(*width); // g
+        p.scratch_f32(*width); // u
+        p.scratch_f32(hidden); // out
+        Ok(())
+    }
+
+    fn load(
+        gpu: &Qwen35Gpu,
+        src: &dyn WeightSource,
+        spec: &FfnSpec,
+        out_norm: Option<Tensor>,
+        hidden: usize,
+        eps: f32,
+    ) -> Result<Self> {
+        let FfnSpec::Moe {
+            router,
+            gate_exps,
+            up_exps,
+            down_exps,
+            expert_count,
+            expert_used,
+            width,
+            norm_topk_prob,
+            shared,
+        } = spec
+        else {
+            return Err(ChineError::new(
+                ErrorCode::Internal,
+                "MoeFfnBlock::load called on non-MoE FFN",
+            ));
+        };
+        let out_norm_buf = out_norm.map(|n| vector(gpu, src, n)).transpose()?;
+        let acc = if out_norm_buf.is_some() {
+            Some(zeros(gpu, hidden)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            router: Matrix::load(gpu, src, *router)?,
+            gate_exps: StackedMatrix::load(gpu, src, *gate_exps, *expert_count)?,
+            up_exps: StackedMatrix::load(gpu, src, *up_exps, *expert_count)?,
+            down_exps: StackedMatrix::load(gpu, src, *down_exps, *expert_count)?,
+            shared: shared
+                .as_ref()
+                .map(|sh| SharedExpertBlock::load(gpu, src, sh))
+                .transpose()?,
+            out_norm: out_norm_buf,
+            eps,
+            expert_count: *expert_count,
+            expert_used: *expert_used,
+            width: *width,
+            norm_topk_prob: *norm_topk_prob,
+            router_logits: zeros(gpu, *expert_count)?,
+            g: zeros(gpu, *width)?,
+            u: zeros(gpu, *width)?,
+            out: zeros(gpu, hidden)?,
+            acc,
+        })
+    }
+
+    fn decode(
+        &self,
+        gpu: &Qwen35Gpu,
+        h: &MetalBuffer,
+        x: &MetalBuffer,
+        hidden: usize,
+    ) -> Result<()> {
+        let ctx = gpu.context();
+        self.router.gemv(gpu, h, &self.router_logits)?;
+        let selected = gpu.sync_point(|| {
+            let mut raw = vec![0u8; self.expert_count * 4];
+            self.router_logits.download(0, &mut raw)?;
+            let logits: Vec<f32> = raw
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            route_topk(&logits, self.expert_used, self.norm_topk_prob)
+        })?;
+        let target = if let Some(acc) = &self.acc {
+            zero_fill(acc)?;
+            acc
+        } else {
+            x
+        };
+        for &(expert, weight) in &selected {
+            self.gate_exps.gemv_slice(gpu, expert, h, 0, &self.g, 0)?;
+            self.up_exps.gemv_slice(gpu, expert, h, 0, &self.u, 0)?;
+            ctx.silu_mul(&self.g, &self.u, &self.g, self.width as u32)?;
+            self.down_exps
+                .gemv_slice(gpu, expert, &self.g, 0, &self.out, 0)?;
+            ctx.f32_axpy(&self.out, target, weight, hidden as u32)?;
+        }
+        if let Some(sh) = &self.shared {
+            sh.run_row(gpu, h, 0, &self.out, target, 0, hidden)?;
+        }
+        if let (Some(w), Some(acc)) = (&self.out_norm, &self.acc) {
+            ctx.rmsnorm(acc, w, acc, 1, hidden as u32, self.eps)?;
+            ctx.f32_axpy(acc, x, 1.0, hidden as u32)?;
+        }
+        Ok(())
+    }
+
+    fn prefill(
+        &self,
+        gpu: &Qwen35Gpu,
+        s: &PrefillScratch,
+        n: usize,
+        hidden: usize,
+        exact: bool,
+    ) -> Result<()> {
+        let ctx = gpu.context();
+        let router_buf = s.moe_router.as_ref().ok_or_else(|| {
+            ChineError::new(
+                ErrorCode::Internal,
+                "MoE prefill missing moe_router scratch",
+            )
+        })?;
+        self.router.gemm(gpu, &s.h2, router_buf, n as u32, exact)?;
+        let per_tok = gpu.sync_point(|| {
+            let mut raw = vec![0u8; n * self.expert_count * 4];
+            router_buf.download(0, &mut raw)?;
+            let mut routes = Vec::with_capacity(n);
+            for t in 0..n {
+                let start = t * self.expert_count * 4;
+                let logits: Vec<f32> = raw[start..start + self.expert_count * 4]
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                    .collect();
+                routes.push(route_topk(&logits, self.expert_used, self.norm_topk_prob)?);
+            }
+            Ok(routes)
+        })?;
+        for (t, selected) in per_tok.iter().enumerate() {
+            let row_off = (t * hidden * 4) as u64;
+            let (target, target_off) = if let Some(acc) = &self.acc {
+                zero_fill(acc)?;
+                (acc, 0u64)
+            } else {
+                (&s.x, row_off)
+            };
+            for &(expert, weight) in selected {
+                self.gate_exps
+                    .gemv_slice(gpu, expert, &s.h2, row_off, &self.g, 0)?;
+                self.up_exps
+                    .gemv_slice(gpu, expert, &s.h2, row_off, &self.u, 0)?;
+                ctx.silu_mul(&self.g, &self.u, &self.g, self.width as u32)?;
+                self.down_exps
+                    .gemv_slice(gpu, expert, &self.g, 0, &self.out, 0)?;
+                ctx.f32_axpy_off(&self.out, 0, target, target_off, weight, hidden as u32)?;
+            }
+            if let Some(sh) = &self.shared {
+                sh.run_row(gpu, &s.h2, row_off, &self.out, target, target_off, hidden)?;
+            }
+            if let (Some(w), Some(acc)) = (&self.out_norm, &self.acc) {
+                ctx.rmsnorm(acc, w, acc, 1, hidden as u32, self.eps)?;
+                ctx.f32_axpy_off(acc, 0, &s.x, row_off, 1.0, hidden as u32)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+enum Ffn {
+    SwiGlu(SwiGluBlock),
+    Moe(Box<MoeFfnBlock>),
+}
+
+impl Ffn {
+    fn plan(
+        spec: &FfnSpec,
+        out_norm: Option<Tensor>,
+        hidden: usize,
+        src: &dyn WeightSource,
+        p: &mut Plan,
+    ) -> Result<()> {
+        match spec {
+            FfnSpec::SwiGlu { .. } | FfnSpec::GeGlu { .. } => {
+                SwiGluBlock::plan(spec, out_norm, hidden, src, p)
+            }
+            FfnSpec::Moe { .. } => MoeFfnBlock::plan(spec, out_norm, hidden, src, p),
+        }
+    }
+
+    fn load(
+        gpu: &Qwen35Gpu,
+        src: &dyn WeightSource,
+        spec: &FfnSpec,
+        out_norm: Option<Tensor>,
+        hidden: usize,
+        eps: f32,
+    ) -> Result<Self> {
+        match spec {
+            FfnSpec::SwiGlu { .. } | FfnSpec::GeGlu { .. } => Ok(Self::SwiGlu(SwiGluBlock::load(
+                gpu, src, spec, out_norm, hidden, eps,
+            )?)),
+            FfnSpec::Moe { .. } => Ok(Self::Moe(Box::new(MoeFfnBlock::load(
+                gpu, src, spec, out_norm, hidden, eps,
+            )?))),
+        }
+    }
+
+    fn decode(
+        &self,
+        gpu: &Qwen35Gpu,
+        h: &MetalBuffer,
+        x: &MetalBuffer,
+        hidden: usize,
+    ) -> Result<()> {
+        match self {
+            Self::SwiGlu(b) => b.decode(gpu, h, x, hidden),
+            Self::Moe(b) => b.decode(gpu, h, x, hidden),
+        }
+    }
+
+    fn prefill(
+        &self,
+        gpu: &Qwen35Gpu,
+        s: &PrefillScratch,
+        n: usize,
+        hidden: usize,
+        exact: bool,
+    ) -> Result<()> {
+        match self {
+            Self::SwiGlu(b) => b.prefill(gpu, s, n, hidden, exact),
+            Self::Moe(b) => b.prefill(gpu, s, n, hidden, exact),
         }
     }
 }
@@ -2011,7 +2581,7 @@ struct Layer {
     h2: MetalBuffer,
     proj: MetalBuffer,
     mixer: Mixer,
-    ffn: SwiGluBlock,
+    ffn: Ffn,
 }
 
 impl Layer {
@@ -2037,7 +2607,7 @@ impl Layer {
                 AttentionBlock::plan(a, src, capacity, opts.kv, opts.decode_slots, p)?
             }
         }
-        SwiGluBlock::plan(&spec.ffn, spec.ffn_out_norm, graph.hidden, src, p)
+        Ffn::plan(&spec.ffn, spec.ffn_out_norm, graph.hidden, src, p)
     }
 
     fn load(
@@ -2072,7 +2642,7 @@ impl Layer {
                     opts.decode_slots,
                 )?)),
             },
-            ffn: SwiGluBlock::load(
+            ffn: Ffn::load(
                 gpu,
                 src,
                 &spec.ffn,
@@ -7972,6 +8542,224 @@ mod lookup_tests {
             turn2.push(33);
             let hit = model.begin_request(&turn2).unwrap();
             assert_eq!(hit, prompt.len() + 1, "llama {kv:?}: live multi-turn hit");
+        }
+    }
+
+    #[test]
+    fn route_topk_enforces_exact_softmax_lowest_index_tiebreak_and_normalization() {
+        let out = route_topk(&[1.0, 1.0, 0.0, 2.0], 2, true).unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].0, 3);
+        assert_eq!(out[1].0, 0, "tie between 0 and 1 breaks to lowest index");
+        let sum: f32 = out.iter().map(|(_, w)| *w).sum();
+        assert!((sum - 1.0).abs() < 1e-6, "renormalized top-k sum={sum}");
+
+        let unnorm = route_topk(&[0.0, 0.0, 0.0, 0.0], 2, false).unwrap();
+        assert!((unnorm[0].1 - 0.25).abs() < 1e-6);
+        assert!((unnorm[1].1 - 0.25).abs() < 1e-6);
+
+        assert!(route_topk(&[f32::NAN, 1.0], 1, true).is_err());
+    }
+
+    #[test]
+    fn qwen3moe_graph_matches_cpu_moe_oracle_and_runs_all_kv_precisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("qwen3moe.gguf");
+        let cfg = chine_manifest::testing::SyntheticConfig::tiny_qwen3moe();
+        chine_manifest::testing::write_synthetic(&path, &cfg).unwrap();
+        let insp =
+            chine_manifest::gguf::inspect(&path, &chine_manifest::gguf::Limits::default()).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let graph = super::super::adapters::qwen3moe(&insp).unwrap();
+        assert_eq!(graph.architecture, "qwen3moe");
+        assert!(matches!(
+            graph.layers[0].ffn,
+            FfnSpec::Moe {
+                expert_count: 8,
+                expert_used: 2,
+                ..
+            }
+        ));
+
+        let src = super::super::GgufWeights::with_inspection(&file, &insp).unwrap();
+        let prompt = vec![3u32, 7, 11, 19];
+
+        // Independent CPU scalar MoE oracle for layer 0's FFN on a test vector,
+        // verifying that `MoeFfnBlock::decode` matches exact scalar math.
+        let Ok(gpu_oracle) = Qwen35Gpu::open() else {
+            return;
+        };
+        let FfnSpec::Moe {
+            router,
+            gate_exps,
+            up_exps,
+            down_exps,
+            expert_count,
+            expert_used,
+            width,
+            norm_topk_prob,
+            ..
+        } = &graph.layers[0].ffn
+        else {
+            panic!("expected MoE FFN");
+        };
+        let hidden = graph.hidden;
+        let moe_block = MoeFfnBlock::load(
+            &gpu_oracle,
+            &src,
+            &graph.layers[0].ffn,
+            None,
+            hidden,
+            graph.eps,
+        )
+        .unwrap();
+        let h_in: Vec<f32> = (0..hidden)
+            .map(|i| ((i as f32) * 0.21).sin() * 0.5)
+            .collect();
+        let h_buf = gpu_oracle.buffer(hidden * 4).unwrap();
+        let x_buf = gpu_oracle.buffer(hidden * 4).unwrap();
+        h_buf
+            .upload(
+                0,
+                &h_in
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        moe_block
+            .decode(&gpu_oracle, &h_buf, &x_buf, hidden)
+            .unwrap();
+        gpu_oracle.context().fence().unwrap();
+        let mut gpu_raw = vec![0u8; hidden * 4];
+        x_buf.download(0, &mut gpu_raw).unwrap();
+        let gpu_out: Vec<f32> = gpu_raw
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+
+        // Scalar CPU oracle: dequantize router + all 3D expert tensors and compute exact top-K.
+        let dequant_all = |t: Tensor| -> Vec<f32> {
+            let bytes_len = src.tensor_bytes(t.index).unwrap() as usize;
+            let mut raw = vec![0u8; bytes_len];
+            src.read_tensor_into(t.index, 0, &mut raw).unwrap();
+            let mut out = Vec::new();
+            crate::tensor::dequant_into(src.tensor_type_id(t.index).unwrap(), &raw, &mut out)
+                .unwrap();
+            out
+        };
+        let matvec = |w: &[f32], x: &[f32], rows: usize, cols: usize| -> Vec<f32> {
+            (0..rows)
+                .map(|r| {
+                    w[r * cols..(r + 1) * cols]
+                        .iter()
+                        .zip(x)
+                        .map(|(a, b)| a * b)
+                        .sum()
+                })
+                .collect()
+        };
+        let r_w = dequant_all(*router);
+        let g_w = dequant_all(*gate_exps);
+        let u_w = dequant_all(*up_exps);
+        let d_w = dequant_all(*down_exps);
+        let r_logits = matvec(&r_w, &h_in, *expert_count, hidden);
+        let selected = route_topk(&r_logits, *expert_used, *norm_topk_prob).unwrap();
+        let mut cpu_out = vec![0.0f32; hidden];
+        for (e, weight) in selected {
+            let gu_stride = width * hidden;
+            let g_vec = matvec(
+                &g_w[e * gu_stride..(e + 1) * gu_stride],
+                &h_in,
+                *width,
+                hidden,
+            );
+            let u_vec = matvec(
+                &u_w[e * gu_stride..(e + 1) * gu_stride],
+                &h_in,
+                *width,
+                hidden,
+            );
+            let act: Vec<f32> = g_vec
+                .iter()
+                .zip(&u_vec)
+                .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u)
+                .collect();
+            let d_vec = matvec(
+                &d_w[e * gu_stride..(e + 1) * gu_stride],
+                &act,
+                hidden,
+                *width,
+            );
+            for i in 0..hidden {
+                cpu_out[i] += weight * d_vec[i];
+            }
+        }
+        let oracle_diff = gpu_out
+            .iter()
+            .zip(&cpu_out)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            oracle_diff < 1e-4,
+            "MoeFfnBlock GPU vs scalar CPU oracle max_diff={oracle_diff}"
+        );
+
+        // Full model across F32, F16, and Q8_0 KV: ledger == plan, prefill == decode, prefix cache.
+        for kv in [KvCache::F32, KvCache::F16, KvCache::Q8_0] {
+            let Ok(gpu) = Qwen35Gpu::open() else {
+                return;
+            };
+            let opts = EngineOptions {
+                kv,
+                prefix_cache: true,
+                ..Default::default()
+            };
+            let plan = alloc_plan_with(&graph, &src, 64, opts).unwrap();
+            let model =
+                EngineModel::load_with(gpu, graph.clone(), &src, 64, plan.total(), opts).unwrap();
+            assert_eq!(
+                model.gpu.context().allocated_bytes(),
+                plan.total(),
+                "qwen3moe {kv:?}: ledger == plan"
+            );
+
+            let mut seq_logits = Vec::new();
+            for &tok in &prompt {
+                model.forward_token(tok, &mut seq_logits).unwrap();
+            }
+            let seq_next = model.forward_token_greedy(15).unwrap().unwrap();
+
+            model.reset().unwrap();
+            let mut chunk_logits = Vec::new();
+            model
+                .prefill_chunk(&prompt, true, &mut chunk_logits)
+                .unwrap();
+            let chunk_next = model.forward_token_greedy(15).unwrap().unwrap();
+
+            let max_diff = seq_logits
+                .iter()
+                .zip(&chunk_logits)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-3,
+                "qwen3moe {kv:?}: chunked prefill vs sequential decode max_diff={max_diff}"
+            );
+            assert_eq!(
+                seq_next, chunk_next,
+                "qwen3moe {kv:?}: greedy token mismatch"
+            );
+
+            let mut turn2 = prompt.clone();
+            turn2.push(15);
+            turn2.push(22);
+            let hit = model.begin_request(&turn2).unwrap();
+            assert_eq!(
+                hit,
+                prompt.len() + 1,
+                "qwen3moe {kv:?}: live multi-turn hit"
+            );
         }
     }
 }

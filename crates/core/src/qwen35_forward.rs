@@ -36,6 +36,9 @@ pub(crate) struct TensorMeta {
     pub(crate) type_id: u32,
     pub(crate) in_dim: u64,
     pub(crate) out_dim: u64,
+    /// Number of 2-D matrix slices (`1` for 1-D/2-D tensors; `expert_count`
+    /// for 3-D stacked MoE expert tensors `[in_dim, out_dim, expert_count]`).
+    pub(crate) slice_count: u64,
     pub(crate) row_bytes: u64,
     pub(crate) byte_size: u64,
 }
@@ -52,30 +55,37 @@ pub(crate) fn build_tensor_meta(
 
 impl TensorMeta {
     fn from_tensor(t: &GgufTensor, data_start: u64, file_len: u64) -> Result<Self> {
-        let (in_dim, out_dim) = match t.dims.len() {
-            1 => (t.dims[0], 1),
-            2 => (t.dims[0], t.dims[1]),
+        let (in_dim, out_dim, slice_count) = match t.dims.len() {
+            1 => (t.dims[0], 1, 1),
+            2 => (t.dims[0], t.dims[1], 1),
+            3 => (t.dims[0], t.dims[1], t.dims[2]),
             n => {
                 return Err(ChineError::new(
                     ErrorCode::InvalidArtifact,
                     format!(
-                        "tensor {:?} has {n} dims; ChineCore reads 1-D and 2-D tensors only",
+                        "tensor {:?} has {n} dims; ChineCore reads 1-D, 2-D, and 3-D tensors only",
                         t.name
                     ),
                 ));
             }
         };
-        if in_dim == 0 || out_dim == 0 || t.byte_size == 0 {
+        if in_dim == 0 || out_dim == 0 || slice_count == 0 || t.byte_size == 0 {
             return Err(ChineError::new(
                 ErrorCode::InvalidArtifact,
                 format!("tensor {:?} is empty", t.name),
             ));
         }
-        if !t.byte_size.is_multiple_of(out_dim) {
+        let total_rows = out_dim.checked_mul(slice_count).ok_or_else(|| {
+            ChineError::new(
+                ErrorCode::InvalidArtifact,
+                format!("tensor {:?} row count overflows", t.name),
+            )
+        })?;
+        if !t.byte_size.is_multiple_of(total_rows) {
             return Err(ChineError::new(
                 ErrorCode::InvalidArtifact,
                 format!(
-                    "tensor {:?} bytes {} are not a whole number of rows of {out_dim}",
+                    "tensor {:?} bytes {} are not a whole number of rows of {total_rows}",
                     t.name, t.byte_size
                 ),
             ));
@@ -98,7 +108,8 @@ impl TensorMeta {
             type_id: t.type_id,
             in_dim,
             out_dim,
-            row_bytes: t.byte_size / out_dim,
+            slice_count,
+            row_bytes: t.byte_size / total_rows,
             byte_size: t.byte_size,
         })
     }

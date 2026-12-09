@@ -4010,3 +4010,189 @@ int ch_metal_qwen35_attention_off(ch_metal_ctx *ctx, ch_metal_buffer *q, uint32_
                             err, err_cap, what);
 }
 
+static int ch_check_buffer_off(ch_metal_ctx *ctx, ch_metal_buffer *b, uint64_t off, size_t need,
+                               char *err, size_t cap, const char *name) {
+    if (b == NULL || b->owner != ctx) {
+        return ch_fail(err, cap, CH_METAL_ERR_UNSUPPORTED,
+                       [NSString stringWithFormat:@"%s: buffer does not belong to this context", name]);
+    }
+    if (need == 0 || off > (uint64_t)b->len || (uint64_t)need > (uint64_t)b->len - off) {
+        return ch_fail(err, cap, CH_METAL_ERR_BOUNDS,
+                       [NSString stringWithFormat:@"%s: buffer holds %zu bytes but off %llu + %zu are required",
+                                                  name, b->len, (unsigned long long)off, need]);
+    }
+    return CH_METAL_OK;
+}
+
+int ch_metal_f32_axpy_off(ch_metal_ctx *ctx, ch_metal_buffer *a, uint64_t a_off_bytes,
+                          ch_metal_buffer *y, uint64_t y_off_bytes, float alpha, uint32_t n,
+                          char *err, size_t err_cap) {
+    if (ch_check_ctx(ctx, err, err_cap, "f32_axpy_off") != CH_METAL_OK) {
+        return CH_METAL_ERR_UNSUPPORTED;
+    }
+    if (n == 0 || (a_off_bytes % 4u) != 0u || (y_off_bytes % 4u) != 0u) {
+        return ch_fail(err, err_cap, CH_METAL_ERR_BOUNDS,
+                       @"f32_axpy_off: invalid length or unaligned byte offset");
+    }
+    size_t need = (size_t)n * 4u;
+    if (ch_check_buffer_off(ctx, a, a_off_bytes, need, err, err_cap, "f32_axpy_off.a") != CH_METAL_OK ||
+        ch_check_buffer_off(ctx, y, y_off_bytes, need, err, err_cap, "f32_axpy_off.y") != CH_METAL_OK) {
+        return CH_METAL_ERR_BOUNDS;
+    }
+    @autoreleasepool {
+        ch_frame f;
+        id<MTLComputeCommandEncoder> enc = ch_frame_open(ctx, &f);
+        if (enc == nil) {
+            return ch_fail(err, err_cap, CH_METAL_ERR_INTERNAL, @"f32_axpy_off: no encoder");
+        }
+        [enc setComputePipelineState:ctx->pso_axpy];
+        [enc setBuffer:a->buffer offset:(NSUInteger)a_off_bytes atIndex:0];
+        [enc setBuffer:y->buffer offset:(NSUInteger)y_off_bytes atIndex:1];
+        [f.keep addObject:a->buffer];
+        [f.keep addObject:y->buffer];
+        [enc setBytes:&alpha length:sizeof(alpha) atIndex:2];
+        [enc setBytes:&n length:sizeof(n) atIndex:3];
+        NSUInteger tg = 256;
+        NSUInteger width = ctx->pso_axpy.threadExecutionWidth;
+        if (width > 0 && width < tg) { tg = width * 8; }
+        [enc dispatchThreads:MTLSizeMake((NSUInteger)n, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+        return ch_frame_commit(ctx, &f, err, err_cap, "f32_axpy_off");
+    }
+}
+
+int ch_metal_gemv_off(ch_metal_ctx *ctx, uint32_t type_id, ch_metal_buffer *w, uint64_t w_off_bytes,
+                      ch_metal_buffer *x, uint64_t x_off_bytes, ch_metal_buffer *y,
+                      uint64_t y_off_bytes, uint32_t rows, uint32_t cols, char *err,
+                      size_t err_cap) {
+    if (ch_check_ctx(ctx, err, err_cap, "gemv_off") != CH_METAL_OK) {
+        return CH_METAL_ERR_UNSUPPORTED;
+    }
+    if (rows == 0 || cols == 0 || (x_off_bytes % 4u) != 0u || (y_off_bytes % 4u) != 0u) {
+        return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED,
+                       @"gemv_off: invalid shape or unaligned x/y offset");
+    }
+    id<MTLComputePipelineState> pso = nil;
+    size_t w_need = 0;
+    NSUInteger groups = 0;
+    NSUInteger tg_threads = 64;
+    int need_simd32 = 1;
+    const char *label = "gemv_off";
+    switch (type_id) {
+        case 0: /* F32 */
+            if ((w_off_bytes % 4u) != 0u) {
+                return ch_fail(err, err_cap, CH_METAL_ERR_BOUNDS, @"gemv_off(f32): unaligned w_off");
+            }
+            w_need = (size_t)rows * (size_t)cols * 4u;
+            pso = ctx->pso_f32gemv;
+            groups = (NSUInteger)rows;
+            tg_threads = 32;
+            need_simd32 = 0;
+            label = "f32_gemv_off";
+            break;
+        case 1: /* F16 */
+            if ((w_off_bytes % 2u) != 0u) {
+                return ch_fail(err, err_cap, CH_METAL_ERR_BOUNDS, @"gemv_off(f16): unaligned w_off");
+            }
+            w_need = (size_t)rows * (size_t)cols * 2u;
+            pso = ctx->pso_f16gemv;
+            groups = (NSUInteger)rows;
+            tg_threads = 32;
+            need_simd32 = 0;
+            label = "f16_gemv_off";
+            break;
+        case 2: /* Q4_0 */
+            if ((cols % 32u) != 0u) {
+                return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED, @"gemv_off(q4_0): cols % 32 != 0");
+            }
+            w_need = (size_t)rows * ((size_t)cols / 32u) * 18u;
+            if (rows >= 2048u) {
+                pso = ctx->pso_q4gemv;
+                groups = ((NSUInteger)rows + 7u) / 8u;
+            } else {
+                pso = ctx->pso_q4gemv_one;
+                groups = ((NSUInteger)rows + 1u) / 2u;
+            }
+            label = "q4_0_gemv_off";
+            break;
+        case 3: /* Q4_1 */
+            if ((cols % 32u) != 0u) {
+                return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED, @"gemv_off(q4_1): cols % 32 != 0");
+            }
+            w_need = (size_t)rows * ((size_t)cols / 32u) * 20u;
+            pso = ctx->pso_q41gemv;
+            groups = ((NSUInteger)rows + 7u) / 8u;
+            label = "q4_1_gemv_off";
+            break;
+        case 8: /* Q8_0 */
+            if ((cols % 32u) != 0u) {
+                return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED, @"gemv_off(q8_0): cols % 32 != 0");
+            }
+            w_need = (size_t)rows * ((size_t)cols / 32u) * 34u;
+            pso = ctx->pso_q8gemv;
+            groups = ((NSUInteger)rows + 7u) / 8u;
+            label = "q8_0_gemv_off";
+            break;
+        case 12: /* Q4_K */
+            if ((cols % 256u) != 0u) {
+                return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED, @"gemv_off(q4_k): cols % 256 != 0");
+            }
+            w_need = (size_t)rows * ((size_t)cols / 256u) * 144u;
+            pso = ctx->pso_q4kgemv;
+            groups = ((NSUInteger)rows + 3u) / 4u;
+            label = "q4_k_gemv_off";
+            break;
+        case 13: /* Q5_K */
+            if ((cols % 256u) != 0u) {
+                return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED, @"gemv_off(q5_k): cols % 256 != 0");
+            }
+            w_need = (size_t)rows * ((size_t)cols / 256u) * 176u;
+            pso = ctx->pso_q5kgemv;
+            groups = ((NSUInteger)rows + 1u) / 2u;
+            label = "q5_k_gemv_off";
+            break;
+        case 14: /* Q6_K */
+            if ((cols % 256u) != 0u) {
+                return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED, @"gemv_off(q6_k): cols % 256 != 0");
+            }
+            w_need = (size_t)rows * ((size_t)cols / 256u) * 210u;
+            pso = ctx->pso_q6kgemv;
+            groups = ((NSUInteger)rows + 3u) / 4u;
+            label = "q6_k_gemv_off";
+            break;
+        default:
+            return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED,
+                           [NSString stringWithFormat:@"gemv_off: unsupported GGML type %u", type_id]);
+    }
+    size_t x_need = (size_t)cols * 4u;
+    size_t y_need = (size_t)rows * 4u;
+    if (ch_check_buffer_off(ctx, w, w_off_bytes, w_need, err, err_cap, "gemv_off.weights") != CH_METAL_OK ||
+        ch_check_buffer_off(ctx, x, x_off_bytes, x_need, err, err_cap, "gemv_off.x") != CH_METAL_OK ||
+        ch_check_buffer_off(ctx, y, y_off_bytes, y_need, err, err_cap, "gemv_off.y") != CH_METAL_OK) {
+        return CH_METAL_ERR_BOUNDS;
+    }
+    if (need_simd32 && pso.threadExecutionWidth != 32) {
+        return ch_fail(err, err_cap, CH_METAL_ERR_INTERNAL,
+                       @"gemv_off: device simd width != 32");
+    }
+    @autoreleasepool {
+        ch_frame f;
+        id<MTLComputeCommandEncoder> enc = ch_frame_open(ctx, &f);
+        if (enc == nil) {
+            return ch_fail(err, err_cap, CH_METAL_ERR_INTERNAL, @"gemv_off: no encoder");
+        }
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:w->buffer offset:(NSUInteger)w_off_bytes atIndex:0];
+        [enc setBuffer:x->buffer offset:(NSUInteger)x_off_bytes atIndex:1];
+        [enc setBuffer:y->buffer offset:(NSUInteger)y_off_bytes atIndex:2];
+        [f.keep addObject:w->buffer];
+        [f.keep addObject:x->buffer];
+        [f.keep addObject:y->buffer];
+        [enc setBytes:&rows length:sizeof(rows) atIndex:3];
+        [enc setBytes:&cols length:sizeof(cols) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(tg_threads, 1, 1)];
+        return ch_frame_commit(ctx, &f, err, err_cap, label);
+    }
+}
+

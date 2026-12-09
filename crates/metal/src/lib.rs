@@ -450,6 +450,33 @@ mod imp {
             err: *mut c_char,
             err_cap: usize,
         ) -> c_int;
+        #[allow(clippy::too_many_arguments)]
+        pub fn ch_metal_gemv_off(
+            ctx: *mut TmMetalCtx,
+            type_id: u32,
+            w: *mut TmMetalBuffer,
+            w_off_bytes: u64,
+            x: *mut TmMetalBuffer,
+            x_off_bytes: u64,
+            y: *mut TmMetalBuffer,
+            y_off_bytes: u64,
+            rows: u32,
+            cols: u32,
+            err: *mut c_char,
+            err_cap: usize,
+        ) -> c_int;
+        #[allow(clippy::too_many_arguments)]
+        pub fn ch_metal_f32_axpy_off(
+            ctx: *mut TmMetalCtx,
+            a: *mut TmMetalBuffer,
+            a_off_bytes: u64,
+            y: *mut TmMetalBuffer,
+            y_off_bytes: u64,
+            alpha: f32,
+            n: u32,
+            err: *mut c_char,
+            err_cap: usize,
+        ) -> c_int;
         pub fn ch_metal_qwen35_conv_step(
             ctx: *mut TmMetalCtx,
             hist: *mut TmMetalBuffer,
@@ -2762,6 +2789,82 @@ impl MetalContext {
             // SAFETY: raw handles were validated against this context.
             let code =
                 unsafe { imp::ch_metal_f32_axpy(ctx, ac, yc, alpha, n, err.as_mut_ptr(), ERR_CAP) };
+            (code, err)
+        })
+    }
+
+    /// Offset-aware f32 AXPY: `y[y_off_bytes..] += alpha * a[a_off_bytes..]`
+    /// over `n` f32 elements (used for MoE expert accumulation and batched rows).
+    pub fn f32_axpy_off(
+        &self,
+        a: &MetalBuffer,
+        a_off_bytes: u64,
+        y: &MetalBuffer,
+        y_off_bytes: u64,
+        alpha: f32,
+        n: u32,
+    ) -> Result<()> {
+        self.check_pair(a, y)?;
+        let (ac, yc) = (a.raw, y.raw);
+        self.operate("f32_axpy_off", move |ctx| {
+            let mut err = [0 as c_char; ERR_CAP];
+            // SAFETY: raw handles were validated against this context.
+            let code = unsafe {
+                imp::ch_metal_f32_axpy_off(
+                    ctx,
+                    ac,
+                    a_off_bytes,
+                    yc,
+                    y_off_bytes,
+                    alpha,
+                    n,
+                    err.as_mut_ptr(),
+                    ERR_CAP,
+                )
+            };
+            (code, err)
+        })
+    }
+
+    /// Offset-aware GEMV over any supported GGML weight `type_id` (`0=F32`,
+    /// `1=F16`, `2=Q4_0`, `3=Q4_1`, `8=Q8_0`, `12=Q4_K`, `13=Q5_K`, `14=Q6_K`),
+    /// binding `w`, `x`, and `y` at explicit byte offsets.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_off(
+        &self,
+        type_id: u32,
+        w: &MetalBuffer,
+        w_off_bytes: u64,
+        x: &MetalBuffer,
+        x_off_bytes: u64,
+        y: &MetalBuffer,
+        y_off_bytes: u64,
+        rows: u32,
+        cols: u32,
+    ) -> Result<()> {
+        for b in [w, x, y] {
+            self.check_buffer(b)?;
+        }
+        let (wc, xc, yc) = (w.raw, x.raw, y.raw);
+        self.operate("gemv_off", move |ctx| {
+            let mut err = [0 as c_char; ERR_CAP];
+            // SAFETY: raw handles were validated against this context.
+            let code = unsafe {
+                imp::ch_metal_gemv_off(
+                    ctx,
+                    type_id,
+                    wc,
+                    w_off_bytes,
+                    xc,
+                    x_off_bytes,
+                    yc,
+                    y_off_bytes,
+                    rows,
+                    cols,
+                    err.as_mut_ptr(),
+                    ERR_CAP,
+                )
+            };
             (code, err)
         })
     }

@@ -10,11 +10,11 @@
     "hybrid_linear_attention": false,
     "ternary_quantized": false
   },
-  "status": "specified",
+  "status": "implemented",
   "certification": {
     "state": "unmeasured",
     "notes": [
-      "Stage G: native-router MoE streaming after the small-model executor is stable.",
+      "ADR-014 item 6: exact top-K sparse MoE execution on the unified Metal engine (zero dropped experts).",
       "Routing must always be the target's native configuration; a predicted expert may be prefetched but never replaces the router decision."
     ]
   },

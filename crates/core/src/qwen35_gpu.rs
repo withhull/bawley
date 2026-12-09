@@ -91,6 +91,25 @@ impl Qwen35Gpu {
         }
     }
 
+    /// Flush an open command group (if any), fence until GPU work completes,
+    /// run host work (such as MoE router readback or streamed-layer staging
+    /// upload), and re-open the command group if one was active.
+    pub fn sync_point<T>(&self, host_work: impl FnOnce() -> Result<T>) -> Result<T> {
+        use std::sync::atomic::Ordering;
+        let was_grouped = self.outer_group.load(Ordering::Relaxed);
+        if was_grouped {
+            self.ctx.end_group()?;
+            self.outer_group.store(false, Ordering::Relaxed);
+        }
+        self.ctx.fence()?;
+        let res = host_work();
+        if was_grouped {
+            self.ctx.begin_group()?;
+            self.outer_group.store(true, Ordering::Relaxed);
+        }
+        res
+    }
+
     /// Allocate a shared-storage buffer of `bytes`, zeroed without any
     /// host staging allocation (in-place zero for shared storage): no
     /// state or scratch result may depend on unspecified initial

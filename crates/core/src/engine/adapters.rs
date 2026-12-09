@@ -2,7 +2,8 @@
 //! adapter only describes; it never executes.
 
 use super::graph::{
-    AttentionSpec, FfnSpec, GatedDeltaNetSpec, LayerSpec, MixerSpec, ModelGraph, MtpSpec, Tensor,
+    AttentionSpec, FfnSpec, GatedDeltaNetSpec, LayerSpec, MixerSpec, ModelGraph, MtpSpec,
+    SharedExpertSpec, Tensor,
 };
 use crate::model::{Qwen3Config, TensorNames};
 use crate::qwen35::{Qwen35AttentionTensors, Qwen35Config, Qwen35Layout};
@@ -476,6 +477,184 @@ pub fn llama(insp: &GgufInspection) -> Result<ModelGraph> {
     }
     Ok(ModelGraph {
         architecture: "llama".to_string(),
+        hidden,
+        vocab,
+        eps,
+        embedding,
+        embedding_scale: None,
+        layers,
+        final_norm: index("output_norm.weight")?,
+        head,
+        mtp: None,
+        eos_token_id: insp
+            .get_u64("tokenizer.ggml.eos_token_id")
+            .map(|v| v as u32),
+    })
+}
+
+/// Qwen3 Mixture-of-Experts (`qwen3moe`, ADR-014 item 6): grouped-query
+/// attention with optional per-head Q/K RMS norms and full NeoX RoPE, paired
+/// with exact top-K sparse MoE SwiGLU layers (plus optional shared expert when
+/// all three `*_shexp.weight` tensors are present). Never drops experts.
+pub fn qwen3moe(insp: &GgufInspection) -> Result<ModelGraph> {
+    let refuse = |what: String| {
+        ChineError::new(ErrorCode::UnsupportedArchitecture, what).with_action(
+            "Use a Qwen3-MoE GGUF artifact with stacked 3-D expert tensors (ffn_*_exps.weight).",
+        )
+    };
+    let num = |key: &str| -> Result<usize> {
+        insp.get_u64(&format!("qwen3moe.{key}"))
+            .map(|v| v as usize)
+            .ok_or_else(|| refuse(format!("qwen3moe artifact lacks qwen3moe.{key}")))
+    };
+    let layers_n = num("block_count")?;
+    let hidden = num("embedding_length")?;
+    let heads = num("attention.head_count")?;
+    let kv_heads = num("attention.head_count_kv")?;
+    let expert_count = num("expert_count")?;
+    let expert_used = num("expert_used_count")?;
+    if heads == 0 || kv_heads == 0 || heads % kv_heads != 0 {
+        return Err(refuse(format!(
+            "qwen3moe invalid head geometry: heads {heads}, kv_heads {kv_heads}"
+        )));
+    }
+    if expert_count == 0 || expert_used == 0 || expert_used > expert_count {
+        return Err(refuse(format!(
+            "qwen3moe invalid expert geometry: expert_count {expert_count}, expert_used_count {expert_used}"
+        )));
+    }
+    let default_head_dim = hidden / heads;
+    let key_len = insp
+        .get_u64("qwen3moe.attention.key_length")
+        .map(|v| v as usize)
+        .unwrap_or(default_head_dim);
+    let value_len = insp
+        .get_u64("qwen3moe.attention.value_length")
+        .map(|v| v as usize)
+        .unwrap_or(key_len);
+    if key_len != value_len || key_len == 0 {
+        return Err(refuse(format!(
+            "qwen3moe key_length {key_len} != value_length {value_len}"
+        )));
+    }
+    let exp_ffn = insp
+        .get_u64("qwen3moe.expert_feed_forward_length")
+        .or_else(|| insp.get_u64("qwen3moe.feed_forward_length"))
+        .map(|v| v as usize)
+        .ok_or_else(|| refuse("qwen3moe artifact lacks feed_forward_length".into()))?;
+    let shared_ffn = insp
+        .get_u64("qwen3moe.expert_shared_feed_forward_length")
+        .map(|v| v as usize)
+        .unwrap_or(exp_ffn);
+    let norm_topk_prob = insp
+        .get("qwen3moe.expert_weights_norm")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let eps = insp
+        .get("qwen3moe.attention.layer_norm_rms_epsilon")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .unwrap_or(1e-6);
+    let rope_base = insp
+        .get("qwen3moe.rope.freq_base")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .unwrap_or(1_000_000.0);
+    let rope_dims = insp
+        .get_u64("qwen3moe.rope.dimension_count")
+        .map(|v| v as usize)
+        .unwrap_or(key_len);
+    let find = |name: &str| -> Option<Tensor> {
+        insp.tensors
+            .iter()
+            .position(|t| t.name == name)
+            .map(|index| Tensor { index })
+    };
+    let index = |name: &str| -> Result<Tensor> {
+        find(name).ok_or_else(|| refuse(format!("qwen3moe artifact is missing tensor {name:?}")))
+    };
+    let embedding = index("token_embd.weight")?;
+    let vocab = insp.tensors[embedding.index]
+        .dims
+        .get(1)
+        .copied()
+        .ok_or_else(|| refuse("token_embd.weight is not 2-D".into()))? as usize;
+    let head = find("output.weight").unwrap_or(embedding);
+
+    let mut layers = Vec::with_capacity(layers_n);
+    for l in 0..layers_n {
+        let p = |s: &str| format!("blk.{l}.{s}.weight");
+        let shared = match (
+            find(&p("ffn_gate_shexp")),
+            find(&p("ffn_up_shexp")),
+            find(&p("ffn_down_shexp")),
+        ) {
+            (Some(gate), Some(up), Some(down)) => Some(SharedExpertSpec {
+                gate,
+                up,
+                down,
+                width: shared_ffn,
+                gate_inp: find(&p("ffn_gate_inp_shexp")),
+            }),
+            _ => None,
+        };
+        let ffn = if let (Some(router), Some(gate_exps), Some(up_exps), Some(down_exps)) = (
+            find(&p("ffn_gate_inp")),
+            find(&p("ffn_gate_exps")),
+            find(&p("ffn_up_exps")),
+            find(&p("ffn_down_exps")),
+        ) {
+            FfnSpec::Moe {
+                router,
+                gate_exps,
+                up_exps,
+                down_exps,
+                expert_count,
+                expert_used,
+                width: exp_ffn,
+                norm_topk_prob,
+                shared,
+            }
+        } else {
+            // Hybrid MoE checkpoints can keep dense SwiGLU on leading layers.
+            let dense_ffn = insp
+                .get_u64("qwen3moe.feed_forward_length")
+                .map(|v| v as usize)
+                .unwrap_or(exp_ffn);
+            FfnSpec::SwiGlu {
+                gate: index(&p("ffn_gate"))?,
+                up: index(&p("ffn_up"))?,
+                down: index(&p("ffn_down"))?,
+                width: dense_ffn,
+            }
+        };
+        layers.push(LayerSpec {
+            pre_norm: index(&p("attn_norm"))?,
+            mixer: MixerSpec::Attention(AttentionSpec {
+                q: index(&p("attn_q"))?,
+                k: index(&p("attn_k"))?,
+                v: index(&p("attn_v"))?,
+                o: index(&p("attn_output"))?,
+                q_norm: find(&p("attn_q_norm")),
+                k_norm: find(&p("attn_k_norm")),
+                heads,
+                kv_heads,
+                head_dim: key_len,
+                rope_dims,
+                rope_base,
+                rope_interleaved: false,
+                rope_freqs: None,
+                output_gate: false,
+                window: None,
+            }),
+            mixer_out_norm: None,
+            post_norm: index(&p("ffn_norm"))?,
+            ffn,
+            ffn_out_norm: None,
+        });
+    }
+    Ok(ModelGraph {
+        architecture: "qwen3moe".to_string(),
         hidden,
         vocab,
         eps,
