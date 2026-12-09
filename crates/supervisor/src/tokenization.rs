@@ -46,7 +46,14 @@ impl ArtifactEncoder {
     pub fn label(&self) -> &'static str {
         match self {
             ArtifactEncoder::Reference(_) => "llama.cpp reference tokenizer (pinned revision)",
-            ArtifactEncoder::Native(_) => "chine byte-level BPE (gpt2-style, golden-tested)",
+            ArtifactEncoder::Native(inner) => match inner.tokenizer.model {
+                chine_core::tokenizer::TokenizerModel::Gpt2 => {
+                    "chine native byte-level BPE (validated against llama.cpp goldens)"
+                }
+                chine_core::tokenizer::TokenizerModel::SentencePiece => {
+                    "chine native SentencePiece BPE (validated against llama.cpp goldens)"
+                }
+            },
         }
     }
 
@@ -115,7 +122,7 @@ pub fn open_encoder(model_path: &Path, lib_path: Option<&str>) -> Result<Artifac
         return Err(ChineError::new(
             ErrorCode::UnsupportedArchitecture,
             format!(
-                "artifact declares pre-tokenizer {:?}; chine's built-in tokenizer is exact only for GPT-2-style splits",
+                "artifact declares pre-tokenizer {:?}; chine's built-in tokenizer is exact only for verified pre-tokenizers (gpt2, qwen2, qwen35, SentencePiece)",
                 tokenizer.pretokenizer
             ),
         )
@@ -124,7 +131,9 @@ pub fn open_encoder(model_path: &Path, lib_path: Option<&str>) -> Result<Artifac
         ));
     }
     let note = format!(
-        "encoding via chine byte-level BPE (gpt2-style; validated against llama.cpp goldens), vocab {}",
+        "encoding via chine native tokenizer (model={}, pre={}; validated against llama.cpp goldens), vocab {}",
+        tokenizer.model.as_str(),
+        tokenizer.pretokenizer,
         insp.vocabulary_len().unwrap_or(0)
     );
     Ok(ArtifactEncoder::Native(Box::new(NativeArtifactEncoder {

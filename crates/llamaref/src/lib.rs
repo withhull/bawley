@@ -1390,6 +1390,104 @@ mod tests {
                 chine_manifest::ErrorCode::UnsupportedArchitecture
             );
             assert!(err.action().contains("CHINE_LLAMA_LIB"));
+        } else {
+            // Exact native tokenizer must agree token-for-token with pinned
+            // llama.cpp across ASCII, contractions, digits, whitespace/CRLF,
+            // code, Unicode/CJK/emoji, combining marks, and chat special
+            // tokens for both add_bos = false and add_bos = true.
+            let cases = [
+                "",
+                " ",
+                "   ",
+                "\n",
+                "\n\n",
+                "\r\n",
+                " \r\n ",
+                "\t\t  \n",
+                "Hello",
+                "Hello, world!",
+                "The capital of France is",
+                "don't won't can't I'm you're we've they'll it's she'd",
+                "DON'T WON'T I'M YOU'RE WE'VE THEY'LL IT'S SHE'D",
+                "Don'T I'm's 's 't 're 've 'm 'll 'd 'S 'T 'RE 'VE 'M 'LL 'D",
+                "0 1 12 123 1234 12345 123456 9876543210",
+                "pi = 3.14159265, date = 2026-12-09T17:43:44+05:30",
+                "multi   spaces\tand\nnewlines\n\nparagraph",
+                "  leading and trailing spaces   ",
+                "foo_bar baz-qux camelCase PascalCase CONSTANT_CASE",
+                "fn main() { println!(\"hello {}\", 42); }\n",
+                "{\"key\": [1, 2.5, true, null, \"a\\nb\"]}",
+                "https://example.com/v1/chat?a=1&b=2#frag",
+                "a+b-c*d/e=f<g>h!i?j:k;l,m.n@o#p$q%r^s&t~u`v|w\\x",
+                "unicode: héllo wörld café naïve résumé",
+                "combining: e\u{0301} a\u{0308} n\u{0303} o\u{0302}",
+                "日本語のテストと中文测试以及한국어 테스트",
+                "emoji: 😀 🚀 🧠 👨‍👩‍👧‍👦 🇺🇸",
+                "cyrillic: Привет мир! greek: Γειά σου κόσμε! arabic: مرحبا",
+                "math: ∑_{i=1}^n x_i ≤ ∞ ≠ ≈ √2",
+                "--- === *** ___ ~~~ ```rust\nlet x = 1;\n```",
+                "line1\r\nline2\r\n\r\nline3\n",
+                "a   b   c\n   d   e\n\n   f",
+                "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n",
+                "<|im_start|>user\nHello!<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n\n",
+                "<bos><start_of_turn>user\nWhat is 2+2?<end_of_turn>\n<start_of_turn>model\n",
+                "<start_of_turn>user\nExplain Rust ownership in one sentence.<end_of_turn>\n<start_of_turn>model\n",
+                "   <|im_start|>user   \n  hi  <|im_end|>   ",
+                "  <start_of_turn>user\nhi<end_of_turn>  ",
+                "hello<|endoftext|>world",
+                "first<eos>second<bos>third",
+                "▁already▁has▁underscores and spaces",
+                "a\u{00a0}b\u{2003}c\u{200b}d",
+                "123abc456def789",
+                "\"quoted\" 'single' `backtick` (parens) [brackets] {braces}",
+                "unicode nums: ² ½ ٢ ① Ⅻ １２３",
+                "mixed case contractions: I'M you'Re we'Ve they'Ll it'S can'T she'D",
+                "curly apostrophe: don’t won’t I’m you’re",
+                "cr variants: \r \r\r\n a\r\n  \r\n\t\r\n b   \n   c   ",
+                "control-looking: </s> <pad> <unk> <eos> <bos>",
+                "gemma specials: <start_of_turn>user\nHello\n<end_of_turn>\n<start_of_turn>model\n",
+                "qwen specials: <|im_start|>system\nHi<|im_end|><|endoftext|><|im_start|>user\nYo<|im_end|>",
+                "trailing spaces: hello world     ",
+                "leading spaces:     hello world",
+                "only punct: !@#$%^&*()_+-=[]{}|;':\",./<>?",
+                "combining start: \u{0301}abc a\u{0301}\u{0308}b  \u{0301}  ",
+                "emoji zwj & skin: 👋🏽 🏳️‍🌈 👩🏽‍💻 1️⃣",
+            ];
+            let long_spaces = " ".repeat(200);
+            let long_as = "a".repeat(200);
+            let long_digits = "0123456789".repeat(20);
+            let mut all_cases: Vec<&str> = cases.to_vec();
+            all_cases.push(&long_spaces);
+            all_cases.push(&long_as);
+            all_cases.push(&long_digits);
+            let mut mismatches = Vec::new();
+            for add_bos in [false, true] {
+                for &text in &all_cases {
+                    let ref_ids = tokenizer.tokenize(text, add_bos).unwrap();
+                    let nat_ids = native.encode(text, add_bos).unwrap();
+                    if ref_ids != nat_ids {
+                        mismatches.push(format!(
+                            "add_bos={add_bos} text={text:?}\n  ref={ref_ids:?}\n  nat={nat_ids:?}"
+                        ));
+                    }
+                    // Also check exact piece_bytes parity on every non-special token.
+                    for &id in &nat_ids {
+                        let nat_bytes = native.token_bytes(id);
+                        let ref_bytes = tokenizer.piece_bytes(id).unwrap();
+                        if !nat_bytes.is_empty() && nat_bytes != ref_bytes {
+                            mismatches.push(format!(
+                                "token_bytes mismatch id={id}: ref={ref_bytes:?} nat={nat_bytes:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+            assert!(
+                mismatches.is_empty(),
+                "native tokenizer mismatched pinned llama.cpp on {} case(s) for {real}:\n{}",
+                mismatches.len(),
+                mismatches.join("\n")
+            );
         }
     }
 

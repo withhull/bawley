@@ -33,9 +33,15 @@ per row, is [docs/certification-matrix.md](docs/certification-matrix.md).
   `/v1/chat/completions` endpoint with SSE, `verify --reference` against
   pinned llama.cpp, labeled bench records.
 - **ChineCore executor**: Qwen3.5 0.8B and 2B, Gemma 3 1B (ADR-013) and
-  dense Qwen3 all run on the unified Metal engine with batched prefill
-  and pipelined greedy decoding. The CPU path (scalar + NEON, bounded
-  weight streaming) stays as the CPU executor and arithmetic oracle.
+  dense Qwen3 all run standalone on the unified Metal engine (no
+  `CHINE_LLAMA_LIB` required — native exact `qwen2`/`qwen35` byte-level
+  BPE and `llama`/Gemma 3 SentencePiece BPE tokenizers verified against
+  pinned llama.cpp) with batched prefill, pipelined greedy decoding,
+  concurrent HTTP decode batching (`--decode-slots`), three-tier exact
+  prefix caching, and universal n-gram prompt-lookup speculative greedy
+  decoding (`--speculative-lookup`). The CPU path (scalar + NEON,
+  bounded weight streaming) stays as the CPU executor and arithmetic
+  oracle.
 - **Not built yet**: GPU partial residency and streaming, MoE execution,
   speculative sampling (greedy MTP speculation is built).
 - **Hardware exercised**: one MacBook Air M3 8 GB; every number below is
