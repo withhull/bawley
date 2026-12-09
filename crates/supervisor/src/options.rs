@@ -87,6 +87,28 @@ impl ExecutionOptions {
                         "--speculative (MTP head) and --speculative-lookup (n-gram) cannot both be enabled",
                     ));
                 }
+                if let Some(slots) = self.decode_slots {
+                    if !(1..=8).contains(&slots) {
+                        return Err(ChineError::new(
+                            ErrorCode::InvalidRequest,
+                            format!("--decode-slots {slots} is outside the supported range 1..=8"),
+                        ));
+                    }
+                    if slots > 1 {
+                        if self.speculative == Some(true) || self.speculative_lookup == Some(true) {
+                            return Err(ChineError::new(
+                                ErrorCode::InvalidRequest,
+                                "--decode-slots > 1 cannot be combined with --speculative or --speculative-lookup",
+                            ));
+                        }
+                        if self.prefix_cache == Some(true) {
+                            return Err(ChineError::new(
+                                ErrorCode::InvalidRequest,
+                                "--decode-slots > 1 cannot be combined with prefix_cache=true in this build",
+                            ));
+                        }
+                    }
+                }
                 Ok(())
             }
             EngineKind::LlamaCpp => {
@@ -410,6 +432,35 @@ mod tests {
         };
         batch.validate(EngineKind::ChineCore).unwrap();
         assert!(batch.validate(EngineKind::LlamaCpp).is_err());
+
+        for bad in [0u32, 9] {
+            let o = ExecutionOptions {
+                decode_slots: Some(bad),
+                ..Default::default()
+            };
+            assert!(o.validate(EngineKind::ChineCore).is_err());
+        }
+        assert!(ExecutionOptions {
+            decode_slots: Some(4),
+            speculative: Some(true),
+            ..Default::default()
+        }
+        .validate(EngineKind::ChineCore)
+        .is_err());
+        assert!(ExecutionOptions {
+            decode_slots: Some(4),
+            speculative_lookup: Some(true),
+            ..Default::default()
+        }
+        .validate(EngineKind::ChineCore)
+        .is_err());
+        assert!(ExecutionOptions {
+            decode_slots: Some(4),
+            prefix_cache: Some(true),
+            ..Default::default()
+        }
+        .validate(EngineKind::ChineCore)
+        .is_err());
     }
 }
 

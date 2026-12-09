@@ -20,7 +20,7 @@ use serde::Deserialize;
 use chine_manifest::error::{ChineError, ErrorCode};
 use chine_manifest::ids::{now_unix_ms, secure_random_hex};
 
-use crate::bundle::{ChatMessageSpec, ChatRole, ModelBundle, RequestMode, RequestSpec};
+use crate::bundle::{ChatMessageSpec, ChatRole, RequestMode, RequestSpec};
 use crate::runtime::{RunEvent, Runtime};
 
 pub const DEFAULT_PORT: u16 = 8378;
@@ -387,7 +387,18 @@ impl ApiServer {
                         .map_err(ChineError::from)?;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(50));
+                    use std::os::unix::io::AsRawFd;
+                    let mut pfd = libc::pollfd {
+                        fd: self.listener.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // Wake immediately on any incoming TCP connection, or every
+                    // 50 ms to observe `shutdown` without busy-spinning.
+                    // SAFETY: `pfd` points to a valid single `pollfd` for the live listener fd.
+                    unsafe {
+                        libc::poll(&mut pfd, 1, 50);
+                    }
                 }
                 Err(e) => return Err(ChineError::from(e)),
             }
@@ -737,7 +748,7 @@ fn handle_chat_completions(runtime: Arc<Runtime>, mut stream: TcpStream, body: &
             return;
         }
     };
-    let bundle = match ModelBundle::open(&runtime.layout, &artifact) {
+    let bundle = match runtime.open_bundle(&artifact) {
         Ok(b) => b,
         Err(e) => {
             respond_error(&mut stream, &e);
@@ -759,20 +770,23 @@ fn handle_chat_completions(runtime: Arc<Runtime>, mut stream: TcpStream, body: &
             content: m.content.clone(),
         })
         .collect();
-    let spec = match RequestSpec::chat(
-        &bundle,
-        messages,
-        max_tokens,
-        stop,
-        seed,
-        sampling,
-        request.stream,
-        runtime.default_context,
-    ) {
-        Ok(s) => s,
-        Err(e) => {
-            respond_error(&mut stream, &e);
-            return;
+    let spec = {
+        let bundle_guard = bundle.lock().expect("bundle lock");
+        match RequestSpec::chat(
+            &bundle_guard,
+            messages,
+            max_tokens,
+            stop,
+            seed,
+            sampling,
+            request.stream,
+            runtime.default_context,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                respond_error(&mut stream, &e);
+                return;
+            }
         }
     };
 

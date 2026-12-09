@@ -5,7 +5,7 @@
 //! `WORKER_FAILED` with the last acknowledged output position retained, and
 //! never fabricated continuation state (PRD §7.4).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -19,7 +19,7 @@ use chine_manifest::error::{ChineError, ErrorCode, Result};
 use chine_manifest::plan::ExecutionPlan;
 
 use crate::engine::{FinishReason, GenOutcome, RunState};
-use crate::proto::{hello, validate_handshake, WorkerFrame};
+use crate::proto::{hello, validate_handshake, BatchMemberSpec, WorkerFrame};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const FRAME_TIMEOUT: Duration = Duration::from_secs(30);
@@ -35,6 +35,19 @@ pub const DEFAULT_SCORE_DEADLINE: Duration = Duration::from_secs(900);
 pub struct ControlCommand {
     pub scope: String,
     pub action: String,
+}
+
+pub type BatchTokenCallback<'a> = Box<dyn FnMut(u64, &str) -> bool + 'a>;
+pub type BatchStateCallback<'a> = Box<dyn FnMut(RunState) + 'a>;
+pub type BatchDoneCallback<'a> = Box<dyn FnMut(Result<GenOutcome>) + 'a>;
+
+/// One member target supplied to [`IsolatedWorker::generate_batch`].
+pub struct BatchMemberTarget<'a> {
+    pub spec: crate::engine::EngineRequest,
+    pub cancel: Arc<AtomicBool>,
+    pub on_token: BatchTokenCallback<'a>,
+    pub on_state: BatchStateCallback<'a>,
+    pub on_done: BatchDoneCallback<'a>,
 }
 
 pub struct IsolatedWorker {
@@ -330,6 +343,272 @@ impl IsolatedWorker {
                 return Err(ChineError::new(
                     ErrorCode::WorkerFailed,
                     "worker did not honor cancellation within its grace period and was terminated",
+                ));
+            }
+        }
+    }
+
+    /// Execute a concurrent decode batch (protocol v9, ADR-014 item 1).
+    /// Each member receives its own tokens, states, cancellation, and terminal
+    /// outcome; a mid-batch worker crash surfaces `WORKER_FAILED` to every
+    /// unfinished member with its own last acknowledged committed count.
+    pub fn generate_batch(
+        &mut self,
+        batch_id: &str,
+        members: &mut [BatchMemberTarget<'_>],
+        batch_cancel: &Arc<AtomicBool>,
+        pause: &Arc<AtomicBool>,
+    ) -> Result<()> {
+        if members.is_empty() {
+            return Err(ChineError::new(
+                ErrorCode::InvalidRequest,
+                "generate_batch requires at least one member",
+            ));
+        }
+        let specs: Vec<BatchMemberSpec> = members
+            .iter()
+            .map(|m| BatchMemberSpec {
+                request_id: m.spec.request_id.clone(),
+                prompt_tokens: m.spec.prompt_tokens.clone(),
+                max_output_tokens: m.spec.max_output_tokens,
+                stop: m.spec.stop.clone(),
+                seed: m.spec.seed,
+                sampling: m.spec.sampling,
+                ignore_eos: m.spec.ignore_eos,
+            })
+            .collect();
+        let id_to_idx: HashMap<String, usize> = members
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (m.spec.request_id.clone(), i))
+            .collect();
+        let fail_unfinished = |members: &mut [BatchMemberTarget<'_>],
+                               done: &mut [bool],
+                               committed: &[u64],
+                               make_err: &dyn Fn(u64) -> ChineError| {
+            for (i, m) in members.iter_mut().enumerate() {
+                if !done[i] {
+                    done[i] = true;
+                    (m.on_done)(Err(make_err(committed[i])));
+                }
+            }
+        };
+
+        let mut done = vec![false; members.len()];
+        let mut committed = vec![0u64; members.len()];
+        let mut cancel_sent_at: Vec<Option<Instant>> = vec![None; members.len()];
+        let mut batch_cancel_sent_at: Option<Instant> = None;
+        let mut paused_reported = false;
+
+        if let Err(e) = (WorkerFrame::GenerateBatch {
+            batch_id: batch_id.to_string(),
+            members: specs,
+        })
+        .write_to(&mut self.stream)
+        {
+            let msg = format!("worker connection failed sending batch: {}", e.message());
+            fail_unfinished(members, &mut done, &committed, &|_| {
+                ChineError::new(ErrorCode::WorkerFailed, msg.clone())
+            });
+            return Err(ChineError::new(ErrorCode::WorkerFailed, msg));
+        }
+
+        loop {
+            self.flush_controls(batch_id)?;
+            if batch_cancel.load(Ordering::Relaxed) && batch_cancel_sent_at.is_none() {
+                let _ = WorkerFrame::Cancel {
+                    request_id: batch_id.to_string(),
+                }
+                .write_to(&mut self.stream);
+                batch_cancel_sent_at = Some(Instant::now());
+                pause.store(false, Ordering::Relaxed);
+            }
+            for (i, m) in members.iter().enumerate() {
+                if !done[i] && m.cancel.load(Ordering::Relaxed) && cancel_sent_at[i].is_none() {
+                    let _ = WorkerFrame::Cancel {
+                        request_id: m.spec.request_id.clone(),
+                    }
+                    .write_to(&mut self.stream);
+                    cancel_sent_at[i] = Some(Instant::now());
+                }
+            }
+            let any_cancel_pending = batch_cancel_sent_at.is_some()
+                || (0..members.len()).any(|i| !done[i] && cancel_sent_at[i].is_some());
+            if pause.load(Ordering::Relaxed) && !any_cancel_pending {
+                if !paused_reported {
+                    for (i, m) in members.iter_mut().enumerate() {
+                        if !done[i] {
+                            (m.on_state)(RunState::Paused);
+                        }
+                    }
+                    paused_reported = true;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            if paused_reported {
+                for (i, m) in members.iter_mut().enumerate() {
+                    if !done[i] {
+                        (m.on_state)(RunState::Generating);
+                    }
+                }
+                paused_reported = false;
+            }
+            let timeout = if any_cancel_pending {
+                CANCEL_GRACE
+            } else {
+                FRAME_TIMEOUT
+            };
+            let frame = match self.read_frame_timed(timeout) {
+                Ok(f) => f,
+                Err(e) => {
+                    let msg = format!("worker read failed mid-batch: {}", e.message());
+                    fail_unfinished(members, &mut done, &committed, &|c| {
+                        ChineError::new(
+                            ErrorCode::WorkerFailed,
+                            format!("{msg} (after {c} committed tokens)"),
+                        )
+                    });
+                    return Err(ChineError::new(ErrorCode::WorkerFailed, msg));
+                }
+            };
+            match frame {
+                Some(WorkerFrame::BatchToken {
+                    request_id,
+                    index,
+                    text,
+                }) => {
+                    if let Some(&idx) = id_to_idx.get(&request_id) {
+                        committed[idx] = committed[idx].max(index + 1);
+                        if !(members[idx].on_token)(index, &text) && cancel_sent_at[idx].is_none() {
+                            let _ = WorkerFrame::Cancel {
+                                request_id: members[idx].spec.request_id.clone(),
+                            }
+                            .write_to(&mut self.stream);
+                            cancel_sent_at[idx] = Some(Instant::now());
+                        }
+                    }
+                }
+                Some(WorkerFrame::BatchState { request_id, state }) => {
+                    if let Some(&idx) = id_to_idx.get(&request_id) {
+                        let s = match state.as_str() {
+                            "warming" => RunState::Warming,
+                            "prefilling" => RunState::Prefilling,
+                            "generating" => RunState::Generating,
+                            "throttling" => RunState::Throttling,
+                            "paused" => RunState::Paused,
+                            _ => continue,
+                        };
+                        (members[idx].on_state)(s);
+                    }
+                }
+                Some(WorkerFrame::BatchMemberDone {
+                    request_id,
+                    reason,
+                    committed: c,
+                    generated,
+                    timing,
+                }) => {
+                    if let Some(&idx) = id_to_idx.get(&request_id) {
+                        committed[idx] = c;
+                        let finish = match reason.as_str() {
+                            "stop" => FinishReason::Stop,
+                            "length" => FinishReason::Length,
+                            "cancelled" => FinishReason::Cancelled,
+                            "eos" => FinishReason::Eos,
+                            other => {
+                                let err = ChineError::new(
+                                    ErrorCode::WorkerFailed,
+                                    format!("worker reported unknown finish reason {other:?}"),
+                                );
+                                done[idx] = true;
+                                (members[idx].on_done)(Err(err));
+                                continue;
+                            }
+                        };
+                        let generated = if generated == 0 { c } else { generated };
+                        let mut outcome =
+                            GenOutcome::new(finish, c).with_generated(generated.max(c));
+                        outcome.timing = timing;
+                        done[idx] = true;
+                        (members[idx].on_done)(Ok(outcome));
+                    }
+                }
+                Some(WorkerFrame::BatchMemberError {
+                    request_id,
+                    code,
+                    message,
+                    action,
+                }) => {
+                    if let Some(&idx) = id_to_idx.get(&request_id) {
+                        done[idx] = true;
+                        (members[idx].on_done)(Err(map_worker_error(&code, &message, &action)));
+                    }
+                }
+                Some(WorkerFrame::BatchDone { .. }) => {
+                    fail_unfinished(members, &mut done, &committed, &|c| {
+                        ChineError::new(
+                            ErrorCode::WorkerFailed,
+                            format!(
+                                "worker completed batch without a Done frame for this member after {c} committed tokens"
+                            ),
+                        )
+                    });
+                    return Ok(());
+                }
+                Some(WorkerFrame::Heartbeat { .. }) | Some(WorkerFrame::ControlAck { .. }) => {}
+                Some(WorkerFrame::Error {
+                    code,
+                    message,
+                    action,
+                }) => {
+                    fail_unfinished(members, &mut done, &committed, &|_| {
+                        map_worker_error(&code, &message, &action)
+                    });
+                    return Err(map_worker_error(&code, &message, &action));
+                }
+                Some(other) => {
+                    let msg = format!("unexpected frame during batched generation: {other:?}");
+                    fail_unfinished(members, &mut done, &committed, &|_| {
+                        ChineError::new(ErrorCode::WorkerFailed, msg.clone())
+                    });
+                    return Err(ChineError::new(ErrorCode::WorkerFailed, msg));
+                }
+                None => {
+                    fail_unfinished(members, &mut done, &committed, &|c| {
+                        ChineError::new(
+                            ErrorCode::WorkerFailed,
+                            format!(
+                                "worker exited mid-batch after {c} committed tokens; restart from the last acknowledged position"
+                            ),
+                        )
+                    });
+                    return Err(ChineError::new(
+                        ErrorCode::WorkerFailed,
+                        "worker exited mid-batch",
+                    ));
+                }
+            }
+            let cancel_timed_out = batch_cancel_sent_at
+                .map(|t| t.elapsed() > CANCEL_GRACE * 4)
+                .unwrap_or(false)
+                || (0..members.len()).any(|i| {
+                    !done[i]
+                        && cancel_sent_at[i]
+                            .map(|t| t.elapsed() > CANCEL_GRACE * 4)
+                            .unwrap_or(false)
+                });
+            if cancel_timed_out {
+                let _ = self.child.kill();
+                fail_unfinished(members, &mut done, &committed, &|_| {
+                    ChineError::new(
+                        ErrorCode::WorkerFailed,
+                        "worker did not honor batch cancellation within its grace period and was terminated",
+                    )
+                });
+                return Err(ChineError::new(
+                    ErrorCode::WorkerFailed,
+                    "worker did not honor batch cancellation within its grace period and was terminated",
                 ));
             }
         }

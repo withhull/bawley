@@ -5,10 +5,11 @@
 //! a bounded depth. The supervisor never computes tensors: all execution
 //! happens inside the worker (isolated process by default).
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -37,7 +38,7 @@ use crate::governor::{GovState, Governor, GovernorAction, GovernorConfig, Govern
 use crate::log::Logger;
 use crate::pressure::{MacSignalSource, SignalSource};
 use crate::queue::{QueueTicket, RequestQueue};
-use crate::worker::IsolatedWorker;
+use crate::worker::{BatchMemberTarget, IsolatedWorker};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineMode {
@@ -342,6 +343,45 @@ struct ResidentEntry {
     keep_alive: Option<Duration>,
 }
 
+/// Default coalescing window for concurrent batch admissions (ADR-014 item 1).
+/// When `pending.len() >= decode_slots`, dispatch fires immediately (0 ms).
+const DEFAULT_BATCH_COALESCE_MS: u64 = 8;
+
+/// One admitted request waiting to join the next GPU decode batch.
+struct PendingBatchMember {
+    ticket_id: u64,
+    plan: ExecutionPlan,
+    artifact: ArtifactRef,
+    request_id: String,
+    session_id: Id,
+    request: RunRequest,
+    cancel: Arc<AtomicBool>,
+    committed: Arc<AtomicU64>,
+    state: Arc<Mutex<String>>,
+    tx: SyncSender<RunEvent>,
+    identity: Arc<std::sync::OnceLock<chine_manifest::records::EngineIdentity>>,
+}
+
+/// Bounded cache key for opened `ModelBundle` instances (vocab + chat template).
+/// Includes on-disk `(len, mtime)` from `stat()` so any file replacement or
+/// modification invalidates the entry immediately.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BundleCacheKey {
+    artifact_id: String,
+    metadata_hash: String,
+    tensor_index_hash: String,
+    file_len: u64,
+    mtime_nanos: u128,
+}
+
+const MAX_CACHED_BUNDLES: usize = 4;
+
+struct BatchQueueState {
+    pending: VecDeque<PendingBatchMember>,
+    dispatcher_running: bool,
+    closed: bool,
+}
+
 pub struct Runtime {
     pub layout: StoreLayout,
     pub device: DeviceProfile,
@@ -385,6 +425,16 @@ pub struct Runtime {
     worker_generations: AtomicU64,
     /// Consecutive footprint-overrun samples (enforcement escalates at 3).
     overrun_streak: AtomicU64,
+    /// Concurrent decode batch coalescing queue (ADR-014 item 1; active only
+    /// when `execution.decode_slots > 1` on `EngineMode::Isolated`).
+    batch_queue: Mutex<BatchQueueState>,
+    batch_cv: Condvar,
+    /// Total multi-member batches dispatched (observability + regression gate).
+    batches_dispatched: AtomicU64,
+    /// Bounded cache of opened `ModelBundle`s (tokenizer + chat template) so
+    /// warm HTTP requests do not re-parse 250k-entry GGUF vocabularies on every
+    /// call. Invalidated by on-disk `(len, mtime)` and cleared on shutdown.
+    bundle_cache: Mutex<Vec<(BundleCacheKey, Arc<Mutex<crate::bundle::ModelBundle>>)>>,
 }
 
 /// Validate a run request against the plan it will actually execute under.
@@ -542,8 +592,8 @@ impl LoadedModelKey {
             engine,
             artifact_id: plan.artifact_id.clone(),
             file_bytes: artifact.file_bytes,
-            metadata_hash: artifact.metadata_hash.clone(),
-            tensor_index_hash: artifact.tensor_index_hash.clone(),
+            metadata_hash: artifact.metadata_hash.as_str().to_string(),
+            tensor_index_hash: artifact.tensor_index_hash.as_str().to_string(),
             content_hash: artifact.content_hash.clone(),
             prepared_context_total: plan.context.total_context,
             load_options: load_options.cloned(),
@@ -648,6 +698,14 @@ impl Runtime {
             worker_pid: AtomicU32::new(0),
             worker_generations: AtomicU64::new(0),
             overrun_streak: AtomicU64::new(0),
+            batch_queue: Mutex::new(BatchQueueState {
+                pending: VecDeque::new(),
+                dispatcher_running: false,
+                closed: false,
+            }),
+            batch_cv: Condvar::new(),
+            batches_dispatched: AtomicU64::new(0),
+            bundle_cache: Mutex::new(Vec::new()),
         });
 
         if options.monitor {
@@ -664,6 +722,50 @@ impl Runtime {
     }
 
     // ---- discovery / planning ----
+
+    /// Resolve an artifact's `ModelBundle` (tokenizer + chat template),
+    /// reusing a stat-validated cached instance across warm requests so
+    /// concurrent HTTP callers tokenize in microseconds instead of reloading
+    /// the GGUF vocabulary on every request.
+    pub fn open_bundle(
+        &self,
+        artifact: &ModelArtifact,
+    ) -> Result<Arc<Mutex<crate::bundle::ModelBundle>>> {
+        let payload_path = self.layout.artifact_payload_path(&artifact.artifact_id);
+        let meta = std::fs::metadata(&payload_path).map_err(ChineError::from)?;
+        let mtime_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let key = BundleCacheKey {
+            artifact_id: artifact.artifact_id.as_str().to_string(),
+            metadata_hash: artifact.metadata_hash.as_str().to_string(),
+            tensor_index_hash: artifact.tensor_index_hash.as_str().to_string(),
+            file_len: meta.len(),
+            mtime_nanos,
+        };
+        {
+            let cache = self.bundle_cache.lock().expect("bundle cache lock");
+            if let Some((_, bundle)) = cache.iter().find(|(k, _)| *k == key) {
+                return Ok(bundle.clone());
+            }
+        }
+        let opened = Arc::new(Mutex::new(crate::bundle::ModelBundle::open(
+            &self.layout,
+            artifact,
+        )?));
+        let mut cache = self.bundle_cache.lock().expect("bundle cache lock");
+        if let Some((_, existing)) = cache.iter().find(|(k, _)| *k == key) {
+            return Ok(existing.clone());
+        }
+        if cache.len() >= MAX_CACHED_BUNDLES {
+            cache.remove(0);
+        }
+        cache.push((key, opened.clone()));
+        Ok(opened)
+    }
 
     pub fn resolve_artifact(&self, reference: &str) -> Result<(ModelArtifact, AdapterSpec)> {
         let id = aliases::resolve_reference(&self.layout, reference)?;
@@ -1296,6 +1398,12 @@ impl Runtime {
         self.worker_generations.load(Ordering::Relaxed)
     }
 
+    /// Number of multi-member (`>= 2`) GPU decode batches dispatched so far
+    /// (ADR-014 item 1).
+    pub fn batches_dispatched(&self) -> u64 {
+        self.batches_dispatched.load(Ordering::Relaxed)
+    }
+
     /// Cancel the currently active run, if any. Returns whether one was found.
     pub fn cancel_active(&self) -> bool {
         let flags = {
@@ -1342,10 +1450,19 @@ impl Runtime {
             return Err(e);
         }
         if self.governor_state() == GovState::Failed {
+            self.queue.abandon(ticket);
             return Err(ChineError::new(
                 ErrorCode::WorkerFailed,
                 "governor is in the failed state; restart the service",
             ));
+        }
+
+        // ADR-014 item 1: when the runtime is configured for multi-slot
+        // decode batching on the isolated worker, hand off to the coalescing
+        // batch dispatcher so concurrent callers share one GPU weight pass.
+        if self.engine_mode == EngineMode::Isolated && self.execution.decode_slots.unwrap_or(1) > 1
+        {
+            return self.start_batched_run(ticket, plan, artifact, request);
         }
 
         // Wait until our ticket reaches the front. The ticket stays in the
@@ -1678,6 +1795,500 @@ impl Runtime {
         }
     }
 
+    fn batch_coalesce_window(&self) -> Duration {
+        let ms = std::env::var("CHINE_BATCH_COALESCE_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(DEFAULT_BATCH_COALESCE_MS);
+        Duration::from_millis(ms.min(250))
+    }
+
+    /// Enqueue an already-validated request into the coalescing batch queue
+    /// and return its streaming `ActiveRun` immediately so concurrent callers
+    /// coalesce into one GPU decode batch.
+    fn start_batched_run(
+        self: &Arc<Self>,
+        ticket: &QueueTicket,
+        plan: ExecutionPlan,
+        artifact: ArtifactRef,
+        request: RunRequest,
+    ) -> Result<ActiveRun> {
+        let request_id = format!("req_{}", secure_random_hex(6)?);
+        let session_id = Id::new(chine_manifest::ids::sha256_hex(request_id.as_bytes()))?;
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let pause = Arc::new(AtomicBool::new(false));
+        let committed = Arc::new(AtomicU64::new(0));
+        let state = Arc::new(Mutex::new("queued".to_string()));
+        let identity = Arc::new(std::sync::OnceLock::new());
+
+        let session = SessionRecord {
+            schema_version: 1,
+            session_id: session_id.clone(),
+            created_unix_ms: now_unix_ms(),
+            updated_unix_ms: now_unix_ms(),
+            artifact_id: plan.artifact_id.clone(),
+            plan_id: plan.plan_id.clone(),
+            committed_tokens: 0,
+            last_committed_position: 0,
+            finished_reason: None,
+        };
+        if let Err(e) = self.save_session(&session) {
+            self.queue.abandon(ticket);
+            return Err(e);
+        }
+
+        let (tx, rx) = sync_channel::<RunEvent>(1024);
+        let member = PendingBatchMember {
+            ticket_id: ticket.id,
+            plan,
+            artifact,
+            request_id: request_id.clone(),
+            session_id: session_id.clone(),
+            request,
+            cancel: cancel.clone(),
+            committed: committed.clone(),
+            state: state.clone(),
+            tx,
+            identity: identity.clone(),
+        };
+
+        let spawn_dispatcher = {
+            let mut bq = self.batch_queue.lock().expect("batch queue lock");
+            if bq.closed {
+                self.queue.abandon(ticket);
+                return Err(ChineError::new(
+                    ErrorCode::Cancelled,
+                    "service is shutting down",
+                ));
+            }
+            bq.pending.push_back(member);
+            let need_spawn = !bq.dispatcher_running;
+            if need_spawn {
+                bq.dispatcher_running = true;
+            }
+            self.batch_cv.notify_all();
+            need_spawn
+        };
+
+        if spawn_dispatcher {
+            let rt = self.clone();
+            if let Err(e) = std::thread::Builder::new()
+                .name("chine-batch-dispatch".into())
+                .spawn(move || rt.batch_dispatch_loop())
+            {
+                let mut bq = self.batch_queue.lock().expect("batch queue lock");
+                bq.dispatcher_running = false;
+                return Err(ChineError::from(e));
+            }
+        }
+
+        Ok(ActiveRun {
+            request_id,
+            session_id,
+            cancel,
+            pause,
+            committed,
+            state,
+            events: rx,
+            identity,
+        })
+    }
+
+    fn batch_dispatch_loop(self: Arc<Self>) {
+        let max_slots = self.execution.decode_slots.unwrap_or(1).max(1) as usize;
+        let coalesce = self.batch_coalesce_window();
+        let load_options = self.execution.load_json(self.engine_kind);
+
+        loop {
+            let batch: Vec<PendingBatchMember> = {
+                let mut bq = self.batch_queue.lock().expect("batch queue lock");
+                if bq.closed {
+                    while let Some(m) = bq.pending.pop_front() {
+                        self.queue.abandon_id(m.ticket_id);
+                        let _ = m.tx.send(RunEvent::Done {
+                            reason: FinishReason::Cancelled.as_str().to_string(),
+                            committed: 0,
+                            generated: 0,
+                            timing: None,
+                        });
+                    }
+                    bq.dispatcher_running = false;
+                    return;
+                }
+                if bq.pending.is_empty() {
+                    bq.dispatcher_running = false;
+                    return;
+                }
+                // Wait briefly for concurrent arrivals to coalesce unless a
+                // full batch is already waiting.
+                if bq.pending.len() < max_slots && !coalesce.is_zero() {
+                    let deadline = Instant::now() + coalesce;
+                    while !bq.closed && bq.pending.len() < max_slots {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        let (guard, _) = self
+                            .batch_cv
+                            .wait_timeout(bq, deadline - now)
+                            .expect("batch cv wait");
+                        bq = guard;
+                    }
+                }
+                // Drop already-cancelled requests before claiming GPU slots.
+                let mut lead = None;
+                while let Some(m) = bq.pending.pop_front() {
+                    if m.cancel.load(Ordering::Relaxed) {
+                        self.queue.abandon_id(m.ticket_id);
+                        let _ = m.tx.send(RunEvent::Done {
+                            reason: FinishReason::Cancelled.as_str().to_string(),
+                            committed: 0,
+                            generated: 0,
+                            timing: None,
+                        });
+                        continue;
+                    }
+                    lead = Some(m);
+                    break;
+                }
+                let Some(lead) = lead else {
+                    continue;
+                };
+                let lead_key = LoadedModelKey::new(
+                    self.engine_kind,
+                    &lead.plan,
+                    &lead.artifact,
+                    load_options.as_ref(),
+                );
+                let mut chosen = Vec::with_capacity(max_slots);
+                chosen.push(lead);
+                let mut deferred = VecDeque::new();
+                while let Some(m) = bq.pending.pop_front() {
+                    if m.cancel.load(Ordering::Relaxed) {
+                        self.queue.abandon_id(m.ticket_id);
+                        let _ = m.tx.send(RunEvent::Done {
+                            reason: FinishReason::Cancelled.as_str().to_string(),
+                            committed: 0,
+                            generated: 0,
+                            timing: None,
+                        });
+                        continue;
+                    }
+                    if chosen.len() < max_slots {
+                        let key = LoadedModelKey::new(
+                            self.engine_kind,
+                            &m.plan,
+                            &m.artifact,
+                            load_options.as_ref(),
+                        );
+                        if key == lead_key {
+                            chosen.push(m);
+                            continue;
+                        }
+                    }
+                    deferred.push_back(m);
+                }
+                bq.pending = deferred;
+                chosen
+            };
+
+            for m in &batch {
+                let _ = self.queue.claim_ticket_id(m.ticket_id);
+            }
+            self.execute_batch(batch);
+        }
+    }
+
+    fn execute_batch(self: &Arc<Self>, members: Vec<PendingBatchMember>) {
+        if members.is_empty() {
+            return;
+        }
+        let batch_started = Instant::now();
+        let lead_plan = members[0].plan.clone();
+        let lead_artifact = members[0].artifact.clone();
+        let lead_keep_alive = members[0].request.keep_alive;
+        let is_multi = members.len() > 1;
+        let batch_id = if is_multi {
+            self.batches_dispatched.fetch_add(1, Ordering::Relaxed);
+            format!(
+                "batch_{}",
+                secure_random_hex(6).unwrap_or_else(|_| "000000".into())
+            )
+        } else {
+            members[0].request_id.clone()
+        };
+
+        // Reserve the admitted plan categories (kv_state already priced for decode_slots).
+        let ledger = Arc::new(LiveLedger::new(
+            lead_plan.budget.requested_budget,
+            lead_plan.budget.overhead_estimate,
+            lead_plan.budget.safety_reserve,
+        ));
+        let rb = &lead_plan.budget.reservation_breakdown;
+        let mut _handles = Vec::new();
+        for (class, bytes) in [
+            (
+                chine_manifest::records::ReserveClass::Weights,
+                rb.weights.bytes(),
+            ),
+            (
+                chine_manifest::records::ReserveClass::KvState,
+                rb.kv_state.bytes(),
+            ),
+            (
+                chine_manifest::records::ReserveClass::Workspaces,
+                rb.workspaces.bytes(),
+            ),
+            (
+                chine_manifest::records::ReserveClass::IoBuffers,
+                rb.io_buffers.bytes(),
+            ),
+            (
+                chine_manifest::records::ReserveClass::ExpertCache,
+                rb.expert_cache.bytes(),
+            ),
+        ] {
+            if bytes > 0 {
+                match ledger.try_reserve(class, Bytes(bytes), class.as_str()) {
+                    Ok(h) => _handles.push(h),
+                    Err(e) => {
+                        for m in members {
+                            let _ = m.tx.send(RunEvent::Error {
+                                code: e.code().as_str().to_string(),
+                                message: e.message().to_string(),
+                                action: e.action().to_string(),
+                            });
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        *self.ledger.lock().expect("ledger lock") = ledger;
+
+        let batch_cancel = if is_multi {
+            Arc::new(AtomicBool::new(false))
+        } else {
+            members[0].cancel.clone()
+        };
+        let batch_pause = Arc::new(AtomicBool::new(false));
+        let batch_committed = if is_multi {
+            Arc::new(AtomicU64::new(0))
+        } else {
+            members[0].committed.clone()
+        };
+        let batch_state = Arc::new(Mutex::new("admitted".to_string()));
+        let batch_controls: ControlQueue = Arc::new(Mutex::new(None));
+
+        {
+            let mut active = self.active.lock().expect("active lock");
+            *active = Some(ActiveRequest {
+                request_id: batch_id.clone(),
+                cancel: batch_cancel.clone(),
+                pause: batch_pause.clone(),
+                committed: batch_committed.clone(),
+                state: batch_state.clone(),
+                controls: batch_controls.clone(),
+            });
+        }
+
+        let set_all_state = |s: &str| {
+            *batch_state.lock().expect("state lock") = s.to_string();
+            for m in &members {
+                *m.state.lock().expect("state lock") = s.to_string();
+                let _ = m.tx.try_send(RunEvent::State(s.to_string()));
+            }
+        };
+
+        let mut slots = self.worker.lock().expect("worker lock");
+        if let Err(e) = self.ensure_resident(
+            &mut slots,
+            &lead_plan,
+            &lead_artifact,
+            &batch_id,
+            lead_keep_alive,
+            &set_all_state,
+        ) {
+            drop(slots);
+            for m in members {
+                let _ = m.tx.send(RunEvent::Error {
+                    code: e.code().as_str().to_string(),
+                    message: e.message().to_string(),
+                    action: e.action().to_string(),
+                });
+            }
+            self.clear_active_if(&batch_id);
+            return;
+        }
+        self.publish_residents(&slots);
+        if let Ok(mut slot_controls) = batch_controls.lock() {
+            *slot_controls = Some(slots.last().expect("worker slot").worker.controls());
+        }
+        let resolved_identity = worker_identity(&slots.last().expect("worker slot").worker);
+        for m in &members {
+            let _ = m.identity.set(resolved_identity.clone());
+        }
+
+        let worker_failed = if !is_multi {
+            let m = &members[0];
+            let WorkerSlot { worker, .. } = slots.last_mut().expect("worker slot");
+            let mut token_tx = |index: u64, text: &str| -> bool {
+                m.committed.store(index + 1, Ordering::Relaxed);
+                *m.state.lock().expect("state lock") = "generating".to_string();
+                m.tx.send(RunEvent::Token {
+                    index,
+                    text: text.to_string(),
+                })
+                .is_ok()
+            };
+            let mut on_state = |s: RunState| {
+                *batch_state.lock().expect("state lock") = s.as_str().to_string();
+                *m.state.lock().expect("state lock") = s.as_str().to_string();
+                let _ = m.tx.try_send(RunEvent::State(s.as_str().to_string()));
+            };
+            let res = worker.generate(
+                crate::engine::EngineRequest {
+                    request_id: m.request_id.clone(),
+                    prompt_tokens: m.request.prompt_tokens.clone(),
+                    max_output_tokens: m.request.max_output_tokens,
+                    stop: m.request.stop.clone(),
+                    seed: m.request.seed,
+                    sampling: m.request.sampling,
+                    ignore_eos: m.request.ignore_eos,
+                },
+                &batch_cancel,
+                &batch_pause,
+                &mut token_tx,
+                &mut on_state,
+            );
+            match res {
+                Ok(outcome) => {
+                    m.committed.store(outcome.committed, Ordering::Relaxed);
+                    let _ = self.finish_run(
+                        &m.request_id,
+                        &m.session_id,
+                        &m.plan,
+                        m.request.prompt_tokens.len() as u64,
+                        &outcome,
+                        batch_started,
+                        &m.tx,
+                    );
+                    false
+                }
+                Err(e) => {
+                    let _ = m.tx.send(RunEvent::Error {
+                        code: e.code().as_str().to_string(),
+                        message: e.message().to_string(),
+                        action: e.action().to_string(),
+                    });
+                    e.code() == ErrorCode::WorkerFailed
+                }
+            }
+        } else {
+            let mut targets: Vec<BatchMemberTarget<'_>> = members
+                .iter()
+                .map(|m| {
+                    let committed = m.committed.clone();
+                    let batch_committed = batch_committed.clone();
+                    let state = m.state.clone();
+                    let tx = m.tx.clone();
+                    let state_for_st = m.state.clone();
+                    let tx_for_st = m.tx.clone();
+                    let tx_for_done = m.tx.clone();
+                    let committed_for_done = m.committed.clone();
+                    let req_id = m.request_id.clone();
+                    let sess_id = m.session_id.clone();
+                    let plan = m.plan.clone();
+                    let prompt_len = m.request.prompt_tokens.len() as u64;
+                    let rt = self.clone();
+                    BatchMemberTarget {
+                        spec: crate::engine::EngineRequest {
+                            request_id: m.request_id.clone(),
+                            prompt_tokens: m.request.prompt_tokens.clone(),
+                            max_output_tokens: m.request.max_output_tokens,
+                            stop: m.request.stop.clone(),
+                            seed: m.request.seed,
+                            sampling: m.request.sampling,
+                            ignore_eos: m.request.ignore_eos,
+                        },
+                        cancel: m.cancel.clone(),
+                        on_token: Box::new(move |index: u64, text: &str| -> bool {
+                            committed.store(index + 1, Ordering::Relaxed);
+                            batch_committed.fetch_add(1, Ordering::Relaxed);
+                            *state.lock().expect("state lock") = "generating".to_string();
+                            tx.send(RunEvent::Token {
+                                index,
+                                text: text.to_string(),
+                            })
+                            .is_ok()
+                        }),
+                        on_state: Box::new(move |s: RunState| {
+                            *state_for_st.lock().expect("state lock") = s.as_str().to_string();
+                            let _ = tx_for_st.try_send(RunEvent::State(s.as_str().to_string()));
+                        }),
+                        on_done: Box::new(move |res: Result<GenOutcome>| match res {
+                            Ok(outcome) => {
+                                committed_for_done.store(outcome.committed, Ordering::Relaxed);
+                                let _ = rt.finish_run(
+                                    &req_id,
+                                    &sess_id,
+                                    &plan,
+                                    prompt_len,
+                                    &outcome,
+                                    batch_started,
+                                    &tx_for_done,
+                                );
+                            }
+                            Err(e) => {
+                                let _ = tx_for_done.send(RunEvent::Error {
+                                    code: e.code().as_str().to_string(),
+                                    message: e.message().to_string(),
+                                    action: e.action().to_string(),
+                                });
+                            }
+                        }),
+                    }
+                })
+                .collect();
+
+            let WorkerSlot { worker, .. } = slots.last_mut().expect("worker slot");
+            match worker.generate_batch(&batch_id, &mut targets, &batch_cancel, &batch_pause) {
+                Ok(()) => false,
+                Err(e) => e.code() == ErrorCode::WorkerFailed,
+            }
+        };
+
+        if worker_failed {
+            if let Some(dead) = slots.pop() {
+                self.unload(dead, "failed");
+            }
+        } else {
+            if let Some(last) = slots.last_mut() {
+                last.last_used = Instant::now();
+            }
+            if slots
+                .last()
+                .is_some_and(|w| w.keep_alive == Some(Duration::ZERO))
+            {
+                if let Some(last) = slots.pop() {
+                    self.unload(last, "idle");
+                }
+            }
+        }
+        self.publish_residents(&slots);
+        drop(slots);
+        self.clear_active_if(&batch_id);
+        self.queue.notify_waiters();
+    }
+
+    fn clear_active_if(&self, id: &str) {
+        let mut active = self.active.lock().expect("active lock");
+        if active.as_ref().map(|a| a.request_id == id).unwrap_or(false) {
+            *active = None;
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn finish_run(
         &self,
@@ -1889,6 +2500,12 @@ impl Runtime {
     /// Stop the monitor thread (used by tests and shutdown).
     pub fn shutdown(&self) {
         self.monitor_stop.store(true, Ordering::Relaxed);
+        {
+            let mut bq = self.batch_queue.lock().expect("batch queue lock");
+            bq.closed = true;
+            self.batch_cv.notify_all();
+        }
+        let _ = self.cancel_active();
         self.queue.close();
         if let Some(handle) = self.monitor_thread.lock().expect("monitor lock").take() {
             let _ = handle.join();
@@ -1898,6 +2515,7 @@ impl Runtime {
             self.unload(slot, "shutdown");
         }
         self.publish_residents(&slots);
+        self.bundle_cache.lock().expect("bundle cache lock").clear();
     }
 }
 

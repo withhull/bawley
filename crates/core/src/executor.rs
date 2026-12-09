@@ -12,8 +12,9 @@ use serde::Deserialize;
 
 use chine_backend::output::VisibleOutputBuffer;
 use chine_backend::{
-    ArtifactRef, BackendCapabilities, BackendId, BackendStats, FinishReason, GenControl,
-    GenOutcome, GenerateRequest, InferenceBackend, RequestTiming, RunState, StorageStats,
+    ArtifactRef, BackendCapabilities, BackendId, BackendStats, BatchControl, BatchEvent,
+    FinishReason, GenControl, GenOutcome, GenerateRequest, InferenceBackend, RequestTiming,
+    RunState, StorageStats,
 };
 use chine_manifest::adapter::AdapterRegistry;
 use chine_manifest::error::{ChineError, ErrorCode, Result};
@@ -149,6 +150,8 @@ struct EngineLoaded {
     last_prefix_hit: AtomicU64,
     /// Whether the engine was loaded with the prefix cache.
     prefix_cache: bool,
+    /// Number of concurrent decode slots prepared by this load (ADR-014 item 1).
+    decode_slots: u32,
     counters: ProfileCounters,
 }
 
@@ -332,6 +335,12 @@ impl InferenceBackend for ChineCore {
             return Err(ChineError::new(
                 ErrorCode::InvalidRequest,
                 "speculative_lookup applies only to the Metal kernel path; the resolved CPU kernels execute single-token steps and must not silently ignore it",
+            ));
+        }
+        if !metal_mode && opts.decode_slots.is_some_and(|s| s > 1) {
+            return Err(ChineError::new(
+                ErrorCode::InvalidRequest,
+                "decode_slots > 1 applies only to the Metal kernel path; the resolved CPU kernels execute single-session steps and must not silently ignore it",
             ));
         }
         if opts.speculative == Some(true) && opts.speculative_lookup == Some(true) {
@@ -763,6 +772,114 @@ impl InferenceBackend for ChineCore {
             per_token_delay: self.per_token_delay,
         };
         run_session(&mut engine, &spec, req, ctl)
+    }
+
+    fn decode_slots(&self) -> u32 {
+        self.engine.as_ref().map_or(1, |e| e.decode_slots)
+    }
+
+    fn generate_batch(
+        &mut self,
+        requests: &[GenerateRequest],
+        ctl: &mut BatchControl<'_>,
+    ) -> Result<()> {
+        if requests.is_empty() {
+            return Err(ChineError::new(
+                ErrorCode::InvalidRequest,
+                "generate_batch requires at least one member",
+            ));
+        }
+        if ctl.cancels.len() != requests.len() {
+            return Err(ChineError::new(
+                ErrorCode::Internal,
+                "generate_batch cancel slice length does not match requests",
+            ));
+        }
+        if requests.len() == 1 {
+            let on_event = &mut *ctl.on_event;
+            let outcome = {
+                let sink = std::cell::RefCell::new(on_event);
+                let mut on_token = |index: u64, text: &str| -> bool {
+                    (sink.borrow_mut())(BatchEvent::Token {
+                        member: 0,
+                        index,
+                        text,
+                    })
+                };
+                let mut on_state = |state: RunState| {
+                    let _ = (sink.borrow_mut())(BatchEvent::State { member: 0, state });
+                };
+                let mut single = GenControl {
+                    cancel: ctl.cancels[0].clone(),
+                    paused: ctl.paused.clone(),
+                    trim_epoch: ctl.trim_epoch.clone(),
+                    poll: ctl.poll,
+                    on_token: &mut on_token,
+                    on_state: &mut on_state,
+                };
+                self.generate(&requests[0], &mut single)
+            };
+            match outcome {
+                Ok(o) => {
+                    let _ = (ctl.on_event)(BatchEvent::Done {
+                        member: 0,
+                        outcome: o,
+                    });
+                }
+                Err(e) => {
+                    let _ = (ctl.on_event)(BatchEvent::Error {
+                        member: 0,
+                        error: e,
+                    });
+                }
+            }
+            return Ok(());
+        }
+        let Some(hybrid) = &self.engine else {
+            return Err(ChineError::new(
+                ErrorCode::InvalidRequest,
+                "batched generation requires the unified Metal engine loaded with decode_slots > 1",
+            ));
+        };
+        if requests.len() > hybrid.decode_slots as usize {
+            return Err(ChineError::new(
+                ErrorCode::InvalidRequest,
+                format!(
+                    "batch of {} members exceeds the {} prepared decode slots on this load",
+                    requests.len(),
+                    hybrid.decode_slots
+                ),
+            ));
+        }
+        for req in requests {
+            let prompt_len = req.prompt_tokens.len() as u64;
+            if prompt_len == 0 {
+                return Err(ChineError::new(
+                    ErrorCode::InvalidRequest,
+                    "prompt must contain at least one token",
+                ));
+            }
+            if req.max_output_tokens == 0 {
+                return Err(ChineError::new(
+                    ErrorCode::InvalidRequest,
+                    "max_output_tokens must be positive",
+                ));
+            }
+            if prompt_len + req.max_output_tokens > hybrid.context_total {
+                return Err(ChineError::new(
+                    ErrorCode::ContextExceedsBudget,
+                    format!(
+                        "prompt {prompt_len} + max output {} exceeds admitted context {}",
+                        req.max_output_tokens, hybrid.context_total
+                    ),
+                ));
+            }
+            req.sampling.validate()?;
+        }
+        hybrid
+            .session_kv_bytes
+            .store(hybrid.alloc.state, Ordering::Relaxed);
+        run_batch_session(hybrid, requests, ctl, self.per_token_delay)
     }
 
     fn score(
@@ -1221,6 +1338,342 @@ fn run_session(
     Ok(outcome.with_timing(timing))
 }
 
+/// Multi-member batched generation loop (ADR-014 item 1): prefills each active
+/// member into its own decode slot, then runs lockstep batched decode steps
+/// over all unfinished members. Finished or cancelled members drop out of the
+/// active slot list immediately; remaining siblings keep stepping together.
+fn run_batch_session(
+    loaded: &EngineLoaded,
+    requests: &[GenerateRequest],
+    ctl: &mut BatchControl<'_>,
+    per_token_delay: Duration,
+) -> Result<()> {
+    struct Member<'a> {
+        slot: u32,
+        req: &'a GenerateRequest,
+        sampling_cfg: SamplingConfig,
+        rng: Rng,
+        decoder: Utf8StreamDecoder,
+        buffer: VisibleOutputBuffer,
+        t0: Instant,
+        prefill_ms: Option<f64>,
+        first_generated_at: Option<Instant>,
+        last_generated_at: Option<Instant>,
+        generated_ids: u64,
+        release_index: u64,
+        step_index: u64,
+        next_token: Option<u32>,
+        finished: bool,
+    }
+
+    let model = &loaded.model;
+    model.reset()?;
+
+    let now = Instant::now();
+    let mut members: Vec<Member<'_>> = requests
+        .iter()
+        .enumerate()
+        .map(|(idx, req)| Member {
+            slot: idx as u32,
+            req,
+            sampling_cfg: SamplingConfig {
+                temperature: req.sampling.temperature,
+                top_k: None,
+                top_p: req.sampling.top_p,
+            },
+            rng: Rng::new(req.seed),
+            decoder: Utf8StreamDecoder::new(),
+            buffer: VisibleOutputBuffer::new(&req.stop),
+            t0: now,
+            prefill_ms: None,
+            first_generated_at: None,
+            last_generated_at: None,
+            generated_ids: 0,
+            release_index: 0,
+            step_index: 0,
+            next_token: None,
+            finished: false,
+        })
+        .collect();
+
+    let finish_member = |idx: usize,
+                         m: &mut Member<'_>,
+                         reason: FinishReason,
+                         on_event: &mut dyn FnMut(BatchEvent<'_>) -> bool| {
+        if m.finished {
+            return;
+        }
+        m.finished = true;
+        let ms = |from: Instant, to: Instant| (to - from).as_secs_f64() * 1000.0;
+        let timing = RequestTiming {
+            total_ms: ms(m.t0, Instant::now()),
+            prefill_ms: m.prefill_ms,
+            first_token_ms: m.first_generated_at.map(|f| ms(m.t0, f)),
+            decode_ms: match (m.first_generated_at, m.last_generated_at) {
+                (Some(f), Some(l)) if l > f => Some(ms(f, l)),
+                _ => None,
+            },
+        };
+        let outcome = GenOutcome::new(reason, m.buffer.visible_tokens())
+            .with_generated(m.generated_ids)
+            .with_timing(timing);
+        let _ = on_event(BatchEvent::Done {
+            member: idx,
+            outcome,
+        });
+    };
+
+    let emit_text = |idx: usize,
+                     m: &mut Member<'_>,
+                     text: &str,
+                     on_event: &mut dyn FnMut(BatchEvent<'_>) -> bool|
+     -> bool {
+        if text.is_empty() {
+            return true;
+        }
+        let keep = on_event(BatchEvent::Token {
+            member: idx,
+            index: m.release_index,
+            text,
+        });
+        m.release_index += 1;
+        keep
+    };
+
+    // Pause/poll helper shared across prefill and decode boundaries.
+    let pause_and_poll = |ctl: &mut BatchControl<'_>, members: &[Member<'_>], delay: Duration| {
+        let mut reported = false;
+        let mut remaining = delay;
+        loop {
+            ctl.poll();
+            let all_done_or_cancelled = members
+                .iter()
+                .enumerate()
+                .all(|(i, m)| m.finished || ctl.cancels[i].load(Ordering::Relaxed));
+            if all_done_or_cancelled {
+                return;
+            }
+            if ctl.paused.load(Ordering::Relaxed) {
+                if !reported {
+                    for (i, m) in members.iter().enumerate() {
+                        if !m.finished {
+                            let _ = (ctl.on_event)(BatchEvent::State {
+                                member: i,
+                                state: RunState::Paused,
+                            });
+                        }
+                    }
+                    reported = true;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            if reported {
+                for (i, m) in members.iter().enumerate() {
+                    if !m.finished {
+                        let _ = (ctl.on_event)(BatchEvent::State {
+                            member: i,
+                            state: RunState::Generating,
+                        });
+                    }
+                }
+                reported = false;
+            }
+            if remaining.is_zero() {
+                return;
+            }
+            let slice = remaining.min(Duration::from_millis(20));
+            std::thread::sleep(slice);
+            remaining = remaining.saturating_sub(slice);
+        }
+    };
+
+    // Phase 1: prefill each member's prompt into its own decode slot.
+    let mut prefill_logits: Vec<f32> = Vec::new();
+    for (idx, m) in members.iter_mut().enumerate() {
+        let _ = (ctl.on_event)(BatchEvent::State {
+            member: idx,
+            state: RunState::Warming,
+        });
+        ctl.poll();
+        if ctl.cancels[idx].load(Ordering::Relaxed) {
+            finish_member(idx, m, FinishReason::Cancelled, ctl.on_event);
+            continue;
+        }
+        let _ = (ctl.on_event)(BatchEvent::State {
+            member: idx,
+            state: RunState::Prefilling,
+        });
+        let prompt = &m.req.prompt_tokens;
+        let greedy = m.req.sampling.is_greedy();
+        let mut pos = 0usize;
+        let mut cancelled_during_prefill = false;
+        while pos < prompt.len() {
+            ctl.poll();
+            if ctl.cancels[idx].load(Ordering::Relaxed) {
+                cancelled_during_prefill = true;
+                break;
+            }
+            let take = engine_metal::PREFILL_BATCH.min(prompt.len() - pos);
+            let last = pos + take == prompt.len();
+            let chunk = &prompt[pos..pos + take];
+            if last && greedy {
+                m.next_token = model.prefill_chunk_greedy_slot(chunk, m.slot)?;
+            } else {
+                model.prefill_chunk_slot(chunk, last, &mut prefill_logits, m.slot)?;
+                if last {
+                    m.next_token = sampling::sample(&prefill_logits, &m.sampling_cfg, &mut m.rng);
+                }
+            }
+            pos += take;
+        }
+        if cancelled_during_prefill {
+            finish_member(idx, m, FinishReason::Cancelled, ctl.on_event);
+            continue;
+        }
+        m.prefill_ms = Some(m.t0.elapsed().as_secs_f64() * 1000.0);
+        let _ = (ctl.on_event)(BatchEvent::State {
+            member: idx,
+            state: RunState::Generating,
+        });
+    }
+
+    // Phase 2: lockstep batched decode over all remaining active members.
+    let mut batch_logits: Vec<Vec<f32>> = Vec::new();
+    let mut step_members: Vec<(usize, u32, u32)> = Vec::with_capacity(members.len());
+    loop {
+        if members.iter().all(|m| m.finished) {
+            break;
+        }
+        pause_and_poll(ctl, &members, per_token_delay);
+        step_members.clear();
+
+        for (idx, m) in members.iter_mut().enumerate() {
+            if m.finished {
+                continue;
+            }
+            if ctl.cancels[idx].load(Ordering::Relaxed) {
+                let r = m.buffer.flush();
+                let _ = emit_text(idx, m, &r.text, ctl.on_event);
+                finish_member(idx, m, FinishReason::Cancelled, ctl.on_event);
+                continue;
+            }
+            let Some(token) = m.next_token.take() else {
+                m.finished = true;
+                let _ = (ctl.on_event)(BatchEvent::Error {
+                    member: idx,
+                    error: ChineError::new(
+                        ErrorCode::WorkerFailed,
+                        "sampling produced no token: every logit was non-finite",
+                    ),
+                });
+                continue;
+            };
+            let i = m.step_index;
+            m.step_index += 1;
+            m.generated_ids = i + 1;
+            let produced_at = Instant::now();
+            if m.first_generated_at.is_none() {
+                m.first_generated_at = Some(produced_at);
+            }
+            m.last_generated_at = Some(produced_at);
+            let is_eos = Some(token) == loaded.eos_token_id;
+            if is_eos && !m.req.ignore_eos {
+                let r = m.buffer.flush();
+                let _ = emit_text(idx, m, &r.text, ctl.on_event);
+                finish_member(idx, m, FinishReason::Eos, ctl.on_event);
+                continue;
+            }
+            let piece = match (is_eos, loaded.tokenizer.contains(token)) {
+                (true, _) => Vec::new(),
+                (false, true) => m.decoder.push_token(loaded.tokenizer.token_bytes(token), i),
+                (false, false) => {
+                    let placeholder = format!("<tok {token}>");
+                    m.decoder.push_token(placeholder.as_bytes(), i)
+                }
+            };
+            let mut client_stop = false;
+            let mut stop = false;
+            for run in piece {
+                let release = m.buffer.push(&run.owners, &run.text);
+                if !emit_text(idx, m, &release.text, ctl.on_event) {
+                    client_stop = true;
+                    break;
+                }
+                if release.stop {
+                    stop = true;
+                    break;
+                }
+            }
+            if client_stop {
+                let r = m.buffer.flush();
+                let _ = emit_text(idx, m, &r.text, ctl.on_event);
+                finish_member(idx, m, FinishReason::Stop, ctl.on_event);
+                continue;
+            }
+            if stop {
+                finish_member(idx, m, FinishReason::Stop, ctl.on_event);
+                continue;
+            }
+            if m.step_index >= m.req.max_output_tokens {
+                let r = m.buffer.flush();
+                let _ = emit_text(idx, m, &r.text, ctl.on_event);
+                finish_member(idx, m, FinishReason::Length, ctl.on_event);
+                continue;
+            }
+            step_members.push((idx, m.slot, token));
+        }
+
+        if step_members.is_empty() {
+            break;
+        }
+        ctl.poll();
+        // Drop any member cancelled while emitting tokens before launching GPU work.
+        step_members.retain(|&(idx, _, _)| {
+            if ctl.cancels[idx].load(Ordering::Relaxed) {
+                let m = &mut members[idx];
+                let r = m.buffer.flush();
+                let _ = emit_text(idx, m, &r.text, ctl.on_event);
+                finish_member(idx, m, FinishReason::Cancelled, ctl.on_event);
+                false
+            } else {
+                true
+            }
+        });
+        if step_members.is_empty() {
+            break;
+        }
+
+        let slots: Vec<u32> = step_members.iter().map(|&(_, slot, _)| slot).collect();
+        let tokens: Vec<u32> = step_members.iter().map(|&(_, _, tok)| tok).collect();
+        let any_sampled = step_members
+            .iter()
+            .any(|&(idx, _, _)| !members[idx].req.sampling.is_greedy());
+        if !any_sampled {
+            let nexts = model.step_batch_greedy(&tokens, &slots)?;
+            for (k, &(idx, _, _)) in step_members.iter().enumerate() {
+                members[idx].next_token = nexts[k];
+            }
+        } else {
+            batch_logits.resize_with(step_members.len(), Vec::new);
+            let nexts = model.step_batch_logits(
+                &tokens,
+                &slots,
+                &mut batch_logits[..step_members.len()],
+            )?;
+            for (k, &(idx, _, _)) in step_members.iter().enumerate() {
+                let m = &mut members[idx];
+                if m.req.sampling.is_greedy() {
+                    m.next_token = nexts[k];
+                } else {
+                    m.next_token = sampling::sample(&batch_logits[k], &m.sampling_cfg, &mut m.rng);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// One request's execution session: the CPU forward with its KV, or the
 /// unified engine on Metal. Selection happened at load (`--kernels`); there
 /// is no per-step fallback.
@@ -1591,6 +2044,8 @@ impl ChineCore {
         // content digest of this handle) instead of parsing it again.
         let source = ArtifactTensorSource::with_inspection(artifact_file, insp)?;
         let graph = crate::engine::adapters::qwen35(source.config(), source.layout());
+        let decode_slots = opts.decode_slots.unwrap_or(1);
+        let prefix_cache = opts.prefix_cache.unwrap_or(decode_slots <= 1);
         self.load_engine(
             plan,
             artifact,
@@ -1598,10 +2053,10 @@ impl ChineCore {
             graph,
             &source,
             KvCache::F16,
-            opts.prefix_cache.unwrap_or(true),
+            prefix_cache,
             opts.speculative.unwrap_or(false),
             opts.speculative_lookup.unwrap_or(false),
-            opts.decode_slots.unwrap_or(1),
+            decode_slots,
             engine_gemm_f16_operands(opts)?,
             &hybrid_kernel_id(insp),
             ctx,
@@ -1633,6 +2088,8 @@ impl ChineCore {
             KvPrecision::F32 => KvCache::F32,
             KvPrecision::F16 => KvCache::F16,
         };
+        let decode_slots = opts.decode_slots.unwrap_or(1);
+        let prefix_cache = opts.prefix_cache.unwrap_or(decode_slots <= 1);
         self.load_engine(
             plan,
             artifact,
@@ -1640,10 +2097,10 @@ impl ChineCore {
             graph,
             &source,
             kv,
-            opts.prefix_cache.unwrap_or(true),
+            prefix_cache,
             opts.speculative.unwrap_or(false),
             opts.speculative_lookup.unwrap_or(false),
-            opts.decode_slots.unwrap_or(1),
+            decode_slots,
             engine_gemm_f16_operands(opts)?,
             &qwen3_engine_kernel_id(insp),
             ctx,
@@ -1683,6 +2140,8 @@ impl ChineCore {
         };
         let graph = crate::engine::adapters::gemma3(insp)?;
         let source = crate::engine::GgufWeights::with_inspection(artifact_file, insp)?;
+        let decode_slots = opts.decode_slots.unwrap_or(1);
+        let prefix_cache = opts.prefix_cache.unwrap_or(decode_slots <= 1);
         self.load_engine(
             plan,
             artifact,
@@ -1690,10 +2149,10 @@ impl ChineCore {
             graph,
             &source,
             kv,
-            opts.prefix_cache.unwrap_or(true),
+            prefix_cache,
             opts.speculative.unwrap_or(false),
             opts.speculative_lookup.unwrap_or(false),
-            opts.decode_slots.unwrap_or(1),
+            decode_slots,
             engine_gemm_f16_operands(opts)?,
             &gemma3_engine_kernel_id(insp),
             ctx,
@@ -1848,6 +2307,12 @@ impl ChineCore {
                 "; universal n-gram prompt-lookup speculative greedy decoding (up to {lookup_drafts} drafts verified per pass with the decode arithmetic; output token-identical to plain greedy decoding)"
             ));
         }
+        if engine_opts.decode_slots > 1 {
+            note.push_str(&format!(
+                "; concurrent decode batching prepared for up to {} slots (ADR-014 item 1)",
+                engine_opts.decode_slots
+            ));
+        }
         if let Some(extra) = tokenizer.pretokenizer_note() {
             note.push_str("; ");
             note.push_str(&extra);
@@ -1865,6 +2330,7 @@ impl ChineCore {
             session_kv_bytes: Arc::new(AtomicU64::new(0)),
             last_prefix_hit: AtomicU64::new(0),
             prefix_cache,
+            decode_slots: engine_opts.decode_slots as u32,
             numerical_profile: if gemm_f16_operands {
                 NumericalProfile::MetalF16Act.as_str()
             } else {

@@ -2362,9 +2362,10 @@ pub fn alloc_plan_with(
     p.scratch_f32(ARGMAX_PARTIAL_BYTES / 4); // argmax partials
     p.scratch_f32(2); // token slots (pipelined greedy)
     if opts.decode_slots > 1 {
-        // One logits row and two token slots per additional batch member
-        // (ADR-014 item 1). Slots == 1 prices exactly as before.
-        p.scratch_f32(graph.vocab * (opts.decode_slots - 1));
+        // Dedicated `batch_logits` buffer (`decode_slots` rows alongside
+        // single-session `logits_buf`) plus two token slots per additional
+        // batch member (ADR-014 item 1). Slots == 1 prices exactly as before.
+        p.scratch_f32(graph.vocab * opts.decode_slots);
         p.scratch_f32(2 * (opts.decode_slots - 1));
     }
     PrefillScratch::plan(graph, capacity, &mut p);
@@ -2625,6 +2626,11 @@ impl EngineModel {
     /// The committed position of one decode slot (ADR-014 item 1).
     pub fn position_of(&self, slot: u32) -> usize {
         self.positions.borrow()[slot as usize]
+    }
+
+    /// Number of decode slots prepared by this load (1 = single-session).
+    pub fn decode_slots(&self) -> usize {
+        self.positions.borrow().len()
     }
 
     /// Total bytes held on the device (weights, state, scratch).
@@ -3455,6 +3461,15 @@ impl EngineModel {
             Out::None
         };
         self.prefill_into(tokens, out, slot)
+    }
+
+    /// [`Self::prefill_chunk_greedy`] into decode slot `slot` (ADR-014 item 1):
+    /// prefills the final chunk into `slot` and chooses the member's first
+    /// greedy token on the device (4 bytes returned instead of full logits).
+    pub fn prefill_chunk_greedy_slot(&self, tokens: &[u32], slot: u32) -> Result<Option<u32>> {
+        let mut next = None;
+        self.prefill_into(tokens, Out::Greedy(&mut next), slot)?;
+        Ok(next)
     }
 
     fn prefill(&self, tokens: &[u32], out: Out<'_>) -> Result<()> {

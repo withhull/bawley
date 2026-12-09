@@ -207,6 +207,20 @@ enum Cmd {
         /// token-identical to plain decoding.
         #[arg(long)]
         speculative_lookup: bool,
+        /// Concurrent decode batch slots (ADR-014 item 1, 1..=8; default 1).
+        /// Priced into the plan's KV reservation upfront (`R + U + H <= B`);
+        /// enables continuous batching across concurrent `/v1/chat/completions`
+        /// requests on the Metal engine.
+        #[arg(long, default_value_t = 1)]
+        decode_slots: u32,
+        /// Default process memory budget for served requests (binary units,
+        /// e.g. 4GiB). Defaults to a hardware-adaptive quarter of unified
+        /// memory (2–24GiB).
+        #[arg(long)]
+        memory_budget: Option<String>,
+        /// Default context length for served requests.
+        #[arg(long, default_value_t = 2048)]
+        context: u64,
     },
 
     /// Verify equivalence: identical token IDs through resident and

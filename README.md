@@ -106,6 +106,16 @@ met. The remaining ~4% is the at-512 GEMM kernel deficit (FFN down
 
 **Beyond decode and prefill:**
 
+- **Concurrent decode batching** (`chine serve --decode-slots N`,
+  ADR-014 item 1): admission-priced per-slot KV/GDN state (`R + U + H ≤ B`)
+  with 4×4 register-tiled small-batch `mul_mv`, protocol v9 `GenerateBatch`,
+  per-member cancellation, and mid-batch crash recovery. Locally-calibrated
+  end-to-end HTTP `/v1/chat/completions` on 4 concurrent chat prompts (M3
+  8 GB, release, `max_tokens = 128`, `exact_texts = 4/4`): **2.84×** on
+  `Qwen3-0.6B-Q8_0` (`314.8` vs `110.8 agg tok/s`), **2.69×** on
+  `Gemma 3 1B Q4_0` (`173.1` vs `64.4`), **2.56×** on `Qwen3.5-0.8B-Q8_0`
+  (`193.3` vs `75.4`; `2.98×` at 64 tok), and **1.84×** on
+  `Qwen3.5-2B-Q4_K_M` (`100.7` vs `54.7`; `2.29–2.56×` in-process steady).
 - **Universal prompt-lookup speculative greedy** (`--speculative-lookup`,
   ADR-014 item 3): drafter-free n-gram suffix lookup + 1-pass verification
   riding the 4×4 small-batch `mul_mv` kernels. Works across every Metal
@@ -149,6 +159,7 @@ chine plan my-model                             # admission, mode, assumptions
 chine run my-model --prompt "..." --engine chinecore --kernels metal
 chine run my-model --prompt "..." --speculative        # MTP greedy, opt-in
 chine run my-model --prompt "..." --speculative-lookup # universal n-gram greedy, opt-in
+chine serve --engine chinecore --kernels metal --decode-slots 4 --memory-budget 4GiB
 chine verify my-model --reference              # ChineCore vs llama.cpp logits
 chine bench my-model --engine chinecore          # labeled benchmark record
 chine serve --engine chinecore --kernels metal   # loopback API on 127.0.0.1:8378

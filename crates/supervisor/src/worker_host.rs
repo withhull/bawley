@@ -14,13 +14,14 @@
 //!   are acknowledged with `ControlAck`.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use chine_backend::{BackendId, EngineKind, InferenceBackend};
+use chine_backend::{BackendId, BatchControl, BatchEvent, EngineKind, InferenceBackend};
 use chine_manifest::error::{ChineError, ErrorCode, Result};
 
 use crate::engine::{GenControl, ReferenceTestEngine, RunState};
@@ -297,6 +298,97 @@ fn serve(stream: UnixStream, kind: EngineKind) -> Result<()> {
                         }
                     }
                 }
+                WorkerFrame::GenerateBatch { batch_id, members } => {
+                    if !loaded {
+                        write_frame(
+                            &writer,
+                            &WorkerFrame::Error {
+                                code: ErrorCode::WorkerFailed.as_str().into(),
+                                message: "GenerateBatch before Load".into(),
+                                action: "Load a plan first".into(),
+                            },
+                        )?;
+                        continue;
+                    }
+                    if members.is_empty() {
+                        write_frame(
+                            &writer,
+                            &error_frame(&ChineError::new(
+                                ErrorCode::InvalidRequest,
+                                "GenerateBatch requires at least one member",
+                            )),
+                        )?;
+                        continue;
+                    }
+                    let slots = engine.decode_slots() as usize;
+                    if members.len() > slots {
+                        write_frame(
+                            &writer,
+                            &error_frame(&ChineError::new(
+                                ErrorCode::InvalidRequest,
+                                format!(
+                                    "GenerateBatch of {} members exceeds the {} prepared decode slot(s)",
+                                    members.len(),
+                                    slots
+                                ),
+                            )),
+                        )?;
+                        continue;
+                    }
+                    let mut bad_member: Option<ChineError> = None;
+                    let mut seen_ids = std::collections::HashSet::with_capacity(members.len());
+                    for m in &members {
+                        if !seen_ids.insert(m.request_id.clone()) {
+                            bad_member = Some(ChineError::new(
+                                ErrorCode::InvalidRequest,
+                                format!("duplicate request_id {:?} in GenerateBatch", m.request_id),
+                            ));
+                            break;
+                        }
+                        if let Err(e) = m.sampling.validate() {
+                            bad_member = Some(e);
+                            break;
+                        }
+                    }
+                    if let Some(e) = bad_member {
+                        write_frame(&writer, &error_frame(&e))?;
+                        continue;
+                    }
+                    paused.store(false, Ordering::Relaxed);
+                    last_heartbeat = Instant::now();
+                    let _heartbeat = heartbeat_thread(&writer, started);
+                    let reqs: Vec<crate::engine::GenerateRequest> = members
+                        .into_iter()
+                        .map(|m| crate::engine::GenerateRequest {
+                            request_id: m.request_id,
+                            prompt_tokens: m.prompt_tokens,
+                            max_output_tokens: m.max_output_tokens,
+                            stop: m.stop,
+                            seed: m.seed,
+                            sampling: m.sampling,
+                            ignore_eos: m.ignore_eos,
+                        })
+                        .collect();
+                    let res = generate_batch_streaming(
+                        engine.as_mut(),
+                        &reader,
+                        &writer,
+                        &batch_id,
+                        &paused,
+                        &trim_epoch,
+                        &prefetch_enabled,
+                        &reqs,
+                    );
+                    paused.store(false, Ordering::Relaxed);
+                    match res {
+                        Ok(()) => {
+                            write_frame(&writer, &WorkerFrame::BatchDone { batch_id })?;
+                        }
+                        Err(e) => {
+                            write_frame(&writer, &error_frame(&e))?;
+                        }
+                    }
+                }
                 WorkerFrame::Score {
                     request_id: _,
                     tokens,
@@ -505,6 +597,145 @@ fn generate_streaming(
         return Err(err);
     }
     result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn generate_batch_streaming(
+    engine: &mut dyn InferenceBackend,
+    reader: &RefCell<UnixStream>,
+    writer: &Writer,
+    batch_id: &str,
+    paused: &Arc<AtomicBool>,
+    trim_epoch: &Arc<AtomicU64>,
+    prefetch_enabled: &Arc<AtomicBool>,
+    reqs: &[crate::engine::GenerateRequest],
+) -> Result<()> {
+    let cancels: Vec<Arc<AtomicBool>> = reqs
+        .iter()
+        .map(|_| Arc::new(AtomicBool::new(false)))
+        .collect();
+    let id_to_idx: HashMap<&str, usize> = reqs
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (r.request_id.as_str(), i))
+        .collect();
+    let cancel_all = || {
+        for c in &cancels {
+            c.store(true, Ordering::Relaxed);
+        }
+    };
+    let drain_batch_control = || -> Result<()> {
+        loop {
+            match poll_frame(reader, Duration::ZERO)? {
+                PollResult::Frame(frame) => match *frame {
+                    WorkerFrame::Cancel { request_id } => {
+                        if request_id == batch_id {
+                            cancel_all();
+                        } else if let Some(&idx) = id_to_idx.get(request_id.as_str()) {
+                            cancels[idx].store(true, Ordering::Relaxed);
+                        }
+                    }
+                    WorkerFrame::Shutdown => {
+                        cancel_all();
+                    }
+                    WorkerFrame::Control { action } => {
+                        let result = apply_control(&action, trim_epoch, prefetch_enabled);
+                        write_frame_best_effort(
+                            writer,
+                            &WorkerFrame::ControlAck { action, result },
+                        );
+                    }
+                    _ => {}
+                },
+                PollResult::Timeout => return Ok(()),
+                PollResult::Eof => {
+                    cancel_all();
+                    return Ok(());
+                }
+            }
+        }
+    };
+    let poll_hook = || {
+        if drain_batch_control().is_err() {
+            cancel_all();
+        }
+    };
+    let mut write_error: Option<ChineError> = None;
+    let res = {
+        let mut on_event = |ev: BatchEvent<'_>| -> bool {
+            let _ = drain_batch_control();
+            match ev {
+                BatchEvent::State { member, state } => {
+                    let frame = WorkerFrame::BatchState {
+                        request_id: reqs[member].request_id.clone(),
+                        state: state.as_str().to_string(),
+                    };
+                    write_frame_best_effort(writer, &frame);
+                    true
+                }
+                BatchEvent::Token {
+                    member,
+                    index,
+                    text,
+                } => {
+                    let frame = WorkerFrame::BatchToken {
+                        request_id: reqs[member].request_id.clone(),
+                        index,
+                        text: text.to_string(),
+                    };
+                    if write_frame(writer, &frame).is_err() {
+                        write_error = Some(ChineError::new(
+                            ErrorCode::WorkerFailed,
+                            "supervisor connection lost while streaming batch",
+                        ));
+                        cancel_all();
+                        return false;
+                    }
+                    true
+                }
+                BatchEvent::Done { member, outcome } => {
+                    let frame = WorkerFrame::BatchMemberDone {
+                        request_id: reqs[member].request_id.clone(),
+                        reason: outcome.finish_reason.as_str().to_string(),
+                        committed: outcome.committed,
+                        generated: outcome.generated,
+                        timing: outcome.timing,
+                    };
+                    if write_frame(writer, &frame).is_err() {
+                        write_error = Some(ChineError::new(
+                            ErrorCode::WorkerFailed,
+                            "supervisor connection lost while completing batch member",
+                        ));
+                        cancel_all();
+                        return false;
+                    }
+                    true
+                }
+                BatchEvent::Error { member, error } => {
+                    let frame = WorkerFrame::BatchMemberError {
+                        request_id: reqs[member].request_id.clone(),
+                        code: error.code().as_str().into(),
+                        message: error.message().to_string(),
+                        action: error.action().to_string(),
+                    };
+                    write_frame_best_effort(writer, &frame);
+                    true
+                }
+            }
+        };
+        let mut ctl = BatchControl {
+            cancels: &cancels,
+            paused: paused.clone(),
+            trim_epoch: trim_epoch.clone(),
+            poll: Some(&poll_hook),
+            on_event: &mut on_event,
+        };
+        engine.generate_batch(reqs, &mut ctl)
+    };
+    if let Some(err) = write_error {
+        return Err(err);
+    }
+    res
 }
 
 /// Non-blocking drain of inbound control frames: Cancel/Shutdown set flags;

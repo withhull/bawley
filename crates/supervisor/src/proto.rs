@@ -5,12 +5,9 @@
 //! used. The protocol carries control messages, tokens, scores, errors, and
 //! statistics — it is deliberately not a general tensor RPC service.
 //!
-//! Protocol v8 (current): `Load` carries an `ArtifactRef` plus optional
-//! backend options; `Score`/`ScoreChunk`/`ScoreDone` provide bounded
-//! teacher-forced logits; `StatsAck` carries backend statistics and the
-//! prepared KV-state bytes; `Generate` carries the typed sampling policy
-//! and (v8) the benchmark-only `ignore_eos` flag; `Done` carries both the
-//! visible (`committed`) and raw (`generated`) token counts.
+//! Protocol v9 (current): extends v8 with `GenerateBatch`, `BatchState`,
+//! `BatchToken`, `BatchMemberDone`, `BatchMemberError`, and `BatchDone` for
+//! concurrent decode batching (ADR-014 item 1) with per-member `Cancel`.
 
 use std::io::{Read, Write};
 
@@ -24,6 +21,20 @@ use chine_manifest::{BACKEND_ABI_VERSION, WORKER_PROTOCOL_VERSION};
 /// Maximum accepted frame payload (1 MiB). Larger frames are a protocol
 /// violation, not something to buffer.
 pub const MAX_FRAME_BYTES: u32 = 1024 * 1024;
+
+/// One member inside a v9 [`WorkerFrame::GenerateBatch`] request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BatchMemberSpec {
+    pub request_id: String,
+    pub prompt_tokens: Vec<u32>,
+    pub max_output_tokens: u64,
+    pub stop: Vec<String>,
+    pub seed: u64,
+    #[serde(default)]
+    pub sampling: chine_backend::SamplingPolicy,
+    #[serde(default)]
+    pub ignore_eos: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t")]
@@ -75,6 +86,40 @@ pub enum WorkerFrame {
         /// `GenerateRequest::ignore_eos`).
         #[serde(default)]
         ignore_eos: bool,
+    },
+    /// v9: concurrent decode batch (ADR-014 item 1). Each member carries its
+    /// own request_id, prompt, sampling policy, stop sequences, and seed;
+    /// `Cancel { request_id }` cancels a single member (or `batch_id` for all).
+    GenerateBatch {
+        batch_id: String,
+        members: Vec<BatchMemberSpec>,
+    },
+    BatchState {
+        request_id: String,
+        state: String,
+    },
+    BatchToken {
+        request_id: String,
+        index: u64,
+        text: String,
+    },
+    BatchMemberDone {
+        request_id: String,
+        reason: String,
+        committed: u64,
+        #[serde(default)]
+        generated: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timing: Option<chine_backend::RequestTiming>,
+    },
+    BatchMemberError {
+        request_id: String,
+        code: String,
+        message: String,
+        action: String,
+    },
+    BatchDone {
+        batch_id: String,
     },
     State {
         state: String,
@@ -290,6 +335,57 @@ mod tests {
                     top_p: Some(0.95),
                 },
                 ignore_eos: true,
+            },
+            WorkerFrame::GenerateBatch {
+                batch_id: "batch_1".into(),
+                members: vec![
+                    BatchMemberSpec {
+                        request_id: "req_a".into(),
+                        prompt_tokens: vec![1, 2],
+                        max_output_tokens: 8,
+                        stop: vec![],
+                        seed: 1,
+                        sampling: chine_backend::SamplingPolicy::greedy(),
+                        ignore_eos: false,
+                    },
+                    BatchMemberSpec {
+                        request_id: "req_b".into(),
+                        prompt_tokens: vec![3, 4, 5],
+                        max_output_tokens: 12,
+                        stop: vec!["END".into()],
+                        seed: 2,
+                        sampling: chine_backend::SamplingPolicy {
+                            temperature: 0.5,
+                            top_p: Some(0.9),
+                        },
+                        ignore_eos: false,
+                    },
+                ],
+            },
+            WorkerFrame::BatchState {
+                request_id: "req_a".into(),
+                state: "generating".into(),
+            },
+            WorkerFrame::BatchToken {
+                request_id: "req_a".into(),
+                index: 0,
+                text: "hi".into(),
+            },
+            WorkerFrame::BatchMemberDone {
+                request_id: "req_a".into(),
+                reason: "eos".into(),
+                committed: 1,
+                generated: 2,
+                timing: None,
+            },
+            WorkerFrame::BatchMemberError {
+                request_id: "req_b".into(),
+                code: "INVALID_REQUEST".into(),
+                message: "bad".into(),
+                action: "fix".into(),
+            },
+            WorkerFrame::BatchDone {
+                batch_id: "batch_1".into(),
             },
             WorkerFrame::Score {
                 request_id: "req_2".into(),

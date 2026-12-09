@@ -55,4 +55,9 @@ pub const BACKEND_ABI_VERSION: u32 = 1;
 /// and StatsAck carries the prepared KV-state bytes so the plan's KV
 /// reservation can be acknowledged and enforced. Plans recorded against
 /// older versions are PLAN_STALE.
-pub const WORKER_PROTOCOL_VERSION: u16 = 8;
+/// v8: Generate carries benchmark-only `ignore_eos`.
+/// v9: GenerateBatch / BatchState / BatchToken / BatchMemberDone /
+/// BatchMemberError / BatchDone carry concurrent decode batches (ADR-014
+/// item 1) with per-member Cancel and independent UTF-8/stop/timing. Plans
+/// recorded against older versions are PLAN_STALE.
+pub const WORKER_PROTOCOL_VERSION: u16 = 9;

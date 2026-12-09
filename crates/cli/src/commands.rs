@@ -101,6 +101,9 @@ pub fn dispatch(cmd: &Cmd, json: bool, data_dir: Option<&Path>) -> Result<ExitCo
             storage,
             speculative,
             speculative_lookup,
+            decode_slots,
+            memory_budget,
+            context,
         } => serve(
             *port,
             *allow_test_engine,
@@ -114,6 +117,9 @@ pub fn dispatch(cmd: &Cmd, json: bool, data_dir: Option<&Path>) -> Result<ExitCo
             storage.as_deref(),
             *speculative,
             *speculative_lookup,
+            *decode_slots,
+            memory_budget.as_deref(),
+            *context,
             json,
             data_dir,
         ),
@@ -1123,25 +1129,39 @@ fn serve(
     storage: Option<&str>,
     speculative: bool,
     speculative_lookup: bool,
+    decode_slots: u32,
+    memory_budget: Option<&str>,
+    context: u64,
     json: bool,
     data_dir: Option<&Path>,
 ) -> Result<ExitCode> {
     let (engine_kind, engine_mode) = parse_engine(engine)?;
+    let mut execution = execution_options(
+        engine,
+        gpu_layers,
+        kernels,
+        storage,
+        speculative,
+        speculative_lookup,
+    )?;
+    if decode_slots > 1 {
+        execution.decode_slots = Some(decode_slots);
+    }
+    let default_budget = match memory_budget {
+        Some(raw) => Some(Bytes::parse(raw)?),
+        None => None,
+    };
+    let queue_capacity = 4usize.max((decode_slots as usize).saturating_mul(2));
     let runtime = Runtime::open(RuntimeOptions {
         data_dir: data_dir.map(|d| d.to_path_buf()),
         engine_mode,
         engine_kind,
         worker_exe: std::env::current_exe().ok(),
-        queue_capacity: 4,
+        queue_capacity,
         allow_test_engine,
-        execution: execution_options(
-            engine,
-            gpu_layers,
-            kernels,
-            storage,
-            speculative,
-            speculative_lookup,
-        )?,
+        execution,
+        default_budget,
+        default_context: context,
         keep_alive: parse_keep_alive(keep_alive)?,
         max_loaded_models,
         pressure_unload: !no_pressure_unload,

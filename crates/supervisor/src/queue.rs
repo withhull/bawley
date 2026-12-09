@@ -133,10 +133,30 @@ impl RequestQueue {
         self.available.notify_all();
     }
 
+    /// Claim a specific ticket by id (used by the batch dispatcher when
+    /// admitting a multi-member batch). Returns true if the ticket was
+    /// present and removed.
+    pub fn claim_ticket_id(&self, id: u64) -> bool {
+        let mut inner = self.inner.lock().expect("queue lock");
+        let before = inner.queue.len();
+        inner.queue.retain(|q| *q != id);
+        let removed = inner.queue.len() < before;
+        if removed {
+            self.available.notify_all();
+        }
+        removed
+    }
+
     /// Leave the queue without claiming (client disappeared while queued).
     pub fn abandon(&self, ticket: &QueueTicket) {
+        self.abandon_id(ticket.id);
+    }
+
+    /// Abandon a queued ticket by id.
+    pub fn abandon_id(&self, id: u64) {
         let mut inner = self.inner.lock().expect("queue lock");
-        inner.queue.retain(|id| *id != ticket.id);
+        inner.queue.retain(|q| *q != id);
+        self.available.notify_all();
     }
 
     pub fn close(&self) {

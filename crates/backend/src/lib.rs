@@ -271,6 +271,51 @@ impl<'a> GenControl<'a> {
     }
 }
 
+/// Per-member event emitted during [`InferenceBackend::generate_batch`]
+/// (ADR-014 item 1).
+pub enum BatchEvent<'a> {
+    State {
+        member: usize,
+        state: RunState,
+    },
+    Token {
+        member: usize,
+        index: u64,
+        text: &'a str,
+    },
+    Done {
+        member: usize,
+        outcome: GenOutcome,
+    },
+    Error {
+        member: usize,
+        error: ChineError,
+    },
+}
+
+/// Cooperative controls and event sink for [`InferenceBackend::generate_batch`].
+pub struct BatchControl<'a> {
+    /// Per-member cancellation flags (length must equal `requests.len()`).
+    pub cancels: &'a [Arc<AtomicBool>],
+    /// Shared safe-boundary pause flag (governor backpressure).
+    pub paused: Arc<AtomicBool>,
+    /// Shared cache-trim epoch handle.
+    pub trim_epoch: Arc<std::sync::atomic::AtomicU64>,
+    /// Service external input (control frames, per-member cancels) during compute.
+    pub poll: Option<&'a dyn Fn()>,
+    /// Event sink for all batch members. Returning `false` on a `Token` event
+    /// requests cancellation of that member only (e.g. client disconnect).
+    pub on_event: &'a mut dyn FnMut(BatchEvent<'_>) -> bool,
+}
+
+impl<'a> BatchControl<'a> {
+    pub fn poll(&self) {
+        if let Some(poll) = self.poll {
+            poll();
+        }
+    }
+}
+
 /// Worker-side timings for one generation request, measured inside the
 /// backend (not by the supervisor). Supervisor wall time must be >= these:
 /// the difference is queueing and transport, which are deliberately kept
@@ -491,6 +536,89 @@ pub trait InferenceBackend: Send {
     /// tokens and `ctl.paused` at committed-token boundaries. Never streams
     /// draft text as committed output.
     fn generate(&mut self, req: &GenerateRequest, ctl: &mut GenControl<'_>) -> Result<GenOutcome>;
+
+    /// Maximum concurrent decode slots prepared by the current load
+    /// (`1` for single-session backends or single-slot loads).
+    fn decode_slots(&self) -> u32 {
+        1
+    }
+
+    /// Execute `1..=decode_slots()` concurrent generation requests in one
+    /// batched pass (ADR-014 item 1). Each member keeps its own prompt,
+    /// sampling policy, stop sequences, seed, per-member cancellation, and
+    /// independent UTF-8/stop accounting. Backends that do not implement
+    /// multi-member batching delegate single-member calls to [`Self::generate`]
+    /// and refuse `requests.len() > 1` with a typed error.
+    fn generate_batch(
+        &mut self,
+        requests: &[GenerateRequest],
+        ctl: &mut BatchControl<'_>,
+    ) -> Result<()> {
+        if requests.is_empty() {
+            return Err(ChineError::new(
+                ErrorCode::InvalidRequest,
+                "generate_batch requires at least one member",
+            ));
+        }
+        if ctl.cancels.len() != requests.len() {
+            return Err(ChineError::new(
+                ErrorCode::Internal,
+                "generate_batch cancel slice length does not match requests",
+            ));
+        }
+        if requests.len() > 1 {
+            return Err(ChineError::new(
+                ErrorCode::InvalidRequest,
+                format!(
+                    "backend {} supports at most {} decode slot(s) on this load (requested {})",
+                    self.backend_id().as_str(),
+                    self.decode_slots(),
+                    requests.len()
+                ),
+            ));
+        }
+        let on_event = &mut *ctl.on_event;
+        let outcome = {
+            // Single-member fallback: route callbacks cleanly through on_event.
+            // Use raw-pointer-free RefCell so both on_token and on_state share on_event.
+            let sink = std::cell::RefCell::new(on_event);
+            let mut on_token = |index: u64, text: &str| -> bool {
+                (sink.borrow_mut())(BatchEvent::Token {
+                    member: 0,
+                    index,
+                    text,
+                })
+            };
+            let mut on_state = |state: RunState| {
+                let _ = (sink.borrow_mut())(BatchEvent::State { member: 0, state });
+            };
+            let mut single = GenControl {
+                cancel: ctl.cancels[0].clone(),
+                paused: ctl.paused.clone(),
+                trim_epoch: ctl.trim_epoch.clone(),
+                poll: ctl.poll,
+                on_token: &mut on_token,
+                on_state: &mut on_state,
+            };
+            self.generate(&requests[0], &mut single)
+        };
+        match outcome {
+            Ok(o) => {
+                let _ = (ctl.on_event)(BatchEvent::Done {
+                    member: 0,
+                    outcome: o,
+                });
+                Ok(())
+            }
+            Err(e) => {
+                let _ = (ctl.on_event)(BatchEvent::Error {
+                    member: 0,
+                    error: e,
+                });
+                Ok(())
+            }
+        }
+    }
 
     /// Teacher-forced scoring: next-token logits for `tokens[position]` under
     /// the causal prefix `tokens[..=position]`. The sink receives

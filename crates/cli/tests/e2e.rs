@@ -1597,3 +1597,313 @@ fn gemma3_engine_q40_logits_match_metal_reference_when_available() {
     }
     gemma3_engine_vs_metal_reference(&gguf);
 }
+
+/// ADR-014 item 1 serving-surface gate: exercises the full concurrent decode
+/// batching pipeline through the real isolated `chinecore` Metal worker and
+/// `/v1/chat/completions` HTTP server:
+/// 1. 4 concurrent HTTP requests (mixed lengths, greedy + sampled) coalesce
+///    into one GPU batch with greedy outputs matching single-request runs.
+/// 2. Per-member cancellation cancels ONLY the targeted member while siblings
+///    complete cleanly with full output.
+/// 3. Mid-batch worker crash (`SIGKILL`) surfaces `WORKER_FAILED` cleanly to
+///    every unfinished member, and the supervisor recovers on a fresh worker.
+#[test]
+fn serve_concurrent_batch_with_cancel_and_crash_injection() {
+    use chine_backend::{EngineKind, SamplingPolicy};
+    use chine_core::kernels::KernelSelection;
+    use chine_supervisor::api::{token_file_path, ApiServer};
+    use chine_supervisor::options::ExecutionOptions;
+    use chine_supervisor::runtime::{EngineMode, RunEvent, RunRequest, Runtime, RuntimeOptions};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    // Require Metal when CHINE_REQUIRE_METAL is set; skip cleanly on CPU-only VMs.
+    if chine_core::qwen35_gpu::Qwen35Gpu::open().is_err() {
+        assert!(
+            std::env::var("CHINE_REQUIRE_METAL").is_err(),
+            "CHINE_REQUIRE_METAL is set but no Metal device is available"
+        );
+        eprintln!("skipping: no Metal device");
+        return;
+    }
+
+    let env = TestEnv::new();
+    env.run_ok(&[
+        "import",
+        env.fixture.to_str().unwrap(),
+        "--alias",
+        "batch-m",
+    ]);
+
+    let runtime = Runtime::open(RuntimeOptions {
+        data_dir: Some(env.data_dir.clone()),
+        engine_mode: EngineMode::Isolated,
+        engine_kind: EngineKind::ChineCore,
+        worker_exe: Some(PathBuf::from(bin())),
+        queue_capacity: 8,
+        allow_test_engine: false,
+        execution: ExecutionOptions {
+            kernels: Some(KernelSelection::Metal),
+            decode_slots: Some(4),
+            ..Default::default()
+        },
+        monitor: false,
+        ..Default::default()
+    })
+    .expect("open batched runtime");
+
+    let server = ApiServer::bind(runtime.clone(), 0, None).expect("bind api server");
+    let addr = server.local_addr().to_string();
+    let token = std::fs::read_to_string(token_file_path(&runtime))
+        .expect("read api token")
+        .trim()
+        .to_string();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let s2 = shutdown.clone();
+    let server_thread = std::thread::spawn(move || {
+        let _ = server.serve(s2);
+    });
+
+    let post_completion =
+        |prompt: &str, max_tokens: u64, temp: f32, seed: u64| -> (String, String) {
+            let body = serde_json::json!({
+                "model": "batch-m",
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": max_tokens,
+                "temperature": temp,
+                "seed": seed,
+                "stream": false,
+            })
+            .to_string();
+            let req = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\n\
+             Host: {addr}\r\n\
+             Authorization: Bearer {token}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let raw = http_request(&addr, &req, None);
+            let (head, payload) = raw.split_once("\r\n\r\n").expect("http response");
+            assert!(head.contains("200 OK"), "expected 200 OK, got:\n{raw}");
+            let v: serde_json::Value = serde_json::from_str(payload).expect("json body");
+            let text = v["choices"][0]["message"]["content"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            let reason = v["choices"][0]["finish_reason"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            (text, reason)
+        };
+
+    // Baseline single-request greedy outputs (warms the 4-slot worker once).
+    let prompts = ["hello", "world alpha", "test one two", "gamma delta"];
+    let max_lens = [6u64, 10, 14, 8];
+    let mut ref_greedy = Vec::new();
+    for i in 0..3 {
+        let (txt, _) = post_completion(prompts[i], max_lens[i], 0.0, 1);
+        ref_greedy.push(txt);
+    }
+    assert_eq!(runtime.worker_generation(), 1, "one warm worker load");
+
+    // Part A: 4 concurrent HTTP requests (3 greedy of mixed lengths + 1 sampled).
+    let mut handles = Vec::new();
+    for i in 0..4 {
+        let addr = addr.clone();
+        let token = token.clone();
+        let prompt = prompts[i].to_string();
+        let max_t = max_lens[i];
+        let temp = if i == 3 { 0.7 } else { 0.0 };
+        let seed = 10 + i as u64;
+        handles.push(std::thread::spawn(move || {
+            let body = serde_json::json!({
+                "model": "batch-m",
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": max_t,
+                "temperature": temp,
+                "seed": seed,
+                "stream": false,
+            })
+            .to_string();
+            let req = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\n\
+                 Host: {addr}\r\n\
+                 Authorization: Bearer {token}\r\n\
+                 Content-Type: application/json\r\n\
+                 Content-Length: {}\r\n\
+                 Connection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let raw = http_request(&addr, &req, None);
+            let (head, payload) = raw.split_once("\r\n\r\n").expect("http response");
+            assert!(head.contains("200 OK"), "member {i} failed:\n{raw}");
+            let v: serde_json::Value = serde_json::from_str(payload).expect("json body");
+            (
+                v["choices"][0]["message"]["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string(),
+                v["choices"][0]["finish_reason"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string(),
+            )
+        }));
+    }
+    let results: Vec<(String, String)> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    for i in 0..3 {
+        assert_eq!(
+            results[i].0, ref_greedy[i],
+            "batched greedy member {i} must match single-request output"
+        );
+    }
+    assert!(!results[3].1.is_empty(), "sampled member finished cleanly");
+    assert!(
+        runtime.batches_dispatched() >= 1,
+        "concurrent requests must coalesce into at least one GPU batch"
+    );
+    assert_eq!(
+        runtime.worker_generation(),
+        1,
+        "batched requests reuse the single loaded worker"
+    );
+
+    // Part B: per-member cancellation leaves siblings unaffected.
+    let (artifact, adapter) = runtime.resolve_artifact("batch-m").unwrap();
+    let plan = runtime
+        .plan_for(&artifact, &adapter, runtime.default_budget, 512, 64)
+        .unwrap();
+    let artifact_ref = chine_backend::ArtifactRef::from_record(
+        &artifact,
+        &runtime.layout.artifact_payload_path(&artifact.artifact_id),
+    );
+    let make_run = |prompt: Vec<u32>, max_out: u64| {
+        let ticket = runtime.submit().unwrap();
+        runtime
+            .start_run(
+                &ticket,
+                plan.clone(),
+                artifact_ref.clone(),
+                RunRequest {
+                    prompt_tokens: prompt,
+                    max_output_tokens: max_out,
+                    stop: vec![],
+                    seed: 1,
+                    sampling: SamplingPolicy::greedy(),
+                    ignore_eos: true,
+                    keep_alive: None,
+                },
+            )
+            .unwrap()
+    };
+    let r0 = make_run(vec![1, 2, 3], 60);
+    let r1 = make_run(vec![4, 5, 6], 16);
+    let r2 = make_run(vec![7, 8, 9], 16);
+    // Cancel ONLY member 0 immediately; siblings 1 & 2 must complete all 16 tokens.
+    r0.cancel.store(true, Ordering::Relaxed);
+    let drain = |r: chine_supervisor::runtime::ActiveRun| -> (String, u64) {
+        let mut last_reason = String::new();
+        let mut generated = 0u64;
+        for ev in r.events {
+            if let RunEvent::Done {
+                reason,
+                generated: g,
+                ..
+            } = ev
+            {
+                last_reason = reason;
+                generated = g;
+                break;
+            }
+        }
+        (last_reason, generated)
+    };
+    let (reason0, _) = drain(r0);
+    let (reason1, gen1) = drain(r1);
+    let (reason2, gen2) = drain(r2);
+    assert_eq!(reason0, "cancelled", "member 0 cancelled cleanly");
+    assert_eq!(reason1, "length", "sibling 1 finished unaffected");
+    assert_eq!(gen1, 16);
+    assert_eq!(reason2, "length", "sibling 2 finished unaffected");
+    assert_eq!(gen2, 16);
+
+    // Part C: mid-batch worker crash (SIGKILL) surfaces WORKER_FAILED cleanly
+    // and the supervisor recovers on a fresh worker.
+    let plan_long = runtime
+        .plan_for(&artifact, &adapter, runtime.default_budget, 512, 256)
+        .unwrap();
+    let make_long_run = |prompt: Vec<u32>| {
+        let ticket = runtime.submit().unwrap();
+        runtime
+            .start_run(
+                &ticket,
+                plan_long.clone(),
+                artifact_ref.clone(),
+                RunRequest {
+                    prompt_tokens: prompt,
+                    max_output_tokens: 256,
+                    stop: vec![],
+                    seed: 1,
+                    sampling: SamplingPolicy::greedy(),
+                    ignore_eos: true,
+                    keep_alive: None,
+                },
+            )
+            .unwrap()
+    };
+    let c0 = make_long_run(vec![1, 2, 3, 4]);
+    let c1 = make_long_run(vec![5, 6, 7, 8]);
+    let c2 = make_long_run(vec![9, 10, 11, 12]);
+    // Wait until the batch is actively emitting tokens, then SIGKILL the worker.
+    let mut saw_worker_failed = 0usize;
+    let mut killed = false;
+    for ev in &c0.events {
+        if !killed && matches!(ev, RunEvent::Token { .. }) {
+            let pid = runtime.worker_pid().expect("live worker pid");
+            unsafe {
+                libc::kill(pid as i32, libc::SIGKILL);
+            }
+            killed = true;
+        }
+        if let RunEvent::Error { code, .. } = ev {
+            assert_eq!(code, "WORKER_FAILED");
+            saw_worker_failed += 1;
+            break;
+        }
+        if let RunEvent::Done { .. } = ev {
+            break;
+        }
+    }
+    assert!(killed, "batch started emitting tokens before SIGKILL");
+    for r in [c1, c2] {
+        for ev in r.events {
+            if let RunEvent::Error { code, .. } = ev {
+                assert_eq!(code, "WORKER_FAILED");
+                saw_worker_failed += 1;
+                break;
+            }
+            if let RunEvent::Done { .. } = ev {
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        saw_worker_failed, 3,
+        "mid-batch worker crash must surface WORKER_FAILED to all 3 unfinished members"
+    );
+
+    // Supervisor survives and serves a subsequent request on a fresh worker.
+    let (recovered_txt, _) = post_completion(prompts[0], max_lens[0], 0.0, 1);
+    assert_eq!(recovered_txt, ref_greedy[0], "recovered output matches");
+    assert!(
+        runtime.worker_generation() >= 2,
+        "fresh worker spawned after crash"
+    );
+
+    shutdown.store(true, Ordering::Relaxed);
+    let _ = server_thread.join();
+    runtime.shutdown();
+}
