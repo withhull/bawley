@@ -20,7 +20,7 @@ license = "Apache-2.0"
 repository = "https://github.com/withhull/chine"
 homepage = "https://github.com/withhull/chine"
 readme = "README.md"
-description = "Local LLM inference engine and server for Apple Silicon Macs"
+description = "Run Qwen, Llama, Gemma, Mistral, and other open-weight models locally on Apple Silicon Macs"
 
 [workspace.dependencies]
 chine-manifest = { path = "crates/manifest", version = "0.2.0" }

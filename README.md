@@ -1,6 +1,6 @@
 # Chine
 
-Run LLMs locally on Apple Silicon Macs with a native Metal engine and OpenAI, Anthropic, and Ollama-compatible APIs.
+Run Qwen, Llama, Gemma, Mistral, and other open-weight models locally on Apple Silicon Macs with a native Metal engine.
 
 ## Install
 

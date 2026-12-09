@@ -6,7 +6,7 @@
 # For tagged releases, update `url`, `version`, and `sha256` from the output of
 # `scripts/package-macos.sh` after publishing the GitHub release tarball.
 class Chine < Formula
-  desc "Local LLM inference engine and server for Apple Silicon Macs"
+  desc "Run Qwen, Llama, Gemma, and other open-weight models locally on Apple Silicon"
   homepage "https://github.com/withhull/chine"
   version "0.2.0"
   license "Apache-2.0"

@@ -37,7 +37,7 @@ pub fn install_sigint_handler() {
 #[command(
     name = "chine",
     version,
-    about = "Local LLM inference engine and server for Apple Silicon Macs (engineering build).",
+    about = "Run Qwen, Llama, Gemma, Mistral, and other open-weight models locally on Apple Silicon Macs.",
     propagate_version = true
 )]
 struct Cli {
