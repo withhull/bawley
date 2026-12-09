@@ -43,6 +43,27 @@ pub fn dispatch(cmd: &Cmd, json: bool, data_dir: Option<&Path>) -> Result<ExitCo
             json,
             data_dir,
         ),
+        Cmd::Pull {
+            reference,
+            alias,
+            file,
+            quant,
+            revision,
+            sha256,
+            token,
+            quiet,
+        } => pull_cmd(
+            reference,
+            alias.clone(),
+            file.as_deref(),
+            quant.as_deref(),
+            revision,
+            sha256.as_deref(),
+            token.as_deref(),
+            *quiet,
+            json,
+            data_dir,
+        ),
         Cmd::Pack { model } => pack(model, json, data_dir),
         Cmd::Plan {
             model,
@@ -79,7 +100,7 @@ pub fn dispatch(cmd: &Cmd, json: bool, data_dir: Option<&Path>) -> Result<ExitCo
             *context,
             *max_output,
             *allow_test_engine,
-            engine,
+            engine.as_deref(),
             *quiet,
             *gpu_layers,
             kernels.as_deref(),
@@ -110,7 +131,7 @@ pub fn dispatch(cmd: &Cmd, json: bool, data_dir: Option<&Path>) -> Result<ExitCo
         } => serve(
             *port,
             *allow_test_engine,
-            engine,
+            engine.as_deref(),
             *probe_only,
             keep_alive,
             *max_loaded_models,
@@ -658,6 +679,116 @@ fn inspect(path: &Path, json: bool) -> Result<ExitCode> {
 
 // ---------------- import / pack ----------------
 
+fn resolve_cli_engine_and_kernels<'a>(
+    engine: Option<&'a str>,
+    kernels: Option<&'a str>,
+    storage: Option<&'a str>,
+    allow_test_engine: bool,
+) -> (&'a str, Option<&'a str>) {
+    let eng = match engine {
+        Some(e) => e,
+        None if allow_test_engine => "isolated",
+        None => "chinecore",
+    };
+    let kern = match kernels {
+        Some(k) => Some(k),
+        None if eng == "chinecore"
+            && storage.is_none()
+            && cfg!(all(target_os = "macos", target_arch = "aarch64")) =>
+        {
+            Some("metal")
+        }
+        None => None,
+    };
+    (eng, kern)
+}
+
+fn resolve_or_import_artifact(
+    runtime: &Runtime,
+    model: &str,
+) -> Result<(
+    chine_manifest::records::ModelArtifact,
+    chine_manifest::adapter::AdapterSpec,
+)> {
+    match runtime.resolve_artifact(model) {
+        Ok(found) => Ok(found),
+        Err(err) => {
+            let path = Path::new(model);
+            if path.is_file() {
+                let registry = chine_manifest::adapter::AdapterRegistry::builtin()?;
+                let outcome =
+                    import_local(&runtime.layout, &registry, path, &ImportOptions::default())?;
+                runtime.resolve_artifact(outcome.artifact.artifact_id.as_str())
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pull_cmd(
+    reference: &str,
+    alias: Option<String>,
+    file: Option<&str>,
+    quant: Option<&str>,
+    revision: &str,
+    sha256: Option<&str>,
+    token: Option<&str>,
+    quiet: bool,
+    json: bool,
+    data_dir: Option<&Path>,
+) -> Result<ExitCode> {
+    let layout = open_layout(data_dir)?;
+    let out = crate::pull::run_pull(
+        &layout,
+        &crate::pull::PullArgs {
+            reference,
+            alias,
+            file,
+            quant,
+            revision,
+            expected_sha256: sha256,
+            token,
+            quiet,
+            json,
+        },
+    )?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| chine_manifest::error::json_error(
+                e,
+                ErrorCode::Internal,
+                "json"
+            ))?
+        );
+    } else {
+        let already = out["already_present"].as_bool().unwrap_or(false);
+        let id = out["artifact"]["artifact_id"].as_str().unwrap_or("");
+        let alias = out["alias"].as_str().unwrap_or("");
+        let verified = out["sha256_verified"].as_bool().unwrap_or(false);
+        println!(
+            "{} {alias} ({id})",
+            if already {
+                "already present:"
+            } else {
+                "pulled:"
+            }
+        );
+        println!("  source: {}", out["source_uri"].as_str().unwrap_or(""));
+        println!(
+            "  sha256: {}",
+            if verified {
+                "verified"
+            } else {
+                "not provided by source (local content digest recorded)"
+            }
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn import(
     path: &Path,
     alias: Option<String>,
@@ -782,7 +913,7 @@ fn plan(
 ) -> Result<ExitCode> {
     let runtime = open_runtime(data_dir, "in-process", true)?;
     let budget = resolve_budget(&runtime, memory_budget)?;
-    let (artifact, adapter) = runtime.resolve_artifact(model)?;
+    let (artifact, adapter) = resolve_or_import_artifact(&runtime, model)?;
     let plan = runtime.plan_for(&artifact, &adapter, budget, context, max_output)?;
 
     // Persist the plan record (inspectable, immutable).
@@ -884,7 +1015,7 @@ fn run(
     context: u64,
     max_output: u64,
     allow_test_engine: bool,
-    engine: &str,
+    engine: Option<&str>,
     quiet: bool,
     gpu_layers: Option<i32>,
     kernels: Option<&str>,
@@ -895,6 +1026,8 @@ fn run(
     json: bool,
     data_dir: Option<&Path>,
 ) -> Result<ExitCode> {
+    let (engine, kernels) =
+        resolve_cli_engine_and_kernels(engine, kernels, storage, allow_test_engine);
     let mut execution = execution_options(
         engine,
         gpu_layers,
@@ -914,7 +1047,7 @@ fn run(
     }
     let runtime = open_runtime_with_options(data_dir, engine, allow_test_engine, execution)?;
     let budget = resolve_budget(&runtime, memory_budget)?;
-    let (artifact, adapter) = runtime.resolve_artifact(model)?;
+    let (artifact, adapter) = resolve_or_import_artifact(&runtime, model)?;
     let plan = runtime.plan_for(&artifact, &adapter, budget, context, max_output)?;
     runtime.plan_admitted(&plan)?;
     runtime.admit_engine(&plan)?;
@@ -1129,7 +1262,7 @@ static SERVE_SHUTDOWN: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 fn serve(
     port: u16,
     allow_test_engine: bool,
-    engine: &str,
+    engine: Option<&str>,
     probe_only: bool,
     keep_alive: &str,
     max_loaded_models: usize,
@@ -1146,6 +1279,8 @@ fn serve(
     json: bool,
     data_dir: Option<&Path>,
 ) -> Result<ExitCode> {
+    let (engine, kernels) =
+        resolve_cli_engine_and_kernels(engine, kernels, storage, allow_test_engine);
     let (engine_kind, engine_mode) = parse_engine(engine)?;
     let mut execution = execution_options(
         engine,
@@ -1310,7 +1445,7 @@ fn bench(
     }
     let runtime = open_runtime_with_options(data_dir, engine, allow_test_engine, execution)?;
     let budget = resolve_budget(&runtime, memory_budget)?;
-    let (artifact, adapter) = runtime.resolve_artifact(model)?;
+    let (artifact, adapter) = resolve_or_import_artifact(&runtime, model)?;
     let plan = runtime.plan_for(&artifact, &adapter, budget, context, output as u64)?;
     runtime.plan_admitted(&plan)?;
     runtime.admit_engine(&plan)?;
@@ -1372,7 +1507,7 @@ fn verify(
     let selection = execution_options("chinecore", None, kernels, storage, false, false)?;
     let runtime = open_runtime_with_options(data_dir, "chinecore", false, selection.clone())?;
     let budget = resolve_budget(&runtime, memory_budget)?;
-    let (artifact, adapter) = runtime.resolve_artifact(model)?;
+    let (artifact, adapter) = resolve_or_import_artifact(&runtime, model)?;
     let plan = runtime.plan_for(&artifact, &adapter, budget, context, generate.max(1))?;
     runtime.plan_admitted(&plan)?;
     let artifact_ref = chine_backend::ArtifactRef::from_record(
@@ -1463,7 +1598,7 @@ fn stats(
         open_runtime_with_options(data_dir, engine, true, execution)?
     };
     let budget = runtime.default_budget;
-    let (artifact, adapter) = runtime.resolve_artifact(model)?;
+    let (artifact, adapter) = resolve_or_import_artifact(&runtime, model)?;
     let plan = runtime.plan_for(&artifact, &adapter, budget, 512, tokens.max(1))?;
     runtime.plan_admitted(&plan)?;
     runtime.admit_engine(&plan)?;

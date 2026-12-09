@@ -130,8 +130,17 @@ fn inspect_import_plan_run_bench_flow() {
     assert_eq!(v["engine"]["availability"], "reference_test_only");
     assert!(v["assumptions"].as_array().unwrap().len() >= 5);
 
-    // run without the gate must refuse with a typed error.
-    let (code, _, stderr) = env.run(&["run", "local-model", "--prompt", "hi", "--max-output", "4"]);
+    // Synthetic reference-test engine without the gate must refuse with a typed error.
+    let (code, _, stderr) = env.run(&[
+        "run",
+        "local-model",
+        "--engine",
+        "reference-test",
+        "--prompt",
+        "hi",
+        "--max-output",
+        "4",
+    ]);
     assert_eq!(code, 1);
     assert!(stderr.contains("UNAVAILABLE"), "{stderr}");
     assert!(stderr.contains("--allow-test-engine"), "{stderr}");
@@ -1059,6 +1068,8 @@ fn qwen35_pinned_artifact_contract_when_available() {
         "1",
         "--engine",
         "chinecore",
+        "--kernels",
+        "scalar",
     ]);
     assert_eq!(code, 1, "stderr: {stderr}");
     assert!(stderr.contains("resident Metal path only"), "{stderr}");
@@ -1906,4 +1917,141 @@ fn serve_concurrent_batch_with_cancel_and_crash_injection() {
     shutdown.store(true, Ordering::Relaxed);
     let _ = server_thread.join();
     runtime.shutdown();
+}
+
+#[test]
+fn pull_with_sha256_verification_and_direct_gguf_default_metal_run() {
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    let env = TestEnv::new();
+    let fixture_bytes = std::fs::read(&env.fixture).unwrap();
+    let digest = {
+        let out = Command::new("shasum")
+            .args(["-a", "256"])
+            .arg(&env.fixture)
+            .output()
+            .expect("shasum");
+        assert!(out.status.success());
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_string()
+    };
+
+    // 1. Zero-flag direct `.gguf` run: defaults to chinecore (+ Metal on Apple
+    // Silicon) and auto-imports the file without a separate `chine import`.
+    let out = env.run_ok(&[
+        "run",
+        &env.fixture.display().to_string(),
+        "--prompt",
+        "hello",
+        "--max-output",
+        "4",
+        "--json",
+    ]);
+    let v: serde_json::Value = serde_json::from_str(&out).expect("direct run json");
+    assert_eq!(v["backend"], "chinecore");
+    assert_eq!(v["synthetic_output"], false);
+    assert_eq!(v["committed_tokens"], 4);
+
+    // 2. Local loopback mock Hugging Face endpoint: verify tree discovery,
+    // download, SHA-256 verification, and corrupt-digest refusal.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock hf");
+    let addr = listener.local_addr().unwrap();
+    let payload = std::sync::Arc::new(fixture_bytes);
+    let good_sha = digest.clone();
+    let bad_sha = "0".repeat(64);
+    let srv_payload = payload.clone();
+    let handle = std::thread::spawn(move || {
+        for _ in 0..4 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut req_buf = [0u8; 4096];
+            let n = stream.read(&mut req_buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("");
+            if path == "/api/models/testorg/good-repo/tree/main" {
+                let body = serde_json::json!([{
+                    "type": "file",
+                    "path": "Tiny-Q8_0.gguf",
+                    "size": srv_payload.len(),
+                    "lfs": { "oid": good_sha, "size": srv_payload.len() }
+                }])
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            } else if path == "/api/models/testorg/bad-repo/tree/main" {
+                let body = serde_json::json!([{
+                    "type": "file",
+                    "path": "Corrupt-Q8_0.gguf",
+                    "size": srv_payload.len(),
+                    "lfs": { "oid": bad_sha, "size": srv_payload.len() }
+                }])
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            } else if path.ends_with(".gguf") {
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    srv_payload.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(&srv_payload);
+            } else {
+                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+            }
+        }
+    });
+
+    let endpoint = format!("http://{addr}");
+    let good = Command::new(bin())
+        .args([
+            "pull",
+            "hf://testorg/good-repo",
+            "--alias",
+            "pulled-tiny",
+            "--quiet",
+            "--json",
+        ])
+        .env("CHINE_DATA_DIR", &env.data_dir)
+        .env("CHINE_HF_ENDPOINT", &endpoint)
+        .output()
+        .expect("chine pull good");
+    assert!(
+        good.status.success(),
+        "good pull failed: {}",
+        String::from_utf8_lossy(&good.stderr)
+    );
+    let pv: serde_json::Value = serde_json::from_slice(&good.stdout).unwrap();
+    assert_eq!(pv["alias"], "pulled-tiny");
+    assert_eq!(pv["sha256_verified"], true);
+
+    let bad = Command::new(bin())
+        .args(["pull", "hf://testorg/bad-repo", "--quiet"])
+        .env("CHINE_DATA_DIR", &env.data_dir)
+        .env("CHINE_HF_ENDPOINT", &endpoint)
+        .output()
+        .expect("chine pull bad");
+    assert!(!bad.status.success(), "corrupt pull must fail");
+    let bad_err = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        bad_err.contains("INTEGRITY_FAILURE") && bad_err.contains("SHA-256 mismatch"),
+        "expected integrity refusal, got: {bad_err}"
+    );
+
+    let _ = handle.join();
 }

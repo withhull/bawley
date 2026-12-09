@@ -5,6 +5,7 @@
 //! Data goes to stdout; diagnostics go to stderr.
 
 mod commands;
+mod pull;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -82,6 +83,36 @@ enum Cmd {
         revision: Option<String>,
     },
 
+    /// Pull a GGUF artifact from Hugging Face (or URL) with resumable download
+    /// and SHA-256 verification before atomic import (ADR-014 item 8).
+    Pull {
+        /// Reference: hf://org/repo[:file.gguf], org/repo[:file.gguf],
+        /// org/repo/file.gguf, https://..., or file:///...
+        reference: String,
+        /// Register an alias for the pulled artifact (defaults to file stem).
+        #[arg(long)]
+        alias: Option<String>,
+        /// Exact filename (or substring) to select when pulling a Hugging Face repo.
+        #[arg(long)]
+        file: Option<String>,
+        /// Quantization tag selector (e.g. Q4_K_M, Q8_0) for a Hugging Face repo.
+        #[arg(long)]
+        quant: Option<String>,
+        /// Hugging Face git revision (branch, tag, or commit hash).
+        #[arg(long, default_value = "main")]
+        revision: String,
+        /// Optional explicit 64-hex SHA-256 digest to enforce (HF LFS OID is
+        /// verified automatically when present).
+        #[arg(long)]
+        sha256: Option<String>,
+        /// Optional Hugging Face access token (defaults to HF_TOKEN env var).
+        #[arg(long, env = "HF_TOKEN", hide_env_values = true)]
+        token: Option<String>,
+        /// Suppress download progress output on stderr.
+        #[arg(long)]
+        quiet: bool,
+    },
+
     /// Pack an imported artifact into the bounded, layout-preserving format.
     Pack {
         /// Alias or artifact id.
@@ -106,7 +137,7 @@ enum Cmd {
 
     /// Run one generation request.
     Run {
-        /// Alias or artifact id.
+        /// Alias, artifact id, or direct path to a local .gguf file.
         model: String,
         /// Prompt text (reads stdin when omitted).
         #[arg(long)]
@@ -124,11 +155,12 @@ enum Cmd {
         /// refused.
         #[arg(long)]
         allow_test_engine: bool,
-        /// Backend: reference-test (default; also 'isolated'), chinecore, or
-        /// llama (pinned llama.cpp reference). 'in-process' is a debugging
-        /// placement for the reference test engine.
-        #[arg(long, default_value = "isolated")]
-        engine: String,
+        /// Backend: chinecore (default; uses Metal kernels on Apple Silicon),
+        /// llama (pinned llama.cpp reference), or reference-test ('isolated',
+        /// requires --allow-test-engine). 'in-process' is a debugging placement
+        /// for the reference test engine.
+        #[arg(long)]
+        engine: Option<String>,
         /// Suppress state messages on stderr.
         #[arg(long)]
         quiet: bool,
@@ -169,8 +201,10 @@ enum Cmd {
         /// Accept the reference test engine for incoming requests.
         #[arg(long)]
         allow_test_engine: bool,
-        #[arg(long, default_value = "isolated")]
-        engine: String,
+        /// Backend: chinecore (default; uses Metal kernels on Apple Silicon),
+        /// llama, or reference-test ('isolated', requires --allow-test-engine).
+        #[arg(long)]
+        engine: Option<String>,
         /// Start and exit immediately (used by tests to validate binding).
         #[arg(long, hide = true)]
         probe_only: bool,

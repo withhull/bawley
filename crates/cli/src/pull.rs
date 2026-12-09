@@ -1,0 +1,596 @@
+//! Resumable, hash-verified artifact pull (`chine pull`, ADR-014 item 8).
+//!
+//! Fetches GGUF weights from Hugging Face (`hf://org/repo[:file]`,
+//! `org/repo[:file]`, `org/repo/file.gguf`) or explicit `http(s)://`/`file://`
+//! URLs, verifies SHA-256 against Hugging Face LFS metadata (or `--sha256`)
+//! before touching the store, and publishes through the existing atomic
+//! `import_local` pipeline. Corrupt or unverified downloads are deleted and
+//! rejected with `ErrorCode::IntegrityFailure`.
+
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use chine_manifest::adapter::AdapterRegistry;
+use chine_manifest::error::{ChineError, ErrorCode, Result};
+use chine_manifest::units::Bytes;
+use chine_store::import::{import_local, ImportOptions};
+use chine_store::layout::StoreLayout;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+/// Options for `chine pull`.
+#[derive(Debug, Clone)]
+pub struct PullArgs<'a> {
+    pub reference: &'a str,
+    pub alias: Option<String>,
+    pub file: Option<&'a str>,
+    pub quant: Option<&'a str>,
+    pub revision: &'a str,
+    pub expected_sha256: Option<&'a str>,
+    pub token: Option<&'a str>,
+    pub quiet: bool,
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PullSource {
+    HuggingFace { repo: String, file: Option<String> },
+    Url { url: String, filename: String },
+    LocalFile(PathBuf),
+}
+
+/// Parse a user-supplied pull reference:
+/// - `hf://org/repo/file.gguf` or `hf://org/repo:file.gguf` or `hf://org/repo`
+/// - `org/repo:file.gguf` or `org/repo/file.gguf` or `org/repo`
+/// - `http://...` / `https://...`
+/// - `file:///abs/path.gguf`
+pub fn parse_pull_ref(raw: &str) -> Result<PullSource> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ChineError::new(
+            ErrorCode::InvalidRequest,
+            "pull reference cannot be empty",
+        ));
+    }
+    if let Some(rest) = trimmed.strip_prefix("file://") {
+        let p = PathBuf::from(rest);
+        if !p.is_file() {
+            return Err(ChineError::new(
+                ErrorCode::InvalidArtifact,
+                format!("local file does not exist: {}", p.display()),
+            ));
+        }
+        return Ok(PullSource::LocalFile(p));
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let clean = trimmed.split('?').next().unwrap_or(trimmed);
+        let filename = clean
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("model.gguf")
+            .to_string();
+        return Ok(PullSource::Url {
+            url: trimmed.to_string(),
+            filename,
+        });
+    }
+    let spec = trimmed.strip_prefix("hf://").unwrap_or(trimmed);
+    // `org/repo:file.gguf` form.
+    if let Some((repo, file)) = spec.split_once(':') {
+        validate_hf_repo(repo)?;
+        let file = file.trim();
+        if file.is_empty() {
+            return Err(ChineError::new(
+                ErrorCode::InvalidRequest,
+                format!("empty file selector after ':' in {raw:?}"),
+            ));
+        }
+        return Ok(PullSource::HuggingFace {
+            repo: repo.to_string(),
+            file: Some(file.to_string()),
+        });
+    }
+    // `org/repo` or `org/repo/path/to/file.gguf` form.
+    let parts: Vec<&str> = spec.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.len() < 2 {
+        return Err(ChineError::new(
+            ErrorCode::InvalidRequest,
+            format!(
+                "invalid pull reference {raw:?}; use hf://org/repo[:file.gguf], org/repo:file.gguf, or an https:// URL"
+            ),
+        ));
+    }
+    let repo = format!("{}/{}", parts[0], parts[1]);
+    validate_hf_repo(&repo)?;
+    let file = if parts.len() > 2 {
+        Some(parts[2..].join("/"))
+    } else {
+        None
+    };
+    Ok(PullSource::HuggingFace { repo, file })
+}
+
+fn validate_hf_repo(repo: &str) -> Result<()> {
+    let mut parts = repo.split('/');
+    let (Some(org), Some(name), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(ChineError::new(
+            ErrorCode::InvalidRequest,
+            format!("expected Hugging Face repo 'org/name', got {repo:?}"),
+        ));
+    };
+    let ok_seg = |s: &str| {
+        !s.is_empty()
+            && !s.contains("..")
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    if !ok_seg(org) || !ok_seg(name) {
+        return Err(ChineError::new(
+            ErrorCode::InvalidRequest,
+            format!("invalid Hugging Face repo characters in {repo:?}"),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+struct HfTreeEntry {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    path: String,
+    size: Option<u64>,
+    lfs: Option<HfLfsInfo>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HfLfsInfo {
+    oid: String,
+    size: Option<u64>,
+}
+
+fn select_hf_gguf<'a>(
+    entries: &'a [HfTreeEntry],
+    repo: &str,
+    file_hint: Option<&str>,
+    quant_hint: Option<&str>,
+) -> Result<&'a HfTreeEntry> {
+    let ggufs: Vec<&HfTreeEntry> = entries
+        .iter()
+        .filter(|e| {
+            e.kind.as_deref().unwrap_or("file") == "file"
+                && e.path.to_ascii_lowercase().ends_with(".gguf")
+        })
+        .collect();
+    if ggufs.is_empty() {
+        return Err(ChineError::new(
+            ErrorCode::InvalidArtifact,
+            format!("repository {repo:?} contains no .gguf files at this revision"),
+        ));
+    }
+    if let Some(hint) = file_hint {
+        let lower = hint.to_ascii_lowercase();
+        let exact: Vec<&HfTreeEntry> = ggufs
+            .iter()
+            .copied()
+            .filter(|e| e.path == hint || e.path.rsplit('/').next() == Some(hint))
+            .collect();
+        if exact.len() == 1 {
+            return Ok(exact[0]);
+        }
+        let sub: Vec<&HfTreeEntry> = ggufs
+            .iter()
+            .copied()
+            .filter(|e| e.path.to_ascii_lowercase().contains(&lower))
+            .collect();
+        if sub.len() == 1 {
+            return Ok(sub[0]);
+        }
+        let listing = format_gguf_listing(&ggufs);
+        return Err(ChineError::new(
+            ErrorCode::InvalidArtifact,
+            format!("no unique .gguf matched {hint:?} in {repo}; available:\n{listing}"),
+        )
+        .with_action(
+            "Pass the exact filename via `chine pull org/repo:FILENAME.gguf` or `--file`.",
+        ));
+    }
+    if let Some(quant) = quant_hint {
+        let q = quant.to_ascii_lowercase();
+        let matched: Vec<&HfTreeEntry> = ggufs
+            .iter()
+            .copied()
+            .filter(|e| e.path.to_ascii_lowercase().contains(&q))
+            .collect();
+        if matched.len() == 1 {
+            return Ok(matched[0]);
+        }
+        let listing = format_gguf_listing(&ggufs);
+        return Err(ChineError::new(
+            ErrorCode::InvalidRequest,
+            format!(
+                "quant selector {quant:?} matched {} files in {repo}; available:\n{listing}",
+                matched.len()
+            ),
+        )
+        .with_action("Pass an unambiguous `--file` or `--quant` selector."));
+    }
+    if ggufs.len() == 1 {
+        return Ok(ggufs[0]);
+    }
+    let listing = format_gguf_listing(&ggufs);
+    Err(ChineError::new(
+        ErrorCode::InvalidRequest,
+        format!(
+            "repository {repo} has {} .gguf files; specify which one to pull:\n{listing}",
+            ggufs.len()
+        ),
+    )
+    .with_action(
+        "Run `chine pull org/repo:FILENAME.gguf` or pass `--quant Q4_K_M` / `--file ...`.",
+    ))
+}
+
+fn format_gguf_listing(ggufs: &[&HfTreeEntry]) -> String {
+    ggufs
+        .iter()
+        .map(|e| {
+            let sz = e
+                .lfs
+                .as_ref()
+                .and_then(|l| l.size)
+                .or(e.size)
+                .map(|b| Bytes(b).to_string())
+                .unwrap_or_else(|| "unknown size".to_string());
+            format!("  - {} ({sz})", e.path)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn hf_endpoint() -> String {
+    std::env::var("CHINE_HF_ENDPOINT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "https://huggingface.co".to_string())
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn curl_fetch_json(url: &str, token: Option<&str>) -> Result<Vec<u8>> {
+    let mut cmd = Command::new("/usr/bin/curl");
+    cmd.args(["-fsSL", "--retry", "2", "--connect-timeout", "15", url]);
+    if let Some(tok) = token {
+        cmd.args(["-H", &format!("Authorization: Bearer {tok}")]);
+    }
+    let out = cmd.output().map_err(|e| {
+        ChineError::new(
+            ErrorCode::Io,
+            format!("failed to invoke /usr/bin/curl: {e}"),
+        )
+    })?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(ChineError::new(
+            ErrorCode::Io,
+            format!("failed to fetch metadata from {url}: {stderr}"),
+        )
+        .with_action("Check network access, repository name, or HF_TOKEN for gated repos."));
+    }
+    Ok(out.stdout)
+}
+
+fn curl_download_resumable(url: &str, dest: &Path, token: Option<&str>, quiet: bool) -> Result<()> {
+    let mut cmd = Command::new("/usr/bin/curl");
+    cmd.args([
+        "-fL",
+        "-C",
+        "-",
+        "--retry",
+        "3",
+        "--retry-delay",
+        "2",
+        "--connect-timeout",
+        "20",
+        "-o",
+    ]);
+    cmd.arg(dest);
+    if quiet {
+        cmd.arg("-sS");
+    } else {
+        cmd.arg("--progress-bar");
+    }
+    if let Some(tok) = token {
+        cmd.args(["-H", &format!("Authorization: Bearer {tok}")]);
+    }
+    cmd.arg(url);
+    if quiet {
+        cmd.stdout(Stdio::null()).stderr(Stdio::piped());
+        let out = cmd.output().map_err(|e| {
+            ChineError::new(
+                ErrorCode::Io,
+                format!("failed to invoke /usr/bin/curl: {e}"),
+            )
+        })?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(ChineError::new(
+                ErrorCode::Io,
+                format!("download failed for {url}: {stderr}"),
+            ));
+        }
+    } else {
+        let status = cmd.status().map_err(|e| {
+            ChineError::new(
+                ErrorCode::Io,
+                format!("failed to invoke /usr/bin/curl: {e}"),
+            )
+        })?;
+        if !status.success() {
+            return Err(ChineError::new(
+                ErrorCode::Io,
+                format!("download failed for {url} (curl exited with {status})"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn sha256_file_hex(path: &Path) -> Result<String> {
+    let mut file = File::open(path).map_err(ChineError::from)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(ChineError::from)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+fn validate_sha256_hex(s: &str) -> Result<String> {
+    let lower = s.trim().to_ascii_lowercase();
+    if lower.len() != 64 || !lower.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ChineError::new(
+            ErrorCode::InvalidRequest,
+            format!("expected a 64-character hex SHA-256 digest, got {s:?}"),
+        ));
+    }
+    Ok(lower)
+}
+
+fn default_alias_for_filename(filename: &str) -> String {
+    let base = filename.rsplit('/').next().unwrap_or(filename);
+    let stem = base
+        .strip_suffix(".gguf")
+        .or_else(|| base.strip_suffix(".GGUF"))
+        .unwrap_or(base);
+    stem.to_string()
+}
+
+fn sanitize_download_name(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+pub fn run_pull(layout: &StoreLayout, args: &PullArgs<'_>) -> Result<serde_json::Value> {
+    let source = parse_pull_ref(args.reference)?;
+    let env_token = std::env::var("HF_TOKEN").ok();
+    let token = args.token.or(env_token.as_deref());
+    let expected_override = args.expected_sha256.map(validate_sha256_hex).transpose()?;
+
+    let (download_url, filename, expected_sha256, expected_size, source_uri, local_direct) =
+        match source {
+            PullSource::LocalFile(p) => {
+                let fname = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("model.gguf")
+                    .to_string();
+                let uri = format!("file://{}", p.display());
+                (None, fname, expected_override, None, uri, Some(p))
+            }
+            PullSource::Url { url, filename } => {
+                let uri = url.clone();
+                (Some(url), filename, expected_override, None, uri, None)
+            }
+            PullSource::HuggingFace { repo, file } => {
+                let endpoint = hf_endpoint();
+                let tree_url = format!("{endpoint}/api/models/{repo}/tree/{}", args.revision);
+                if !args.quiet && !args.json {
+                    eprintln!("chine pull: inspecting {repo}@{} ...", args.revision);
+                }
+                let raw = curl_fetch_json(&tree_url, token)?;
+                let entries: Vec<HfTreeEntry> = serde_json::from_slice(&raw).map_err(|e| {
+                    ChineError::new(
+                        ErrorCode::Io,
+                        format!("invalid Hugging Face tree metadata for {repo}: {e}"),
+                    )
+                })?;
+                let hint = args.file.or(file.as_deref());
+                let entry = select_hf_gguf(&entries, &repo, hint, args.quant)?;
+                let lfs_oid = entry
+                    .lfs
+                    .as_ref()
+                    .map(|l| validate_sha256_hex(&l.oid))
+                    .transpose()?;
+                let expected = expected_override.or(lfs_oid);
+                let size = entry.lfs.as_ref().and_then(|l| l.size).or(entry.size);
+                let url = format!("{endpoint}/{repo}/resolve/{}/{}", args.revision, entry.path);
+                let uri = format!("hf://{repo}@{}#{}", args.revision, entry.path);
+                (Some(url), entry.path.clone(), expected, size, uri, None)
+            }
+        };
+
+    let stage_path = if let Some(local) = local_direct {
+        local
+    } else {
+        let url = download_url.expect("non-local source has url");
+        let downloads_dir = layout.root().join("downloads");
+        fs::create_dir_all(&downloads_dir).map_err(ChineError::from)?;
+        let safe = sanitize_download_name(&format!("{source_uri}__{filename}"));
+        let part_path = downloads_dir.join(format!("{safe}.part"));
+        let final_path = downloads_dir.join(&safe);
+
+        if !final_path.is_file() {
+            if !args.quiet && !args.json {
+                let sz = expected_size
+                    .map(|b| format!(" ({})", Bytes(b)))
+                    .unwrap_or_default();
+                eprintln!("chine pull: downloading {filename}{sz} ...");
+            }
+            curl_download_resumable(&url, &part_path, token, args.quiet || args.json)?;
+            if let Some(exp_size) = expected_size {
+                let got_size = fs::metadata(&part_path).map_err(ChineError::from)?.len();
+                if got_size != exp_size {
+                    let _ = fs::remove_file(&part_path);
+                    return Err(ChineError::new(
+                        ErrorCode::IntegrityFailure,
+                        format!(
+                            "downloaded file size {got_size} does not match expected {exp_size} bytes; removed partial file"
+                        ),
+                    ));
+                }
+            }
+            if let Some(expected) = &expected_sha256 {
+                if !args.quiet && !args.json {
+                    eprintln!("chine pull: verifying SHA-256 ...");
+                }
+                let actual = sha256_file_hex(&part_path)?;
+                if &actual != expected {
+                    let _ = fs::remove_file(&part_path);
+                    return Err(ChineError::new(
+                        ErrorCode::IntegrityFailure,
+                        format!(
+                            "SHA-256 mismatch for {filename}: expected {expected}, got {actual}; corrupt download deleted"
+                        ),
+                    )
+                    .with_action("Re-run `chine pull` or verify the source artifact's digest."));
+                }
+            }
+            fs::rename(&part_path, &final_path).map_err(|e| {
+                ChineError::from(io::Error::new(
+                    e.kind(),
+                    format!("failed to finalize download {}: {e}", final_path.display()),
+                ))
+            })?;
+        }
+        final_path
+    };
+
+    if let Some(expected) = &expected_sha256 {
+        let actual = sha256_file_hex(&stage_path)?;
+        if &actual != expected {
+            return Err(ChineError::new(
+                ErrorCode::IntegrityFailure,
+                format!("SHA-256 mismatch for {filename}: expected {expected}, got {actual}"),
+            ));
+        }
+    }
+
+    let alias = args
+        .alias
+        .clone()
+        .unwrap_or_else(|| default_alias_for_filename(&filename));
+    let registry = AdapterRegistry::builtin()?;
+    let outcome = import_local(
+        layout,
+        &registry,
+        &stage_path,
+        &ImportOptions {
+            alias: Some(alias.clone()),
+            revision: Some(args.revision.to_string()),
+            ..Default::default()
+        },
+    )?;
+
+    Ok(serde_json::json!({
+        "artifact": outcome.artifact,
+        "alias": alias,
+        "source_uri": source_uri,
+        "sha256_verified": expected_sha256.is_some(),
+        "expected_sha256": expected_sha256,
+        "installed_path": outcome.installed_path.display().to_string(),
+        "already_present": outcome.already_present,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_pull_ref_supports_hf_and_urls() {
+        assert_eq!(
+            parse_pull_ref("hf://Qwen/Qwen3-1.7B-GGUF:Qwen3-1.7B-Q8_0.gguf").unwrap(),
+            PullSource::HuggingFace {
+                repo: "Qwen/Qwen3-1.7B-GGUF".into(),
+                file: Some("Qwen3-1.7B-Q8_0.gguf".into()),
+            }
+        );
+        assert_eq!(
+            parse_pull_ref("unsloth/Qwen3.5-2B-GGUF/Qwen3.5-2B-Q4_K_M.gguf").unwrap(),
+            PullSource::HuggingFace {
+                repo: "unsloth/Qwen3.5-2B-GGUF".into(),
+                file: Some("Qwen3.5-2B-Q4_K_M.gguf".into()),
+            }
+        );
+        assert_eq!(
+            parse_pull_ref("unsloth/gemma-3-1b-it-GGUF").unwrap(),
+            PullSource::HuggingFace {
+                repo: "unsloth/gemma-3-1b-it-GGUF".into(),
+                file: None,
+            }
+        );
+        assert!(parse_pull_ref("not-a-repo").is_err());
+        assert!(parse_pull_ref("../escape/repo").is_err());
+    }
+
+    #[test]
+    fn select_hf_gguf_resolves_quant_and_refuses_ambiguous() {
+        let entries = vec![
+            HfTreeEntry {
+                kind: Some("file".into()),
+                path: "Model-Q4_K_M.gguf".into(),
+                size: Some(1_000),
+                lfs: None,
+            },
+            HfTreeEntry {
+                kind: Some("file".into()),
+                path: "Model-Q8_0.gguf".into(),
+                size: Some(2_000),
+                lfs: None,
+            },
+        ];
+        assert!(select_hf_gguf(&entries, "org/repo", None, None).is_err());
+        assert_eq!(
+            select_hf_gguf(&entries, "org/repo", None, Some("Q4_K_M"))
+                .unwrap()
+                .path,
+            "Model-Q4_K_M.gguf"
+        );
+        assert_eq!(
+            select_hf_gguf(&entries, "org/repo", Some("Model-Q8_0.gguf"), None)
+                .unwrap()
+                .path,
+            "Model-Q8_0.gguf"
+        );
+    }
+}

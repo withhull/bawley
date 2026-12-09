@@ -36,8 +36,8 @@ echo "### plan (2GiB budget, 2048 context)"
 "$BIN" plan local-model --memory-budget 2GiB --context 2048
 
 echo
-echo "### run without the gate (must refuse; this build has no certified engine)"
-"$BIN" run local-model --prompt "hello" --max-output 4 || true
+echo "### reference-test without the gate (must refuse synthetic output)"
+"$BIN" run local-model --engine reference-test --prompt "hello" --max-output 4 || true
 
 echo
 echo "### run with --allow-test-engine (synthetic output, isolated worker)"
