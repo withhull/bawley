@@ -74,10 +74,11 @@ By default, `chine serve` binds loopback (`127.0.0.1:8378`), creates `<data-dir>
 | `qwen3` | Qwen3 0.6B, 1.7B | Resident + `StreamedDense` | Byte-level BPE (`qwen2`) | `verify --reference` PASS (`0.6B`, `1.7B`) |
 | `qwen35` | Qwen3.5 0.8B, 2B (hybrid GDN + Attention) | Resident + `StreamedDense` | Byte-level BPE (`qwen35`) | `verify --reference` PASS (`0.8B`, `2B`) |
 | `gemma3` | Gemma 3 1B text (sliding-window + global) | Resident + `StreamedDense` | SentencePiece BPE (`llama`) | Metal gate PASS (`1B` Q8_0, Q4_0) |
-| `llama` | Llama 3.2 1B/3B, Mistral, DeepSeek-Llama | Resident + `StreamedDense` | Byte-level BPE (`llama-bpe`/`llama3`) | `verify --reference` PASS (`Llama-3.2-1B-Instruct-Q4_K_M`, top-1 100%, max \|Δ\| 0.621 ≤ 1.5) |
+| `llama` | Llama 3.2 1B/3B, Mistral, DeepSeek-Llama | Resident + `StreamedDense` | Byte-level BPE (`llama-bpe`/`llama3`) | `verify --reference` PASS (`Llama-3.2-1B-Instruct-Q4_K_M`, top-1 100%, max \|Δ\| 0.622 ≤ 1.5); ABBA decode **1.07×** paired (`88.5` vs `88.0` tok/s), TTFT `1.10×` |
+| `qwen2` | Qwen2 / Qwen2.5 / Qwen2.5-Coder / DeepSeek-R1-Distill-Qwen | Resident + `StreamedDense` | Byte-level BPE (`qwen2`) | Synthetic fixture + CPU scalar oracle (incl. QKV biases) verified (`< 1e-4`) |
 | `qwen3moe` | Qwen3-MoE (sparse top-K + optional shared expert) | Resident + `StreamedDense` | Byte-level BPE (`qwen2`) | Synthetic fixture + CPU scalar MoE oracle (`< 1e-4`); real 30B+ pin pending |
 
-Built-in verified chat templates: `qwen3-chatml` (tools), `qwen35-chatml` (tools), and `gemma3-turns`. Unrecognized chat templates are refused explicitly.
+Built-in verified chat templates: `qwen3-chatml` (tools), `qwen35-chatml` (tools), `llama32-instruct` (tools), and `gemma3-turns`. Unrecognized chat templates are refused explicitly.
 
 ### Quantization Formats
 

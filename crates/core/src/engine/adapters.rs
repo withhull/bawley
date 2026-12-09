@@ -73,6 +73,9 @@ fn qwen35_layer(cfg: &Qwen35Config, layer: &crate::qwen35::Qwen35Layer) -> Layer
             k: t(k),
             v: t(v),
             o: t(output),
+            q_bias: None,
+            k_bias: None,
+            v_bias: None,
             q_norm: Some(t(q_norm)),
             k_norm: Some(t(k_norm)),
             heads: cfg.heads as usize,
@@ -162,6 +165,9 @@ pub fn qwen3(cfg: &Qwen3Config, names: &TensorNames, insp: &GgufInspection) -> R
                 k: index(&names.attn_k[l])?,
                 v: index(&names.attn_v[l])?,
                 o: index(&names.attn_output[l])?,
+                q_bias: None,
+                k_bias: None,
+                v_bias: None,
                 q_norm: Some(index(&names.attn_q_norm[l])?),
                 k_norm: Some(index(&names.attn_k_norm[l])?),
                 heads: cfg.heads as usize,
@@ -299,6 +305,9 @@ pub fn gemma3(insp: &GgufInspection) -> Result<ModelGraph> {
                 k: index(&p("attn_k"))?,
                 v: index(&p("attn_v"))?,
                 o: index(&p("attn_output"))?,
+                q_bias: None,
+                k_bias: None,
+                v_bias: None,
                 q_norm: Some(index(&p("attn_q_norm"))?),
                 k_norm: Some(index(&p("attn_k_norm"))?),
                 heads,
@@ -440,11 +449,6 @@ pub fn llama(insp: &GgufInspection) -> Result<ModelGraph> {
         let q_bias = find_opt(&format!("blk.{l}.attn_q.bias"));
         let k_bias = find_opt(&format!("blk.{l}.attn_k.bias"));
         let v_bias = find_opt(&format!("blk.{l}.attn_v.bias"));
-        if q_bias.is_some() || k_bias.is_some() || v_bias.is_some() {
-            return Err(refuse(format!(
-                "blk.{l} carries QKV biases, which the llama graph does not execute yet"
-            )));
-        }
         layers.push(LayerSpec {
             pre_norm: index(&p("attn_norm"))?,
             mixer: MixerSpec::Attention(AttentionSpec {
@@ -452,6 +456,9 @@ pub fn llama(insp: &GgufInspection) -> Result<ModelGraph> {
                 k: index(&p("attn_k"))?,
                 v: index(&p("attn_v"))?,
                 o: index(&p("attn_output"))?,
+                q_bias,
+                k_bias,
+                v_bias,
                 q_norm: find_opt(&p("attn_q_norm")),
                 k_norm: find_opt(&p("attn_k_norm")),
                 heads,
@@ -477,6 +484,153 @@ pub fn llama(insp: &GgufInspection) -> Result<ModelGraph> {
     }
     Ok(ModelGraph {
         architecture: "llama".to_string(),
+        hidden,
+        vocab,
+        eps,
+        embedding,
+        embedding_scale: None,
+        layers,
+        final_norm: index("output_norm.weight")?,
+        head,
+        mtp: None,
+        eos_token_id: insp
+            .get_u64("tokenizer.ggml.eos_token_id")
+            .map(|v| v as u32),
+    })
+}
+
+/// Qwen2 / Qwen2.5 / Qwen2.5-Coder / DeepSeek-R1-Distill-Qwen
+/// (`general.architecture = "qwen2"`): grouped-query attention with NeoX
+/// split-half RoPE, additive QKV biases (`blk.{l}.attn_{q,k,v}.bias`),
+/// SwiGLU FFNs, and tied or untied output head.
+pub fn qwen2(insp: &GgufInspection) -> Result<ModelGraph> {
+    let refuse = |what: String| {
+        ChineError::new(ErrorCode::UnsupportedArchitecture, what).with_action(
+            "Use a standard dense qwen2/qwen2.5 GGUF; unsupported variants are never approximated.",
+        )
+    };
+    let num = |key: &str| -> Result<usize> {
+        insp.get_u64(&format!("qwen2.{key}"))
+            .map(|v| v as usize)
+            .ok_or_else(|| refuse(format!("qwen2 artifact lacks qwen2.{key}")))
+    };
+    if insp.get_u64("qwen2.expert_count").unwrap_or(0) > 0 {
+        return Err(refuse(
+            "qwen2 artifact declares MoE experts (qwen2moe); use a MoE adapter".into(),
+        ));
+    }
+    let (layers_n, hidden, ffn) = (
+        num("block_count")?,
+        num("embedding_length")?,
+        num("feed_forward_length")?,
+    );
+    let (heads, kv_heads) = (
+        num("attention.head_count")?,
+        num("attention.head_count_kv")?,
+    );
+    if heads == 0
+        || kv_heads == 0
+        || !heads.is_multiple_of(kv_heads)
+        || !hidden.is_multiple_of(heads)
+    {
+        return Err(refuse(format!(
+            "qwen2 attention geometry (hidden {hidden}, heads {heads}, kv heads {kv_heads}) is invalid"
+        )));
+    }
+    let default_hd = hidden / heads;
+    let key_len = insp
+        .get_u64("qwen2.attention.key_length")
+        .map(|v| v as usize)
+        .unwrap_or(default_hd);
+    let value_len = insp
+        .get_u64("qwen2.attention.value_length")
+        .map(|v| v as usize)
+        .unwrap_or(default_hd);
+    if key_len != value_len || key_len == 0 {
+        return Err(refuse(format!(
+            "qwen2 attention head lengths (key {key_len}, value {value_len}) must be equal and positive"
+        )));
+    }
+    let rope_dims = insp
+        .get_u64("qwen2.rope.dimension_count")
+        .map(|v| v as usize)
+        .unwrap_or(key_len);
+    if rope_dims == 0 || rope_dims > key_len || !rope_dims.is_multiple_of(2) {
+        return Err(refuse(format!(
+            "qwen2 rope.dimension_count {rope_dims} is invalid for head_dim {key_len}"
+        )));
+    }
+    let eps = insp
+        .get_f32("qwen2.attention.layer_norm_rms_epsilon")
+        .unwrap_or(1e-6);
+    let rope_base = insp.get_f32("qwen2.rope.freq_base").unwrap_or(1_000_000.0);
+    let window = insp
+        .get_u64("qwen2.attention.sliding_window")
+        .filter(|&w| w > 0)
+        .map(|w| w as usize);
+
+    let find_opt = |name: &str| -> Option<Tensor> {
+        insp.tensors
+            .iter()
+            .position(|t| t.name == name)
+            .map(|index| Tensor { index })
+    };
+    let index = |name: &str| -> Result<Tensor> {
+        find_opt(name).ok_or_else(|| {
+            refuse(format!(
+                "artifact is missing required tensor {name:?} for qwen2"
+            ))
+        })
+    };
+    let embedding = index("token_embd.weight")?;
+    let vocab = insp.tensors[embedding.index]
+        .dims
+        .get(1)
+        .copied()
+        .ok_or_else(|| refuse("token embedding is not 2-D".into()))? as usize;
+    let head = find_opt("output.weight").unwrap_or(embedding);
+
+    let mut layers = Vec::with_capacity(layers_n);
+    for l in 0..layers_n {
+        let p = |s: &str| format!("blk.{l}.{s}.weight");
+        let q_bias = find_opt(&format!("blk.{l}.attn_q.bias"));
+        let k_bias = find_opt(&format!("blk.{l}.attn_k.bias"));
+        let v_bias = find_opt(&format!("blk.{l}.attn_v.bias"));
+        layers.push(LayerSpec {
+            pre_norm: index(&p("attn_norm"))?,
+            mixer: MixerSpec::Attention(AttentionSpec {
+                q: index(&p("attn_q"))?,
+                k: index(&p("attn_k"))?,
+                v: index(&p("attn_v"))?,
+                o: index(&p("attn_output"))?,
+                q_bias,
+                k_bias,
+                v_bias,
+                q_norm: find_opt(&p("attn_q_norm")),
+                k_norm: find_opt(&p("attn_k_norm")),
+                heads,
+                kv_heads,
+                head_dim: key_len,
+                rope_dims,
+                rope_base,
+                rope_interleaved: false,
+                rope_freqs: None,
+                output_gate: false,
+                window,
+            }),
+            mixer_out_norm: None,
+            post_norm: index(&p("ffn_norm"))?,
+            ffn: FfnSpec::SwiGlu {
+                gate: index(&p("ffn_gate"))?,
+                up: index(&p("ffn_up"))?,
+                down: index(&p("ffn_down"))?,
+                width: ffn,
+            },
+            ffn_out_norm: None,
+        });
+    }
+    Ok(ModelGraph {
+        architecture: "qwen2".to_string(),
         hidden,
         vocab,
         eps,
@@ -635,6 +789,9 @@ pub fn qwen3moe(insp: &GgufInspection) -> Result<ModelGraph> {
                 k: index(&p("attn_k"))?,
                 v: index(&p("attn_v"))?,
                 o: index(&p("attn_output"))?,
+                q_bias: None,
+                k_bias: None,
+                v_bias: None,
                 q_norm: find(&p("attn_q_norm")),
                 k_norm: find(&p("attn_k_norm")),
                 heads,

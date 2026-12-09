@@ -123,6 +123,28 @@ impl SyntheticConfig {
         }
     }
 
+    /// Tiny Qwen2 / Qwen2.5 fixture with QKV biases (`attn_{q,k,v}.bias`),
+    /// NeoX split-half RoPE, SwiGLU FFN, and non-64-divisible hidden size so
+    /// token embedding rows stay distinct.
+    pub fn tiny_qwen2() -> Self {
+        Self {
+            arch: "qwen2".into(),
+            name: "chine-fixture-qwen2-tiny".into(),
+            layers: 2,
+            hidden: 96,
+            heads: 4,
+            kv_heads: 2,
+            head_dim: 32,
+            ffn: 128,
+            vocab: 512,
+            context: 4096,
+            expert_count: None,
+            expert_used: None,
+            quantize_experts: false,
+            hybrid: None,
+        }
+    }
+
     pub fn tiny_qwen3moe() -> Self {
         Self {
             arch: "qwen3moe".into(),
@@ -383,7 +405,12 @@ fn build(cfg: &SyntheticConfig) -> Result<Vec<u8>> {
                 &[q_out, cfg.hidden as u64],
                 1,
             )?);
-            if cfg.arch != "llama" {
+            if cfg.arch == "qwen2" {
+                tensors.push(tensor(&p("attn_q.bias"), &[q_out], 0)?);
+                tensors.push(tensor(&p("attn_k.bias"), &[kv_out], 0)?);
+                tensors.push(tensor(&p("attn_v.bias"), &[kv_out], 0)?);
+            }
+            if cfg.arch != "llama" && cfg.arch != "qwen2" {
                 tensors.push(tensor(&p("attn_q_norm.weight"), &[cfg.head_dim as u64], 0)?);
                 tensors.push(tensor(&p("attn_k_norm.weight"), &[cfg.head_dim as u64], 0)?);
             }

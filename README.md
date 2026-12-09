@@ -54,7 +54,7 @@ Run `chine pull --list` to see built-in catalog tags, or pull any Hugging Face G
 | `llama3.2:1b` | Llama 3.2 | `Q4_K_M` | ~770 MiB | `chine pull llama3.2:1b` |
 | `llama3.2:3b` | Llama 3.2 | `Q4_K_M` | ~1.9 GiB | `chine pull llama3.2:3b` |
 
-Supported architectures: `qwen3`, `qwen35`, `gemma3`, `llama` (Llama / Mistral / DeepSeek-Llama), and `qwen3moe`.  
+Supported architectures: `qwen3`, `qwen35`, `gemma3`, `llama` (Llama / Mistral / DeepSeek-Llama), `qwen2`, and `qwen3moe`.  
 Supported Metal quantizations: `F32`, `F16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q4_K`, `Q5_K`, `Q6_K`.
 
 ## API
@@ -113,7 +113,7 @@ Paired ABBA measurements on MacBook Air M3 (8 GB) against `llama.cpp` `b11695` (
 | Qwen3 1.7B | `Q8_0` | **0.99×** paired | 588 vs. 559 ms (1.05×) |
 | Gemma 3 1B | `Q8_0` | 74.2 tok/s (**1.07×** median) | 301 vs. 289 ms (1.04×) |
 | Gemma 3 1B | `Q4_0` | 95.3 vs. 102.0 tok/s (0.93×) | 312 vs. 287 ms (1.09×) |
-| Llama 3.2 1B | `Q4_K_M` | 72.6 vs. 87.4 tok/s (0.83×) | 543 vs. 407 ms (1.33×) |
+| Llama 3.2 1B | `Q4_K_M` | 88.5 vs. 88.0 tok/s (**1.07×** paired) | 482 vs. 400 ms (1.10×) |
 
 All records above are locally-calibrated on M3 8 GB (engineering build; nothing is certified). Raw records and workload measurements (concurrent batching, prefix caching, speculative decoding, partial GPU residency) are in [benchmarks/results/8gb/](benchmarks/results/8gb/) and [docs/reference.md](docs/reference.md).
 

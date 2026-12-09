@@ -142,3 +142,17 @@ pub const GEMMA3_END_OF_TURN: &str = "<end_of_turn>";
 /// user/assistant alternation with the template's own refusal; no images),
 /// and refuses anything that does not match this revision.
 pub const GEMMA3_CHAT_TEMPLATE: &str = include_str!("templates/gemma3.jinja");
+
+/// Special-token spellings emitted by the Llama 3.2 Instruct chat template.
+/// Tokenization maps these directly to their vocabulary ids (`128000`,
+/// `128006`, `128007`, `128009`); `add_special` stays false for chat so BOS
+/// is never duplicated.
+pub const LLAMA32_BOS: &str = "<|begin_of_text|>";
+pub const LLAMA32_START_HEADER: &str = "<|start_header_id|>";
+pub const LLAMA32_END_HEADER: &str = "<|end_header_id|>";
+pub const LLAMA32_EOT: &str = "<|eot_id|>";
+
+/// The exact `tokenizer.chat_template` carried by the pinned
+/// `Llama-3.2-1B-Instruct-Q4_K_M` artifact (3827 bytes, SHA-256
+/// `5816fce10444e03c2e9ee1ef8a4a1ea61ae7e69e438613f3b17b69d0426223a4`).
+pub const LLAMA32_CHAT_TEMPLATE: &str = include_str!("templates/llama32-instruct.jinja");

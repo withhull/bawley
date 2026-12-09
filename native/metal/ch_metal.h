@@ -115,6 +115,10 @@ int ch_metal_copy_f32(ch_metal_ctx *ctx, ch_metal_buffer *src, uint32_t src_off,
 int ch_metal_f32_axpy(ch_metal_ctx *ctx, ch_metal_buffer *a, ch_metal_buffer *y,
                       float alpha, uint32_t n, char *err, size_t err_cap);
 
+/* y[r * cols + c] += bias[c] for 0 <= r < rows, 0 <= c < cols. */
+int ch_metal_f32_add_bias(ch_metal_ctx *ctx, ch_metal_buffer *y, ch_metal_buffer *bias,
+                          uint32_t rows, uint32_t cols, char *err, size_t err_cap);
+
 /* y[i] = (float) x[i], i < n, where x holds IEEE binary16 values. */
 int ch_metal_cast_f16_f32(ch_metal_ctx *ctx, ch_metal_buffer *x, ch_metal_buffer *y,
                           uint32_t n, char *err, size_t err_cap);

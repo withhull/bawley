@@ -22,7 +22,8 @@ use std::path::Path;
 
 use chine_backend::{ResponseFormat, SamplingPolicy};
 use chine_manifest::chat::{
-    GEMMA3_BOS, GEMMA3_CHAT_TEMPLATE, GEMMA3_END_OF_TURN, GEMMA3_START_OF_TURN,
+    GEMMA3_BOS, GEMMA3_CHAT_TEMPLATE, GEMMA3_END_OF_TURN, GEMMA3_START_OF_TURN, LLAMA32_BOS,
+    LLAMA32_CHAT_TEMPLATE, LLAMA32_END_HEADER, LLAMA32_EOT, LLAMA32_START_HEADER,
     QWEN35_CHAT_TEMPLATE_0_8B, QWEN35_CHAT_TEMPLATE_2B, QWEN35_THINK_END, QWEN35_THINK_START,
     QWEN3_CHAT_TEMPLATE, QWEN3_IM_END, QWEN3_IM_START,
 };
@@ -130,6 +131,8 @@ pub enum ChatTemplate {
     Qwen35,
     /// Gemma 3 turns (both pinned artifacts carry identical bytes).
     Gemma3,
+    /// Llama 3.2 Instruct (pinned `Llama-3.2-1B-Instruct-Q4_K_M` revision).
+    Llama32,
 }
 
 impl ChatTemplate {
@@ -141,6 +144,8 @@ impl ChatTemplate {
             Some(ChatTemplate::Qwen35)
         } else if declared == GEMMA3_CHAT_TEMPLATE {
             Some(ChatTemplate::Gemma3)
+        } else if declared == LLAMA32_CHAT_TEMPLATE {
+            Some(ChatTemplate::Llama32)
         } else {
             None
         }
@@ -151,6 +156,7 @@ impl ChatTemplate {
             ChatTemplate::Qwen3 => "qwen3-chatml",
             ChatTemplate::Qwen35 => "qwen35-chatml",
             ChatTemplate::Gemma3 => "gemma3-turns",
+            ChatTemplate::Llama32 => "llama32-instruct",
         }
     }
 
@@ -173,12 +179,16 @@ impl ChatTemplate {
             ChatTemplate::Qwen3 => Ok(render_qwen3(messages, tools)),
             ChatTemplate::Qwen35 => render_qwen35(messages, tools),
             ChatTemplate::Gemma3 => render_gemma3(messages, tools),
+            ChatTemplate::Llama32 => render_llama32(messages, tools),
         }
     }
 
     /// True when the pinned template declares native tool-calling syntax.
     pub fn supports_tools(&self) -> bool {
-        matches!(self, ChatTemplate::Qwen3 | ChatTemplate::Qwen35)
+        matches!(
+            self,
+            ChatTemplate::Qwen3 | ChatTemplate::Qwen35 | ChatTemplate::Llama32
+        )
     }
 }
 
@@ -522,6 +532,112 @@ fn render_gemma3(messages: &[ChatMessageSpec], tools: &[ToolSpec]) -> Result<Str
     Ok(out)
 }
 
+/// Format JSON with 4-space indentation matching Python/Jinja `tojson(indent=4)`.
+fn to_json_indent4(val: &serde_json::Value) -> String {
+    let mut buf = Vec::new();
+    let fmt = serde_json::ser::PrettyFormatter::with_indent(b"    ");
+    let mut ser = serde_json::Serializer::with_formatter(&mut buf, fmt);
+    if serde::Serialize::serialize(val, &mut ser).is_ok() {
+        String::from_utf8(buf).unwrap_or_else(|_| val.to_string())
+    } else {
+        val.to_string()
+    }
+}
+
+/// Render the pinned Llama 3.2 Instruct template (`llama32-instruct.jinja`)
+/// with its canonical Jinja2 semantics: BOS token, system header with the
+/// template's deterministic fallback date (`26 Jul 2024`), `tools_in_user_message`
+/// (true by default), single tool-call assistant turns, and `ipython` tool
+/// response turns.
+fn render_llama32(messages: &[ChatMessageSpec], tools: &[ToolSpec]) -> Result<String> {
+    let mut out = String::new();
+    out.push_str(LLAMA32_BOS);
+
+    let (system_message, mut rest) = match messages.first() {
+        Some(m) if m.role == ChatRole::System => (py_strip(&m.content), &messages[1..]),
+        _ => ("", messages),
+    };
+
+    out.push_str(LLAMA32_START_HEADER);
+    out.push_str("system");
+    out.push_str(LLAMA32_END_HEADER);
+    out.push_str("\n\n");
+    if !tools.is_empty() {
+        out.push_str("Environment: ipython\n");
+    }
+    out.push_str("Cutting Knowledge Date: December 2023\n");
+    out.push_str("Today Date: 26 Jul 2024\n\n");
+    out.push_str(system_message);
+    out.push_str(LLAMA32_EOT);
+
+    if !tools.is_empty() {
+        let Some(first_user) = rest.first() else {
+            return Err(template_refusal(
+                "Cannot put tools in the first user message when there's no first user message!",
+            ));
+        };
+        let first_user_message = py_strip(&first_user.content);
+        rest = &rest[1..];
+        out.push_str(LLAMA32_START_HEADER);
+        out.push_str("user");
+        out.push_str(LLAMA32_END_HEADER);
+        out.push_str("\n\n");
+        out.push_str(
+            "Given the following functions, please respond with a JSON for a function call ",
+        );
+        out.push_str("with its proper arguments that best answers the given prompt.\n\n");
+        out.push_str(r#"Respond in the format {"name": function name, "parameters": dictionary of argument name and its value}."#);
+        out.push_str("Do not use variables.\n\n");
+        for t in tools {
+            out.push_str(&to_json_indent4(&t.to_openai_json()));
+            out.push_str("\n\n");
+        }
+        out.push_str(first_user_message);
+        out.push_str(LLAMA32_EOT);
+    }
+
+    for m in rest {
+        if !m.tool_calls.is_empty() {
+            if m.tool_calls.len() != 1 {
+                return Err(template_refusal(
+                    "This model only supports single tool-calls at once!",
+                ));
+            }
+            let tc = &m.tool_calls[0];
+            out.push_str(LLAMA32_START_HEADER);
+            out.push_str("assistant");
+            out.push_str(LLAMA32_END_HEADER);
+            out.push_str("\n\n");
+            out.push_str("{\"name\": \"");
+            out.push_str(&tc.name);
+            out.push_str("\", \"parameters\": ");
+            out.push_str(&tc.arguments.to_string());
+            out.push('}');
+            out.push_str(LLAMA32_EOT);
+        } else if m.role == ChatRole::Tool {
+            out.push_str(LLAMA32_START_HEADER);
+            out.push_str("ipython");
+            out.push_str(LLAMA32_END_HEADER);
+            out.push_str("\n\n");
+            out.push_str(&m.content);
+            out.push_str(LLAMA32_EOT);
+        } else {
+            out.push_str(LLAMA32_START_HEADER);
+            out.push_str(m.role.as_str());
+            out.push_str(LLAMA32_END_HEADER);
+            out.push_str("\n\n");
+            out.push_str(py_strip(&m.content));
+            out.push_str(LLAMA32_EOT);
+        }
+    }
+
+    out.push_str(LLAMA32_START_HEADER);
+    out.push_str("assistant");
+    out.push_str(LLAMA32_END_HEADER);
+    out.push_str("\n\n");
+    Ok(out)
+}
+
 /// A model artifact's qualified input contract.
 pub struct ModelBundle {
     pub artifact_id: Id,
@@ -663,25 +779,43 @@ pub fn parse_tool_calls(text: &str, id_prefix: &str, request_tag: &str) -> Parse
         }
     }
     visible.push_str(rest);
-    let visible = if tool_calls.is_empty() {
-        visible
-    } else {
-        visible.trim().to_string()
-    };
+    if tool_calls.is_empty() {
+        // 3. Llama 3.2 bare JSON tool call: {"name": "...", "parameters": {...}}
+        let trimmed = visible.trim();
+        if trimmed.starts_with('{') && trimmed.ends_with('}') {
+            if let Some((name, arguments)) = parse_single_tool_call(trimmed) {
+                let id = format!("{id_prefix}_{request_tag}_1");
+                return ParsedAssistantOutput {
+                    text: String::new(),
+                    tool_calls: vec![ToolCallSpec {
+                        id,
+                        name,
+                        arguments,
+                    }],
+                };
+            }
+        }
+        return ParsedAssistantOutput {
+            text: visible,
+            tool_calls,
+        };
+    }
     ParsedAssistantOutput {
-        text: visible,
+        text: visible.trim().to_string(),
         tool_calls,
     }
 }
 
 fn parse_single_tool_call(inner: &str) -> Option<(String, serde_json::Value)> {
-    // 1. Qwen3 JSON form: {"name": "...", "arguments": {...}}
+    // 1. Qwen3 / Llama 3.2 JSON form:
+    //    {"name": "...", "arguments": {...}} or {"name": "...", "parameters": {...}}
     if inner.starts_with('{') {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(inner) {
             if let Some(obj) = val.as_object() {
                 let name = obj.get("name")?.as_str()?.trim();
                 if !name.is_empty() {
-                    let args = match obj.get("arguments") {
+                    let args_val = obj.get("arguments").or_else(|| obj.get("parameters"));
+                    let args = match args_val {
                         Some(serde_json::Value::String(s)) => {
                             serde_json::from_str::<serde_json::Value>(s)
                                 .unwrap_or_else(|_| serde_json::json!({}))
@@ -1444,6 +1578,100 @@ mod tests {
         assert_eq!(
             p_q35.tool_calls[0].arguments,
             serde_json::json!({"city": "Tokyo", "days": 3})
+        );
+
+        // Llama 3.2 Instruct template recognition, rendering, tool-calling, and refusals.
+        assert_eq!(
+            ChatTemplate::recognize(LLAMA32_CHAT_TEMPLATE),
+            Some(ChatTemplate::Llama32)
+        );
+        assert!(ChatTemplate::Llama32.supports_tools());
+        let l32_plain = ChatTemplate::Llama32
+            .render(&[
+                spec(ChatRole::System, "Be brief."),
+                spec(ChatRole::User, "  Capital of France?  "),
+            ])
+            .unwrap();
+        assert_eq!(
+            l32_plain,
+            concat!(
+                "<|begin_of_text|>",
+                "<|start_header_id|>system<|end_header_id|>\n\n",
+                "Cutting Knowledge Date: December 2023\n",
+                "Today Date: 26 Jul 2024\n\n",
+                "Be brief.<|eot_id|>",
+                "<|start_header_id|>user<|end_header_id|>\n\n",
+                "Capital of France?<|eot_id|>",
+                "<|start_header_id|>assistant<|end_header_id|>\n\n",
+            )
+        );
+
+        let l32_tools = ChatTemplate::Llama32
+            .render_with_tools(&messages, std::slice::from_ref(&tool))
+            .unwrap();
+        assert!(l32_tools.contains("Environment: ipython\n"), "{l32_tools}");
+        assert!(
+            l32_tools.contains(
+                "<|start_header_id|>assistant<|end_header_id|>\n\n{\"name\": \"get_weather\", \"parameters\": {\"city\":\"Tokyo\"}}<|eot_id|>"
+            ),
+            "{l32_tools}"
+        );
+        assert!(
+            l32_tools
+                .contains("<|start_header_id|>ipython<|end_header_id|>\n\n{\"temp\":22}<|eot_id|>"),
+            "{l32_tools}"
+        );
+
+        // Refuses tools when there is no user message after system.
+        let err_no_user = ChatTemplate::Llama32
+            .render_with_tools(
+                &[spec(ChatRole::System, "only sys")],
+                std::slice::from_ref(&tool),
+            )
+            .unwrap_err();
+        assert_eq!(err_no_user.code(), ErrorCode::InvalidRequest);
+
+        // Refuses >1 tool calls in a single assistant turn (template rule).
+        let err_multi = ChatTemplate::Llama32
+            .render_with_tools(
+                &[
+                    spec(ChatRole::User, "hi"),
+                    ChatMessageSpec {
+                        role: ChatRole::Assistant,
+                        content: String::new(),
+                        tool_calls: vec![
+                            ToolCallSpec {
+                                id: "1".into(),
+                                name: "a".into(),
+                                arguments: serde_json::json!({}),
+                            },
+                            ToolCallSpec {
+                                id: "2".into(),
+                                name: "b".into(),
+                                arguments: serde_json::json!({}),
+                            },
+                        ],
+                        tool_call_id: None,
+                        name: None,
+                    },
+                ],
+                std::slice::from_ref(&tool),
+            )
+            .unwrap_err();
+        assert_eq!(err_multi.code(), ErrorCode::InvalidRequest);
+
+        // Parse bare JSON Llama 3.2 tool call output.
+        let p_l32 = parse_tool_calls(
+            "{\"name\": \"get_weather\", \"parameters\": {\"city\": \"London\"}}",
+            "call",
+            "l32",
+        );
+        assert!(p_l32.text.is_empty());
+        assert_eq!(p_l32.tool_calls.len(), 1);
+        assert_eq!(p_l32.tool_calls[0].name, "get_weather");
+        assert_eq!(
+            p_l32.tool_calls[0].arguments,
+            serde_json::json!({"city": "London"})
         );
     }
 }

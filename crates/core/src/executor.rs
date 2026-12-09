@@ -251,6 +251,7 @@ impl InferenceBackend for ChineCore {
     fn capabilities(&self) -> BackendCapabilities {
         BackendCapabilities {
             architectures: vec![
+                "qwen2".to_string(),
                 "qwen3".to_string(),
                 "qwen35".to_string(),
                 "gemma3".to_string(),
@@ -524,6 +525,22 @@ impl InferenceBackend for ChineCore {
         }
         if insp.arch_id().as_deref() == Some("gemma3") {
             return self.load_gemma3_engine(
+                plan,
+                artifact,
+                &opts,
+                metal_mode,
+                &insp,
+                &artifact_file,
+                EngineLoadContext {
+                    payload,
+                    content_verified,
+                    counters,
+                    load_start,
+                },
+            );
+        }
+        if insp.arch_id().as_deref() == Some("qwen2") {
+            return self.load_qwen2_engine(
                 plan,
                 artifact,
                 &opts,
@@ -2309,6 +2326,58 @@ impl ChineCore {
 
     /// Load a verified Llama / Mistral / DeepSeek-R1-Distill-Llama (`llama`)
     /// artifact onto the unified Metal engine. KV precision defaults to f16.
+    #[allow(clippy::too_many_arguments)]
+    fn load_qwen2_engine(
+        &mut self,
+        plan: &ExecutionPlan,
+        artifact: &ArtifactRef,
+        opts: &ChineCoreOptions,
+        metal_mode: bool,
+        insp: &chine_manifest::gguf::GgufInspection,
+        artifact_file: &std::fs::File,
+        ctx: EngineLoadContext,
+    ) -> Result<String> {
+        if !metal_mode {
+            return Err(ChineError::new(
+                ErrorCode::UnsupportedArchitecture,
+                "qwen2 runs on the unified engine's Metal path only; there is no CPU path for it",
+            )
+            .with_action("Select --kernels metal."));
+        }
+        check_engine_options(plan, opts)?;
+        let kv = match opts.kv_precision.as_deref() {
+            None | Some("f16") => KvCache::F16,
+            Some("f32") => KvCache::F32,
+            Some("q8_0") => KvCache::Q8_0,
+            Some(other) => {
+                return Err(ChineError::new(
+                    ErrorCode::InvalidRequest,
+                    format!("unknown kv_precision {other:?}; use \"f32\", \"f16\", or \"q8_0\""),
+                ))
+            }
+        };
+        let graph = crate::engine::adapters::qwen2(insp)?;
+        let source = crate::engine::GgufWeights::with_inspection(artifact_file, insp)?;
+        let decode_slots = opts.decode_slots.unwrap_or(1);
+        let prefix_cache = opts.prefix_cache.unwrap_or(decode_slots <= 1);
+        let kernel_id = format!("E01:qwen2+{}:metal", dominant_weight_quant(insp));
+        self.load_engine(
+            plan,
+            artifact,
+            insp,
+            graph,
+            Box::new(source),
+            kv,
+            prefix_cache,
+            opts.speculative.unwrap_or(false),
+            opts.speculative_lookup.unwrap_or(false),
+            decode_slots,
+            engine_gemm_f16_operands(opts)?,
+            &kernel_id,
+            ctx,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn load_llama_engine(
         &mut self,

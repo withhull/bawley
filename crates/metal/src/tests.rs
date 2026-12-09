@@ -1662,7 +1662,11 @@ fn split_k_attention_matches_the_cpu_reference() {
         (4, 2, 16, 144, 0, 8, 8),
         (4, 2, 16, 144, 0, 16, 8),
         (4, 2, 16, 144, 60, 1, 8),
+        (8, 2, 64, 160, 80, 1, 0),
+        (8, 2, 64, 160, 80, 16, 0),
         (4, 2, 128, 64, 33, 1, 0),
+        (6, 2, 128, 160, 80, 1, 0),
+        (6, 2, 128, 160, 80, 16, 0),
         (4, 2, 128, 48, 40, 5, 0),
         (8, 4, 128, 160, 80, 32, 0),
         (4, 1, 256, 64, 33, 1, 0),
@@ -4723,10 +4727,12 @@ fn q8_0_kv_store_and_attention_match_cpu_reference_across_all_paths() {
         out
     };
 
-    // Exercise generic (64x3), GQA/split-K 128x2, 128x4, and 256x4 (with window).
+    // Exercise generic (64x3), GQA/split-K 64x4, 128x2, 128x3, 128x4, and 256x4 (with window).
     for (hd, kv_heads, group, window) in [
         (64usize, 2usize, 3usize, 0usize),
+        (64, 2, 4, 0),
         (128, 2, 2, 0),
+        (128, 2, 3, 0),
         (128, 2, 4, 0),
         (256, 1, 4, 5),
     ] {

@@ -838,6 +838,7 @@ impl InferenceBackend for LlamaRef {
             // and Qwen3.5 hybrid (qwen35), whose adapter was qualified
             // against this pinned revision (teacher-forced logits, Q35-1D).
             architectures: vec![
+                "qwen2".to_string(),
                 "qwen3".to_string(),
                 "qwen35".to_string(),
                 "gemma3".to_string(),

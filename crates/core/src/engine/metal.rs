@@ -2286,6 +2286,9 @@ struct AttentionBlock {
     k_w: Matrix,
     v_w: Matrix,
     o_w: Matrix,
+    q_bias: Option<MetalBuffer>,
+    k_bias: Option<MetalBuffer>,
+    v_bias: Option<MetalBuffer>,
     q_norm: Option<MetalBuffer>,
     k_norm: Option<MetalBuffer>,
     inv_freq: MetalBuffer,
@@ -2374,6 +2377,9 @@ impl AttentionBlock {
             p.weights_f32(vector_len(src, q_norm)?);
             p.weights_f32(vector_len(src, k_norm)?);
         }
+        for b in [s.q_bias, s.k_bias, s.v_bias].into_iter().flatten() {
+            p.weights_f32(vector_len(src, b)?);
+        }
         // The RoPE frequency table is derived by the engine, not artifact
         // weight bytes, so it is priced as scratch (the planner's weights
         // reservation is exactly the artifact's tensors).
@@ -2459,6 +2465,9 @@ impl AttentionBlock {
             k_w,
             v_w,
             o_w,
+            q_bias: s.q_bias.map(|t| vector(gpu, src, t)).transpose()?,
+            k_bias: s.k_bias.map(|t| vector(gpu, src, t)).transpose()?,
+            v_bias: s.v_bias.map(|t| vector(gpu, src, t)).transpose()?,
             q_norm: q_norm.map(|t| vector(gpu, src, t)).transpose()?,
             k_norm: k_norm.map(|t| vector(gpu, src, t)).transpose()?,
             inv_freq: floats(gpu, &inv_freq_vals)?,
@@ -2547,10 +2556,36 @@ impl AttentionBlock {
         self.spec.window.map_or(0, |w| w as u32)
     }
 
+    fn apply_qkv_biases(
+        &self,
+        gpu: &Qwen35Gpu,
+        q_buf: &MetalBuffer,
+        k_buf: &MetalBuffer,
+        v_buf: &MetalBuffer,
+        rows: u32,
+    ) -> Result<()> {
+        let ctx = gpu.context();
+        let qw = (self.spec.heads * self.spec.head_dim * if self.spec.output_gate { 2 } else { 1 })
+            as u32;
+        let kvw = (self.spec.kv_heads * self.spec.head_dim) as u32;
+        if let Some(b) = &self.q_bias {
+            ctx.f32_add_bias(q_buf, b, rows, qw)?;
+        }
+        if let Some(b) = &self.k_bias {
+            ctx.f32_add_bias(k_buf, b, rows, kvw)?;
+        }
+        if let Some(b) = &self.v_bias {
+            ctx.f32_add_bias(v_buf, b, rows, kvw)?;
+        }
+        Ok(())
+    }
+
     fn decode(&self, gpu: &Qwen35Gpu, h: &MetalBuffer, proj: &MetalBuffer, pos: u32) -> Result<()> {
-        self.q_w.gemv(gpu, h, self.qg.as_ref().unwrap_or(&self.q))?;
+        let q_dst = self.qg.as_ref().unwrap_or(&self.q);
+        self.q_w.gemv(gpu, h, q_dst)?;
         self.k_w.gemv(gpu, h, &self.k)?;
         self.v_w.gemv(gpu, h, &self.v)?;
+        self.apply_qkv_biases(gpu, q_dst, &self.k, &self.v, 1)?;
         self.core(gpu, pos, 0)?;
         self.o_w.gemv(gpu, &self.attn, proj)
     }
@@ -2573,6 +2608,7 @@ impl AttentionBlock {
         self.q_w.gemm(gpu, &s.h, &s.a, nn, exact)?;
         self.k_w.gemm(gpu, &s.h, &s.b, nn, exact)?;
         self.v_w.gemm(gpu, &s.h, &s.c, nn, exact)?;
+        self.apply_qkv_biases(gpu, &s.a, &s.b, &s.c, nn)?;
         if mode.chunk_core {
             self.core_chunk(gpu, s, n, pos0, slot)?;
             return self.o_w.gemm(gpu, &s.e, &s.proj, nn, exact);
@@ -2610,6 +2646,7 @@ impl AttentionBlock {
         self.q_w.gemm(gpu, &s.h, &s.a, nn, exact)?;
         self.k_w.gemm(gpu, &s.h, &s.b, nn, exact)?;
         self.v_w.gemm(gpu, &s.h, &s.c, nn, exact)?;
+        self.apply_qkv_biases(gpu, &s.a, &s.b, &s.c, nn)?;
         let (heads, kv, hd) = (
             spec.heads as u32,
             spec.kv_heads as u32,
@@ -6418,6 +6455,128 @@ mod oracle_tests {
                 *nanos as f64 / 1e6 / per,
                 100.0 * *nanos as f64 / total.max(1) as f64,
                 *count as f64 / per
+            );
+        }
+    }
+
+    /// Profile Llama 3.2 1B decode (at 512-token context) and 512-token prefill
+    /// per operator. Run with `CHINE_LLAMA_GGUF=... CHINE_PROFILE=1 cargo test
+    /// --release -p chine-core profile_llama -- --nocapture`.
+    #[test]
+    fn profile_llama_when_requested() {
+        let Some(path) = std::env::var("CHINE_LLAMA_GGUF")
+            .ok()
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.exists())
+        else {
+            eprintln!("skipping: CHINE_LLAMA_GGUF not set");
+            return;
+        };
+        if std::env::var("CHINE_PROFILE").ok().as_deref() != Some("1") {
+            eprintln!("skipping: CHINE_PROFILE=1 not set");
+            return;
+        }
+        if gpu_or_skip().is_none() {
+            return;
+        }
+        let insp = chine_manifest::gguf::inspect(&path, &Default::default()).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let src = crate::engine::GgufWeights::with_inspection(&file, &insp).unwrap();
+        let graph = crate::engine::adapters::llama(&insp).unwrap();
+        let capacity = 2048usize;
+        let opts = EngineOptions {
+            kv: KvCache::F16,
+            gemm_f16_operands: true,
+            ..Default::default()
+        };
+        let plan = alloc_plan_with(&graph, &src, capacity, opts).unwrap();
+        let model = EngineModel::load_with(
+            Qwen35Gpu::open().unwrap(),
+            graph,
+            &src,
+            capacity,
+            plan.total(),
+            opts,
+        )
+        .unwrap();
+        eprintln!(
+            "llama pin: {} | prefill_batch={}",
+            path.display(),
+            model.prefill_batch
+        );
+        let ctx = model.context();
+        let prompt: Vec<u32> = (0..512u32).map(|i| 100 + (i * 37) % 10000).collect();
+        let mut logits = Vec::new();
+        // Warmup prefill + decode
+        for chunk in prompt.chunks(model.prefill_batch) {
+            let is_last = chunk.as_ptr() as usize + chunk.len() * 4
+                == prompt.as_ptr() as usize + prompt.len() * 4;
+            model.prefill_chunk(chunk, is_last, &mut logits).unwrap();
+        }
+        for i in 0..8u32 {
+            let _ = model.forward_token_greedy(200 + i).unwrap();
+        }
+        // Profile 512-token prefill (ungrouped)
+        model.reset().unwrap();
+        model.set_grouped(false);
+        ctx.set_profiling(true);
+        let t0 = std::time::Instant::now();
+        let n_chunks = prompt.len().div_ceil(model.prefill_batch);
+        for (ci, chunk) in prompt.chunks(model.prefill_batch).enumerate() {
+            model
+                .prefill_chunk(chunk, ci + 1 == n_chunks, &mut logits)
+                .unwrap();
+        }
+        ctx.fence().unwrap();
+        let pf_wall = t0.elapsed().as_secs_f64() * 1e3;
+        let mut pf_table = ctx.profile_snapshot();
+        ctx.set_profiling(false);
+        pf_table.sort_by_key(|row| std::cmp::Reverse(row.1));
+        let pf_total: u64 = pf_table.iter().map(|r| r.1).sum();
+        eprintln!(
+            "\n--- Prefill 512 tokens (wall {pf_wall:.1} ms, GPU {:.1} ms) ---",
+            pf_total as f64 / 1e6
+        );
+        for (label, nanos, count) in pf_table.iter().take(15) {
+            eprintln!(
+                "  {label:<32} {:6.2} ms  ({:4.1}%, {:4} calls)",
+                *nanos as f64 / 1e6,
+                100.0 * (*nanos as f64) / (pf_total.max(1) as f64),
+                count
+            );
+        }
+        // Profile decode at pos=512..544 (grouped wall + ungrouped per-op)
+        model.set_grouped(true);
+        let t1 = std::time::Instant::now();
+        for i in 0..32u32 {
+            let _ = model.forward_token_greedy(300 + i).unwrap();
+        }
+        ctx.fence().unwrap();
+        let dec_ms = t1.elapsed().as_secs_f64() * 1e3 / 32.0;
+        eprintln!(
+            "\n--- Decode at pos=512 (grouped): {dec_ms:.2} ms/tok ({:.1} tok/s) ---",
+            1e3 / dec_ms
+        );
+        model.set_grouped(false);
+        ctx.set_profiling(true);
+        for i in 0..8u32 {
+            let _ = model.forward_token_greedy(400 + i).unwrap();
+        }
+        ctx.fence().unwrap();
+        let mut dec_table = ctx.profile_snapshot();
+        ctx.set_profiling(false);
+        dec_table.sort_by_key(|row| std::cmp::Reverse(row.1));
+        let dec_total: u64 = dec_table.iter().map(|r| r.1).sum();
+        eprintln!(
+            "GPU time per operator (per decode token at pos~550, total {:.2} ms):",
+            dec_total as f64 / 1e6 / 8.0
+        );
+        for (label, nanos, count) in dec_table.iter().take(15) {
+            eprintln!(
+                "  {label:<32} {:6.2} ms  ({:4.1}%, {:3} calls)",
+                *nanos as f64 / 1e6 / 8.0,
+                100.0 * (*nanos as f64) / (dec_total.max(1) as f64),
+                (*count as f64 / 8.0).round() as u64
             );
         }
     }
@@ -10428,6 +10587,309 @@ mod lookup_tests {
             &p,
             super::super::adapters::qwen3moe(&insp).unwrap(),
             &insp,
+        );
+    }
+
+    #[test]
+    fn qwen2_with_qkv_bias_matches_cpu_oracle_and_runs_all_paths() {
+        let Ok(_) = Qwen35Gpu::open() else {
+            if std::env::var("CHINE_REQUIRE_METAL").is_ok() {
+                panic!("CHINE_REQUIRE_METAL=1 set but Metal is unavailable");
+            }
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("q2.gguf");
+        let cfg = SyntheticConfig::tiny_qwen2();
+        chine_manifest::testing::write_synthetic(&p, &cfg).unwrap();
+        let insp = chine_manifest::gguf::inspect(&p, &Default::default()).unwrap();
+        let reg = chine_manifest::adapter::AdapterRegistry::builtin().unwrap();
+        assert!(
+            reg.find("qwen2").is_some(),
+            "qwen2 adapter must be registered in AdapterRegistry::builtin()"
+        );
+        let graph = super::super::adapters::qwen2(&insp).unwrap();
+        let f = std::fs::File::open(&p).unwrap();
+        let src = super::super::GgufWeights::with_inspection(&f, &insp).unwrap();
+        let tokens = [1u32, 2, 3, 4, 5];
+
+        // Independent CPU scalar f32 oracle for Qwen2 (with QKV biases, NeoX split-half RoPE, SwiGLU).
+        let read_mat = |t: Tensor| -> (Vec<f32>, usize, usize) {
+            let ti = &insp.tensors[t.index];
+            let cols = ti.dims[0] as usize;
+            let rows = ti.dims[1] as usize;
+            let out = src.read_vector(t.index).unwrap();
+            assert_eq!(out.len(), rows * cols);
+            (out, rows, cols)
+        };
+        let matvec = |m: &[f32], rows: usize, cols: usize, x: &[f32]| -> Vec<f32> {
+            let mut y = vec![0.0f32; rows];
+            for r in 0..rows {
+                let mut acc = 0.0f32;
+                let row = &m[r * cols..(r + 1) * cols];
+                for c in 0..cols {
+                    acc += row[c] * x[c];
+                }
+                y[r] = acc;
+            }
+            y
+        };
+        let rmsnorm = |x: &[f32], w: &[f32], eps: f32| -> Vec<f32> {
+            let ms: f32 = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+            let inv = 1.0 / (ms + eps).sqrt();
+            x.iter().zip(w).map(|(v, g)| v * inv * g).collect()
+        };
+        let rope_neox = |v: &mut [f32], heads: usize, hd: usize, pos: usize, inv_freq: &[f32]| {
+            let half = hd / 2;
+            for h in 0..heads {
+                let base = h * hd;
+                for i in 0..half {
+                    let ang = (pos as f32) * inv_freq[i];
+                    let (s, c) = ang.sin_cos();
+                    let x0 = v[base + i];
+                    let x1 = v[base + i + half];
+                    v[base + i] = x0 * c - x1 * s;
+                    v[base + i + half] = x0 * s + x1 * c;
+                }
+            }
+        };
+
+        let (emb_w, _, emb_cols) = read_mat(graph.embedding);
+        let (head_w, head_rows, head_cols) = read_mat(graph.head);
+        let final_norm = src.read_vector(graph.final_norm.index).unwrap();
+        let mut kv_k: Vec<Vec<Vec<f32>>> = vec![Vec::new(); graph.layers.len()];
+        let mut kv_v: Vec<Vec<Vec<f32>>> = vec![Vec::new(); graph.layers.len()];
+        let mut cpu_logits = Vec::new();
+        for (pos, &tok) in tokens.iter().enumerate() {
+            let mut x = emb_w[tok as usize * emb_cols..(tok as usize + 1) * emb_cols].to_vec();
+            for (li, layer) in graph.layers.iter().enumerate() {
+                let pre = src.read_vector(layer.pre_norm.index).unwrap();
+                let h = rmsnorm(&x, &pre, graph.eps);
+                let MixerSpec::Attention(a) = &layer.mixer else {
+                    unreachable!();
+                };
+                let (qw, qr, qc) = read_mat(a.q);
+                let (kw, kr, kc) = read_mat(a.k);
+                let (vw, vr, vc) = read_mat(a.v);
+                let (ow, or, oc) = read_mat(a.o);
+                let mut q = matvec(&qw, qr, qc, &h);
+                let mut k = matvec(&kw, kr, kc, &h);
+                let mut v = matvec(&vw, vr, vc, &h);
+                if let Some(b) = a.q_bias {
+                    let bv = src.read_vector(b.index).unwrap();
+                    for (dst, bi) in q.iter_mut().zip(&bv) {
+                        *dst += *bi;
+                    }
+                }
+                if let Some(b) = a.k_bias {
+                    let bv = src.read_vector(b.index).unwrap();
+                    for (dst, bi) in k.iter_mut().zip(&bv) {
+                        *dst += *bi;
+                    }
+                }
+                if let Some(b) = a.v_bias {
+                    let bv = src.read_vector(b.index).unwrap();
+                    for (dst, bi) in v.iter_mut().zip(&bv) {
+                        *dst += *bi;
+                    }
+                }
+                let inv_freq = crate::qwen35_ops::rope_inv_freq_partial(a.rope_dims, a.rope_base);
+                rope_neox(&mut q, a.heads, a.head_dim, pos, &inv_freq);
+                rope_neox(&mut k, a.kv_heads, a.head_dim, pos, &inv_freq);
+                kv_k[li].push(k);
+                kv_v[li].push(v);
+                let group = a.heads / a.kv_heads;
+                let scale = 1.0 / (a.head_dim as f32).sqrt();
+                let mut attn_out = vec![0.0f32; a.heads * a.head_dim];
+                for hd_i in 0..a.heads {
+                    let kvh = hd_i / group;
+                    let qh = &q[hd_i * a.head_dim..(hd_i + 1) * a.head_dim];
+                    let mut scores = Vec::with_capacity(pos + 1);
+                    let mut max_s = f32::NEG_INFINITY;
+                    for k_row in kv_k[li].iter().take(pos + 1) {
+                        let kh = &k_row[kvh * a.head_dim..(kvh + 1) * a.head_dim];
+                        let s: f32 = qh.iter().zip(kh).map(|(a, b)| a * b).sum::<f32>() * scale;
+                        max_s = max_s.max(s);
+                        scores.push(s);
+                    }
+                    let mut sum = 0.0f32;
+                    for s in &mut scores {
+                        *s = (*s - max_s).exp();
+                        sum += *s;
+                    }
+                    for (t, &w) in scores.iter().enumerate() {
+                        let p = w / sum;
+                        let vh = &kv_v[li][t][kvh * a.head_dim..(kvh + 1) * a.head_dim];
+                        for d in 0..a.head_dim {
+                            attn_out[hd_i * a.head_dim + d] += p * vh[d];
+                        }
+                    }
+                }
+                let proj = matvec(&ow, or, oc, &attn_out);
+                for (xi, pi) in x.iter_mut().zip(&proj) {
+                    *xi += *pi;
+                }
+                let post = src.read_vector(layer.post_norm.index).unwrap();
+                let h2 = rmsnorm(&x, &post, graph.eps);
+                let FfnSpec::SwiGlu { gate, up, down, .. } = &layer.ffn else {
+                    unreachable!();
+                };
+                let (gw, gr, gc) = read_mat(*gate);
+                let (uw, ur, uc) = read_mat(*up);
+                let (dw, dr, dc) = read_mat(*down);
+                let g_out = matvec(&gw, gr, gc, &h2);
+                let u_out = matvec(&uw, ur, uc, &h2);
+                let mid: Vec<f32> = g_out
+                    .iter()
+                    .zip(&u_out)
+                    .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u)
+                    .collect();
+                let ffn_out = matvec(&dw, dr, dc, &mid);
+                for (xi, fi) in x.iter_mut().zip(&ffn_out) {
+                    *xi += *fi;
+                }
+            }
+            if pos + 1 == tokens.len() {
+                let normed = rmsnorm(&x, &final_norm, graph.eps);
+                cpu_logits = matvec(&head_w, head_rows, head_cols, &normed);
+            }
+        }
+
+        // Verify Metal matches CPU oracle across F32, F16, Q8_0 KV, chunked prefill == decode,
+        // StreamedDense partial residency, and embed_tokens!
+        let capacity = 64usize;
+        for kv in [KvCache::F32, KvCache::F16, KvCache::Q8_0] {
+            let opts = EngineOptions {
+                kv,
+                prefix_cache: true,
+                gemm_f16_operands: false,
+                ..Default::default()
+            };
+            let plan = alloc_plan_with(&graph, &src, capacity, opts).unwrap();
+            let model = EngineModel::load_with(
+                Qwen35Gpu::open().unwrap(),
+                graph.clone(),
+                &src,
+                capacity,
+                plan.total(),
+                opts,
+            )
+            .unwrap();
+            assert_eq!(model.allocated_bytes(), plan.total());
+
+            let mut pf_logits = Vec::new();
+            model.prefill_chunk(&tokens, true, &mut pf_logits).unwrap();
+            model.reset().unwrap();
+            let mut dec_logits = Vec::new();
+            for &t in &tokens {
+                model.forward_token(t, &mut dec_logits).unwrap();
+            }
+
+            let pf_vs_dec = pf_logits
+                .iter()
+                .zip(&dec_logits)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                pf_vs_dec < 1e-4,
+                "qwen2 {kv:?}: prefill vs decode max_diff={pf_vs_dec}"
+            );
+            let vs_cpu = dec_logits
+                .iter()
+                .zip(&cpu_logits)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let tol = match kv {
+                KvCache::F32 => 1e-4,
+                KvCache::F16 => 5e-3,
+                KvCache::Q8_0 => 5e-2,
+            };
+            assert!(
+                vs_cpu < tol,
+                "qwen2 {kv:?}: Metal vs CPU oracle max_diff={vs_cpu} >= {tol}"
+            );
+
+            // Embeddings work cleanly with unit norm.
+            let emb = model.embed_tokens(&tokens, true).unwrap();
+            assert_eq!(emb.len(), graph.hidden);
+            let norm: f64 = emb
+                .iter()
+                .map(|&v| (v as f64) * (v as f64))
+                .sum::<f64>()
+                .sqrt();
+            assert!((norm - 1.0).abs() < 1e-5);
+        }
+
+        // Verify stripping QKV biases changes logits significantly (proves biases are active!).
+        let mut nobias_graph = graph.clone();
+        for l in &mut nobias_graph.layers {
+            if let MixerSpec::Attention(a) = &mut l.mixer {
+                a.q_bias = None;
+                a.k_bias = None;
+                a.v_bias = None;
+            }
+        }
+        let nb_opts = EngineOptions {
+            kv: KvCache::F32,
+            gemm_f16_operands: false,
+            ..Default::default()
+        };
+        let nb_plan = alloc_plan_with(&nobias_graph, &src, capacity, nb_opts).unwrap();
+        let nb_model = EngineModel::load_with(
+            Qwen35Gpu::open().unwrap(),
+            nobias_graph,
+            &src,
+            capacity,
+            nb_plan.total(),
+            nb_opts,
+        )
+        .unwrap();
+        let mut nb_logits = Vec::new();
+        nb_model
+            .prefill_chunk(&tokens, true, &mut nb_logits)
+            .unwrap();
+        let bias_effect = nb_logits
+            .iter()
+            .zip(&cpu_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            bias_effect > 1e-2,
+            "qwen2 QKV bias effect too small ({bias_effect}); biases may not be applied"
+        );
+
+        // Verify StreamedDense partial residency (1 resident + 1 streamed) matches CPU oracle.
+        let s_opts = EngineOptions {
+            kv: KvCache::F32,
+            gemm_f16_operands: false,
+            resident_layers: Some(1),
+            max_prefill_batch: Some(16),
+            ..Default::default()
+        };
+        let s_plan = alloc_plan_with(&graph, &src, capacity, s_opts).unwrap();
+        let f_stream = std::fs::File::open(&p).unwrap();
+        let owned_src =
+            Box::new(super::super::GgufWeights::with_inspection(&f_stream, &insp).unwrap());
+        let s_model = EngineModel::load_with_streamed(
+            Qwen35Gpu::open().unwrap(),
+            graph,
+            owned_src,
+            capacity,
+            s_plan.total(),
+            s_opts,
+        )
+        .unwrap();
+        assert_eq!(s_model.allocated_bytes(), s_plan.total());
+        let mut s_logits = Vec::new();
+        s_model.prefill_chunk(&tokens, true, &mut s_logits).unwrap();
+        let s_diff = s_logits
+            .iter()
+            .zip(&cpu_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            s_diff < 1e-4,
+            "qwen2 StreamedDense vs CPU oracle max_diff={s_diff}"
         );
     }
 }

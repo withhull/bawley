@@ -166,6 +166,15 @@ mod imp {
             err: *mut c_char,
             err_cap: usize,
         ) -> c_int;
+        pub fn ch_metal_f32_add_bias(
+            ctx: *mut TmMetalCtx,
+            y: *mut TmMetalBuffer,
+            bias: *mut TmMetalBuffer,
+            rows: u32,
+            cols: u32,
+            err: *mut c_char,
+            err_cap: usize,
+        ) -> c_int;
         pub fn ch_metal_cast_f16_f32(
             ctx: *mut TmMetalCtx,
             x: *mut TmMetalBuffer,
@@ -2789,6 +2798,27 @@ impl MetalContext {
             // SAFETY: raw handles were validated against this context.
             let code =
                 unsafe { imp::ch_metal_f32_axpy(ctx, ac, yc, alpha, n, err.as_mut_ptr(), ERR_CAP) };
+            (code, err)
+        })
+    }
+
+    /// Add 1-D `bias[cols]` to each of `rows` rows in `y` (`y[r, c] += bias[c]`).
+    pub fn f32_add_bias(
+        &self,
+        y: &MetalBuffer,
+        bias: &MetalBuffer,
+        rows: u32,
+        cols: u32,
+    ) -> Result<()> {
+        self.check_pair(y, bias)?;
+        let yc = y.raw;
+        let bc = bias.raw;
+        self.operate("f32_add_bias", move |ctx| {
+            let mut err = [0 as c_char; ERR_CAP];
+            // SAFETY: raw handles were validated against this context.
+            let code = unsafe {
+                imp::ch_metal_f32_add_bias(ctx, yc, bc, rows, cols, err.as_mut_ptr(), ERR_CAP)
+            };
             (code, err)
         })
     }

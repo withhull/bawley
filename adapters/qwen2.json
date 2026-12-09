@@ -1,0 +1,50 @@
+{
+  "schema_version": 2,
+  "id": "qwen2",
+  "display_name": "Qwen2 / Qwen2.5 / Qwen2.5-Coder dense (GGUF)",
+  "family": "qwen2",
+  "architecture": "qwen2",
+  "traits": {
+    "dense": true,
+    "moe": false,
+    "hybrid_linear_attention": false,
+    "ternary_quantized": false
+  },
+  "status": "specified",
+  "certification": {
+    "state": "unmeasured",
+    "notes": [
+      "Unified-engine Metal adapter for general.architecture = \"qwen2\" (Qwen2, Qwen2.5, Qwen2.5-Coder, Qwen2.5-Math, DeepSeek-R1-Distill-Qwen).",
+      "NeoX split-half RoPE, optional QKV biases (attn_q/k/v.bias), SwiGLU FFN, tied or untied output head."
+    ]
+  },
+  "required_kernels": ["K01", "K02", "K03", "K08"],
+  "required_transforms": [],
+  "metadata_requirements": [
+    { "key": "general.architecture", "kind": "string", "required": true },
+    { "key": "qwen2.block_count", "kind": "u32", "required": true },
+    { "key": "qwen2.context_length", "kind": "u32", "required": true },
+    { "key": "qwen2.embedding_length", "kind": "u32", "required": true },
+    { "key": "qwen2.attention.head_count", "kind": "u32", "required": true },
+    { "key": "qwen2.attention.head_count_kv", "kind": "u32", "required": true },
+    { "key": "qwen2.feed_forward_length", "kind": "u32", "required": true },
+    { "key": "qwen2.attention.key_length", "kind": "u32", "required": false },
+    { "key": "qwen2.attention.value_length", "kind": "u32", "required": false },
+    { "key": "general.name", "kind": "string", "required": false },
+    { "key": "tokenizer.ggml.tokens", "kind": "array", "required": true },
+    { "key": "tokenizer.ggml.merges", "kind": "array", "required": false },
+    { "key": "tokenizer.ggml.model", "kind": "string", "required": false }
+  ],
+  "kv": {
+    "layers_key": "qwen2.block_count",
+    "head_count_key": "qwen2.attention.head_count",
+    "kv_head_count_key": "qwen2.attention.head_count_kv",
+    "embedding_key": "qwen2.embedding_length",
+    "key_length_key": "qwen2.attention.key_length",
+    "value_length_key": "qwen2.attention.value_length"
+  },
+  "notes": [
+    "Grouped-query attention with NeoX split-half RoPE, QKV biases, and SwiGLU FFNs.",
+    "Dense execution processes every required weight without approximation."
+  ]
+}

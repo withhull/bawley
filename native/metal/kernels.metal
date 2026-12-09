@@ -37,6 +37,19 @@ kernel void ch_axpy_f32(device const float *a [[buffer(0)]],
     y[gid] += alpha * a[gid];
 }
 
+/* y[r * cols + c] += bias[c] for r < rows, c < cols. */
+kernel void ch_add_bias_f32(device float *y [[buffer(0)]],
+                            device const float *bias [[buffer(1)]],
+                            constant uint &rows [[buffer(2)]],
+                            constant uint &cols [[buffer(3)]],
+                            uint gid [[thread_position_in_grid]]) {
+    const uint total = rows * cols;
+    if (gid >= total) {
+        return;
+    }
+    y[gid] += bias[gid % cols];
+}
+
 /* y[i] = (float) x[i]; x holds IEEE binary16. */
 kernel void ch_cast_f16_f32(device const half *x [[buffer(0)]],
                             device float *y [[buffer(1)]],
@@ -1684,14 +1697,22 @@ template [[host_name("ch_qwen35_attention_gqa_256x4")]] kernel void
 ch_qwen35_attention_gqa<256u, 4u, half>(CH_ATTN_GQA_ARGS(half));
 template [[host_name("ch_qwen35_attention_gqa_16x2")]] kernel void
 ch_qwen35_attention_gqa<16u, 2u, half>(CH_ATTN_GQA_ARGS(half));
+template [[host_name("ch_qwen35_attention_gqa_64x4")]] kernel void
+ch_qwen35_attention_gqa<64u, 4u, half>(CH_ATTN_GQA_ARGS(half));
 template [[host_name("ch_qwen35_attention_gqa_128x2")]] kernel void
 ch_qwen35_attention_gqa<128u, 2u, half>(CH_ATTN_GQA_ARGS(half));
+template [[host_name("ch_qwen35_attention_gqa_128x3")]] kernel void
+ch_qwen35_attention_gqa<128u, 3u, half>(CH_ATTN_GQA_ARGS(half));
 template [[host_name("ch_qwen35_attention_gqa_128x4")]] kernel void
 ch_qwen35_attention_gqa<128u, 4u, half>(CH_ATTN_GQA_ARGS(half));
 template [[host_name("ch_qwen35_attention_gqa_f32_16x2")]] kernel void
 ch_qwen35_attention_gqa<16u, 2u, float>(CH_ATTN_GQA_ARGS(float));
+template [[host_name("ch_qwen35_attention_gqa_f32_64x4")]] kernel void
+ch_qwen35_attention_gqa<64u, 4u, float>(CH_ATTN_GQA_ARGS(float));
 template [[host_name("ch_qwen35_attention_gqa_f32_128x2")]] kernel void
 ch_qwen35_attention_gqa<128u, 2u, float>(CH_ATTN_GQA_ARGS(float));
+template [[host_name("ch_qwen35_attention_gqa_f32_128x3")]] kernel void
+ch_qwen35_attention_gqa<128u, 3u, float>(CH_ATTN_GQA_ARGS(float));
 template [[host_name("ch_qwen35_attention_gqa_f32_128x4")]] kernel void
 ch_qwen35_attention_gqa<128u, 4u, float>(CH_ATTN_GQA_ARGS(float));
 
@@ -1837,8 +1858,12 @@ kernel void ch_qwen35_attention_gqa_q8_0(device const float *q [[buffer(0)]],
 
 template [[host_name("ch_qwen35_attention_gqa_q8_0_256x4")]] kernel void
 ch_qwen35_attention_gqa_q8_0<256u, 4u>(CH_ATTN_GQA_ARGS(uchar));
+template [[host_name("ch_qwen35_attention_gqa_q8_0_64x4")]] kernel void
+ch_qwen35_attention_gqa_q8_0<64u, 4u>(CH_ATTN_GQA_ARGS(uchar));
 template [[host_name("ch_qwen35_attention_gqa_q8_0_128x2")]] kernel void
 ch_qwen35_attention_gqa_q8_0<128u, 2u>(CH_ATTN_GQA_ARGS(uchar));
+template [[host_name("ch_qwen35_attention_gqa_q8_0_128x3")]] kernel void
+ch_qwen35_attention_gqa_q8_0<128u, 3u>(CH_ATTN_GQA_ARGS(uchar));
 template [[host_name("ch_qwen35_attention_gqa_q8_0_128x4")]] kernel void
 ch_qwen35_attention_gqa_q8_0<128u, 4u>(CH_ATTN_GQA_ARGS(uchar));
 
@@ -2109,14 +2134,22 @@ template [[host_name("ch_qwen35_attn_sk_256x4")]] kernel void
 ch_qwen35_attn_sk_partial<half, 256u, 4u>(CH_ATTN_SK_ARGS(half));
 template [[host_name("ch_qwen35_attn_sk_16x2")]] kernel void
 ch_qwen35_attn_sk_partial<half, 16u, 2u>(CH_ATTN_SK_ARGS(half));
+template [[host_name("ch_qwen35_attn_sk_64x4")]] kernel void
+ch_qwen35_attn_sk_partial<half, 64u, 4u>(CH_ATTN_SK_ARGS(half));
 template [[host_name("ch_qwen35_attn_sk_128x2")]] kernel void
 ch_qwen35_attn_sk_partial<half, 128u, 2u>(CH_ATTN_SK_ARGS(half));
+template [[host_name("ch_qwen35_attn_sk_128x3")]] kernel void
+ch_qwen35_attn_sk_partial<half, 128u, 3u>(CH_ATTN_SK_ARGS(half));
 template [[host_name("ch_qwen35_attn_sk_128x4")]] kernel void
 ch_qwen35_attn_sk_partial<half, 128u, 4u>(CH_ATTN_SK_ARGS(half));
 template [[host_name("ch_qwen35_attn_sk_f32_16x2")]] kernel void
 ch_qwen35_attn_sk_partial<float, 16u, 2u>(CH_ATTN_SK_ARGS(float));
+template [[host_name("ch_qwen35_attn_sk_f32_64x4")]] kernel void
+ch_qwen35_attn_sk_partial<float, 64u, 4u>(CH_ATTN_SK_ARGS(float));
 template [[host_name("ch_qwen35_attn_sk_f32_128x2")]] kernel void
 ch_qwen35_attn_sk_partial<float, 128u, 2u>(CH_ATTN_SK_ARGS(float));
+template [[host_name("ch_qwen35_attn_sk_f32_128x3")]] kernel void
+ch_qwen35_attn_sk_partial<float, 128u, 3u>(CH_ATTN_SK_ARGS(float));
 template [[host_name("ch_qwen35_attn_sk_f32_128x4")]] kernel void
 ch_qwen35_attn_sk_partial<float, 128u, 4u>(CH_ATTN_SK_ARGS(float));
 
@@ -2285,8 +2318,12 @@ kernel void ch_qwen35_attn_sk_q8_0_partial(device const float *q [[buffer(0)]],
 
 template [[host_name("ch_qwen35_attn_sk_q8_0_256x4")]] kernel void
 ch_qwen35_attn_sk_q8_0_partial<256u, 4u>(CH_ATTN_SK_ARGS(uchar));
+template [[host_name("ch_qwen35_attn_sk_q8_0_64x4")]] kernel void
+ch_qwen35_attn_sk_q8_0_partial<64u, 4u>(CH_ATTN_SK_ARGS(uchar));
 template [[host_name("ch_qwen35_attn_sk_q8_0_128x2")]] kernel void
 ch_qwen35_attn_sk_q8_0_partial<128u, 2u>(CH_ATTN_SK_ARGS(uchar));
+template [[host_name("ch_qwen35_attn_sk_q8_0_128x3")]] kernel void
+ch_qwen35_attn_sk_q8_0_partial<128u, 3u>(CH_ATTN_SK_ARGS(uchar));
 template [[host_name("ch_qwen35_attn_sk_q8_0_128x4")]] kernel void
 ch_qwen35_attn_sk_q8_0_partial<128u, 4u>(CH_ATTN_SK_ARGS(uchar));
 
@@ -2302,8 +2339,12 @@ template [[host_name("ch_qwen35_attn_sk_merge_256x4")]] kernel void
 ch_qwen35_attn_sk_merge<256u, 4u>(CH_ATTN_SK_MERGE_ARGS);
 template [[host_name("ch_qwen35_attn_sk_merge_16x2")]] kernel void
 ch_qwen35_attn_sk_merge<16u, 2u>(CH_ATTN_SK_MERGE_ARGS);
+template [[host_name("ch_qwen35_attn_sk_merge_64x4")]] kernel void
+ch_qwen35_attn_sk_merge<64u, 4u>(CH_ATTN_SK_MERGE_ARGS);
 template [[host_name("ch_qwen35_attn_sk_merge_128x2")]] kernel void
 ch_qwen35_attn_sk_merge<128u, 2u>(CH_ATTN_SK_MERGE_ARGS);
+template [[host_name("ch_qwen35_attn_sk_merge_128x3")]] kernel void
+ch_qwen35_attn_sk_merge<128u, 3u>(CH_ATTN_SK_MERGE_ARGS);
 template [[host_name("ch_qwen35_attn_sk_merge_128x4")]] kernel void
 ch_qwen35_attn_sk_merge<128u, 4u>(CH_ATTN_SK_MERGE_ARGS);
 

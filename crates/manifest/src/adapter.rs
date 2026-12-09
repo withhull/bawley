@@ -538,7 +538,8 @@ pub struct AdapterRegistry {
 impl AdapterRegistry {
     /// Adapters embedded from the repository `adapters/` directory.
     pub fn builtin() -> Result<Self> {
-        let sources: [&str; 6] = [
+        let sources: [&str; 7] = [
+            include_str!("../../../adapters/qwen2.json"),
             include_str!("../../../adapters/qwen3.json"),
             include_str!("../../../adapters/qwen3moe.json"),
             include_str!("../../../adapters/qwen3.5-hybrid.json"),
@@ -647,7 +648,7 @@ mod tests {
     #[test]
     fn builtin_adapters_load_and_validate() {
         let r = registry();
-        assert_eq!(r.all().len(), 6);
+        assert_eq!(r.all().len(), 7);
         for a in r.all() {
             assert_eq!(a.schema_version, ADAPTER_SCHEMA_VERSION);
             assert!(!a.required_kernels.is_empty(), "{} has no kernels", a.id);
@@ -658,6 +659,7 @@ mod tests {
     #[test]
     fn finds_by_architecture() {
         let r = registry();
+        assert!(r.find("qwen2").is_some());
         assert!(r.find("qwen3").is_some());
         assert!(r.find("QWEN3MOE").is_some());
         assert!(r.find("qwen35").is_some());

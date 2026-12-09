@@ -18,6 +18,10 @@ pub struct AttentionSpec {
     pub k: Tensor,
     pub v: Tensor,
     pub o: Tensor,
+    /// Optional 1-D additive biases on Q, K, and V projections (e.g. Qwen2 / Qwen2.5).
+    pub q_bias: Option<Tensor>,
+    pub k_bias: Option<Tensor>,
+    pub v_bias: Option<Tensor>,
     /// Per-head RMS norms of Q and K (weighted, before RoPE).
     pub q_norm: Option<Tensor>,
     pub k_norm: Option<Tensor>,

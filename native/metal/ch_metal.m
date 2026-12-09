@@ -51,6 +51,7 @@ struct ch_metal_ctx {
     id<MTLLibrary> library;
     id<MTLComputePipelineState> pso_scale;
     id<MTLComputePipelineState> pso_axpy;
+    id<MTLComputePipelineState> pso_add_bias;
     id<MTLComputePipelineState> pso_copy;
     id<MTLComputePipelineState> pso_argmax_partial;
     id<MTLComputePipelineState> pso_argmax_final;
@@ -69,31 +70,45 @@ struct ch_metal_ctx {
     id<MTLComputePipelineState> pso_q35_attention_chunk;
     id<MTLComputePipelineState> pso_q35_attn_sk_256x4;
     id<MTLComputePipelineState> pso_q35_attn_sk_16x2;
+    id<MTLComputePipelineState> pso_q35_attn_sk_64x4;
     id<MTLComputePipelineState> pso_q35_attn_sk_128x2;
+    id<MTLComputePipelineState> pso_q35_attn_sk_128x3;
     id<MTLComputePipelineState> pso_q35_attn_sk_128x4;
     id<MTLComputePipelineState> pso_q35_attn_sk_f32_16x2;
+    id<MTLComputePipelineState> pso_q35_attn_sk_f32_64x4;
     id<MTLComputePipelineState> pso_q35_attn_sk_f32_128x2;
+    id<MTLComputePipelineState> pso_q35_attn_sk_f32_128x3;
     id<MTLComputePipelineState> pso_q35_attn_sk_f32_128x4;
     id<MTLComputePipelineState> pso_q35_attn_sk_merge_256x4;
     id<MTLComputePipelineState> pso_q35_attn_sk_merge_16x2;
+    id<MTLComputePipelineState> pso_q35_attn_sk_merge_64x4;
     id<MTLComputePipelineState> pso_q35_attn_sk_merge_128x2;
+    id<MTLComputePipelineState> pso_q35_attn_sk_merge_128x3;
     id<MTLComputePipelineState> pso_q35_attn_sk_merge_128x4;
     id<MTLComputePipelineState> pso_q35_attention_gqa_256x4;
     id<MTLComputePipelineState> pso_q35_attention_gqa_16x2;
+    id<MTLComputePipelineState> pso_q35_attention_gqa_64x4;
     id<MTLComputePipelineState> pso_q35_attention_gqa_128x2;
+    id<MTLComputePipelineState> pso_q35_attention_gqa_128x3;
     id<MTLComputePipelineState> pso_q35_attention_gqa_128x4;
     id<MTLComputePipelineState> pso_q35_attention_gqa_f32_16x2;
+    id<MTLComputePipelineState> pso_q35_attention_gqa_f32_64x4;
     id<MTLComputePipelineState> pso_q35_attention_gqa_f32_128x2;
+    id<MTLComputePipelineState> pso_q35_attention_gqa_f32_128x3;
     id<MTLComputePipelineState> pso_q35_attention_gqa_f32_128x4;
     id<MTLComputePipelineState> pso_q35_attention_chunk_f32;
     id<MTLComputePipelineState> pso_q35_kv_store_chunk_f32;
     id<MTLComputePipelineState> pso_q35_kv_store_chunk_q8_0;
     id<MTLComputePipelineState> pso_q35_attention_chunk_q8_0;
     id<MTLComputePipelineState> pso_q35_attn_sk_q8_0_256x4;
+    id<MTLComputePipelineState> pso_q35_attn_sk_q8_0_64x4;
     id<MTLComputePipelineState> pso_q35_attn_sk_q8_0_128x2;
+    id<MTLComputePipelineState> pso_q35_attn_sk_q8_0_128x3;
     id<MTLComputePipelineState> pso_q35_attn_sk_q8_0_128x4;
     id<MTLComputePipelineState> pso_q35_attention_gqa_q8_0_256x4;
+    id<MTLComputePipelineState> pso_q35_attention_gqa_q8_0_64x4;
     id<MTLComputePipelineState> pso_q35_attention_gqa_q8_0_128x2;
+    id<MTLComputePipelineState> pso_q35_attention_gqa_q8_0_128x3;
     id<MTLComputePipelineState> pso_q35_attention_gqa_q8_0_128x4;
     id<MTLComputePipelineState> pso_f16row_indirect;
     id<MTLComputePipelineState> pso_f16f32;
@@ -487,6 +502,7 @@ ch_metal_ctx *ch_metal_create(const char *msl_source, char *err, size_t err_cap)
         /* ch_pipeline returns +1 (New-rule inside). */
         ctx->pso_scale = ch_pipeline(ctx, @"ch_scale_f32", &error);
         ctx->pso_axpy = ch_pipeline(ctx, @"ch_axpy_f32", &error);
+        ctx->pso_add_bias = ch_pipeline(ctx, @"ch_add_bias_f32", &error);
         ctx->pso_copy = ch_pipeline(ctx, @"ch_copy_f32", &error);
         ctx->pso_argmax_partial = ch_pipeline(ctx, @"ch_argmax_partial", &error);
         ctx->pso_argmax_final = ch_pipeline(ctx, @"ch_argmax_final", &error);
@@ -506,34 +522,52 @@ ch_metal_ctx *ch_metal_create(const char *msl_source, char *err, size_t err_cap)
         ctx->pso_q35_attention_chunk = ch_pipeline(ctx, @"ch_qwen35_attention_f16_chunk", &error);
         ctx->pso_q35_attn_sk_256x4 = ch_pipeline(ctx, @"ch_qwen35_attn_sk_256x4", &error);
         ctx->pso_q35_attn_sk_16x2 = ch_pipeline(ctx, @"ch_qwen35_attn_sk_16x2", &error);
+        ctx->pso_q35_attn_sk_64x4 = ch_pipeline(ctx, @"ch_qwen35_attn_sk_64x4", &error);
         ctx->pso_q35_attn_sk_128x2 = ch_pipeline(ctx, @"ch_qwen35_attn_sk_128x2", &error);
+        ctx->pso_q35_attn_sk_128x3 = ch_pipeline(ctx, @"ch_qwen35_attn_sk_128x3", &error);
         ctx->pso_q35_attn_sk_128x4 = ch_pipeline(ctx, @"ch_qwen35_attn_sk_128x4", &error);
         ctx->pso_q35_attn_sk_f32_16x2 =
             ch_pipeline(ctx, @"ch_qwen35_attn_sk_f32_16x2", &error);
+        ctx->pso_q35_attn_sk_f32_64x4 =
+            ch_pipeline(ctx, @"ch_qwen35_attn_sk_f32_64x4", &error);
         ctx->pso_q35_attn_sk_f32_128x2 =
             ch_pipeline(ctx, @"ch_qwen35_attn_sk_f32_128x2", &error);
+        ctx->pso_q35_attn_sk_f32_128x3 =
+            ch_pipeline(ctx, @"ch_qwen35_attn_sk_f32_128x3", &error);
         ctx->pso_q35_attn_sk_f32_128x4 =
             ch_pipeline(ctx, @"ch_qwen35_attn_sk_f32_128x4", &error);
         ctx->pso_q35_attn_sk_merge_256x4 =
             ch_pipeline(ctx, @"ch_qwen35_attn_sk_merge_256x4", &error);
         ctx->pso_q35_attn_sk_merge_16x2 =
             ch_pipeline(ctx, @"ch_qwen35_attn_sk_merge_16x2", &error);
+        ctx->pso_q35_attn_sk_merge_64x4 =
+            ch_pipeline(ctx, @"ch_qwen35_attn_sk_merge_64x4", &error);
         ctx->pso_q35_attn_sk_merge_128x2 =
             ch_pipeline(ctx, @"ch_qwen35_attn_sk_merge_128x2", &error);
+        ctx->pso_q35_attn_sk_merge_128x3 =
+            ch_pipeline(ctx, @"ch_qwen35_attn_sk_merge_128x3", &error);
         ctx->pso_q35_attn_sk_merge_128x4 =
             ch_pipeline(ctx, @"ch_qwen35_attn_sk_merge_128x4", &error);
         ctx->pso_q35_attention_gqa_256x4 =
             ch_pipeline(ctx, @"ch_qwen35_attention_gqa_256x4", &error);
         ctx->pso_q35_attention_gqa_16x2 =
             ch_pipeline(ctx, @"ch_qwen35_attention_gqa_16x2", &error);
+        ctx->pso_q35_attention_gqa_64x4 =
+            ch_pipeline(ctx, @"ch_qwen35_attention_gqa_64x4", &error);
         ctx->pso_q35_attention_gqa_128x2 =
             ch_pipeline(ctx, @"ch_qwen35_attention_gqa_128x2", &error);
+        ctx->pso_q35_attention_gqa_128x3 =
+            ch_pipeline(ctx, @"ch_qwen35_attention_gqa_128x3", &error);
         ctx->pso_q35_attention_gqa_128x4 =
             ch_pipeline(ctx, @"ch_qwen35_attention_gqa_128x4", &error);
         ctx->pso_q35_attention_gqa_f32_16x2 =
             ch_pipeline(ctx, @"ch_qwen35_attention_gqa_f32_16x2", &error);
+        ctx->pso_q35_attention_gqa_f32_64x4 =
+            ch_pipeline(ctx, @"ch_qwen35_attention_gqa_f32_64x4", &error);
         ctx->pso_q35_attention_gqa_f32_128x2 =
             ch_pipeline(ctx, @"ch_qwen35_attention_gqa_f32_128x2", &error);
+        ctx->pso_q35_attention_gqa_f32_128x3 =
+            ch_pipeline(ctx, @"ch_qwen35_attention_gqa_f32_128x3", &error);
         ctx->pso_q35_attention_gqa_f32_128x4 =
             ch_pipeline(ctx, @"ch_qwen35_attention_gqa_f32_128x4", &error);
         ctx->pso_q35_attention_chunk_f32 =
@@ -546,14 +580,22 @@ ch_metal_ctx *ch_metal_create(const char *msl_source, char *err, size_t err_cap)
             ch_pipeline(ctx, @"ch_qwen35_attention_q8_0_chunk", &error);
         ctx->pso_q35_attn_sk_q8_0_256x4 =
             ch_pipeline(ctx, @"ch_qwen35_attn_sk_q8_0_256x4", &error);
+        ctx->pso_q35_attn_sk_q8_0_64x4 =
+            ch_pipeline(ctx, @"ch_qwen35_attn_sk_q8_0_64x4", &error);
         ctx->pso_q35_attn_sk_q8_0_128x2 =
             ch_pipeline(ctx, @"ch_qwen35_attn_sk_q8_0_128x2", &error);
+        ctx->pso_q35_attn_sk_q8_0_128x3 =
+            ch_pipeline(ctx, @"ch_qwen35_attn_sk_q8_0_128x3", &error);
         ctx->pso_q35_attn_sk_q8_0_128x4 =
             ch_pipeline(ctx, @"ch_qwen35_attn_sk_q8_0_128x4", &error);
         ctx->pso_q35_attention_gqa_q8_0_256x4 =
             ch_pipeline(ctx, @"ch_qwen35_attention_gqa_q8_0_256x4", &error);
+        ctx->pso_q35_attention_gqa_q8_0_64x4 =
+            ch_pipeline(ctx, @"ch_qwen35_attention_gqa_q8_0_64x4", &error);
         ctx->pso_q35_attention_gqa_q8_0_128x2 =
             ch_pipeline(ctx, @"ch_qwen35_attention_gqa_q8_0_128x2", &error);
+        ctx->pso_q35_attention_gqa_q8_0_128x3 =
+            ch_pipeline(ctx, @"ch_qwen35_attention_gqa_q8_0_128x3", &error);
         ctx->pso_q35_attention_gqa_q8_0_128x4 =
             ch_pipeline(ctx, @"ch_qwen35_attention_gqa_q8_0_128x4", &error);
         ctx->pso_f16row_indirect = ch_pipeline(ctx, @"ch_f16_row_indirect_f32", &error);
@@ -618,7 +660,8 @@ ch_metal_ctx *ch_metal_create(const char *msl_source, char *err, size_t err_cap)
         ctx->pso_q35_attn_gate = ch_pipeline(ctx, @"ch_qwen35_attn_gate", &error);
         ctx->pso_q35_silu = ch_pipeline(ctx, @"ch_qwen35_silu", &error);
         ctx->pso_q35_split_qkv = ch_pipeline(ctx, @"ch_qwen35_split_qkv", &error);
-        if (ctx->pso_scale == nil || ctx->pso_axpy == nil || ctx->pso_copy == nil ||
+        if (ctx->pso_scale == nil || ctx->pso_axpy == nil || ctx->pso_add_bias == nil ||
+            ctx->pso_copy == nil ||
             ctx->pso_argmax_partial == nil || ctx->pso_argmax_final == nil ||
             ctx->pso_q8row_indirect == nil || ctx->pso_q4row_indirect == nil || ctx->pso_q41row_indirect == nil || ctx->pso_f16row_indirect == nil ||
             ctx->pso_q35_conv_chunk == nil || ctx->pso_q35_conv_chunk_shift == nil ||
@@ -627,24 +670,35 @@ ch_metal_ctx *ch_metal_create(const char *msl_source, char *err, size_t err_cap)
             ctx->pso_q35_rope_chunk == nil || ctx->pso_q35_rope_interleaved_chunk == nil ||
             ctx->pso_q35_kv_store_chunk == nil || ctx->pso_q35_attention_chunk == nil ||
             ctx->pso_q35_attn_sk_256x4 == nil || ctx->pso_q35_attn_sk_16x2 == nil ||
-            ctx->pso_q35_attn_sk_128x2 == nil || ctx->pso_q35_attn_sk_128x4 == nil ||
-            ctx->pso_q35_attn_sk_f32_16x2 == nil || ctx->pso_q35_attn_sk_f32_128x2 == nil ||
+            ctx->pso_q35_attn_sk_64x4 == nil || ctx->pso_q35_attn_sk_128x2 == nil ||
+            ctx->pso_q35_attn_sk_128x3 == nil || ctx->pso_q35_attn_sk_128x4 == nil ||
+            ctx->pso_q35_attn_sk_f32_16x2 == nil || ctx->pso_q35_attn_sk_f32_64x4 == nil ||
+            ctx->pso_q35_attn_sk_f32_128x2 == nil || ctx->pso_q35_attn_sk_f32_128x3 == nil ||
             ctx->pso_q35_attn_sk_f32_128x4 == nil || ctx->pso_q35_attn_sk_merge_256x4 == nil ||
             ctx->pso_q35_attn_sk_merge_16x2 == nil ||
+            ctx->pso_q35_attn_sk_merge_64x4 == nil ||
             ctx->pso_q35_attn_sk_merge_128x2 == nil ||
+            ctx->pso_q35_attn_sk_merge_128x3 == nil ||
             ctx->pso_q35_attn_sk_merge_128x4 == nil ||
             ctx->pso_q35_attention_gqa_256x4 == nil || ctx->pso_q35_attention_gqa_16x2 == nil ||
+            ctx->pso_q35_attention_gqa_64x4 == nil ||
             ctx->pso_q35_attention_gqa_128x2 == nil ||
+            ctx->pso_q35_attention_gqa_128x3 == nil ||
             ctx->pso_q35_attention_gqa_128x4 == nil ||
             ctx->pso_q35_attention_gqa_f32_16x2 == nil ||
+            ctx->pso_q35_attention_gqa_f32_64x4 == nil ||
             ctx->pso_q35_attention_gqa_f32_128x2 == nil ||
+            ctx->pso_q35_attention_gqa_f32_128x3 == nil ||
             ctx->pso_q35_attention_gqa_f32_128x4 == nil ||
             ctx->pso_q35_attention_chunk_f32 == nil || ctx->pso_q35_kv_store_chunk_f32 == nil ||
             ctx->pso_q35_kv_store_chunk_q8_0 == nil || ctx->pso_q35_attention_chunk_q8_0 == nil ||
-            ctx->pso_q35_attn_sk_q8_0_256x4 == nil || ctx->pso_q35_attn_sk_q8_0_128x2 == nil ||
+            ctx->pso_q35_attn_sk_q8_0_256x4 == nil || ctx->pso_q35_attn_sk_q8_0_64x4 == nil ||
+            ctx->pso_q35_attn_sk_q8_0_128x2 == nil || ctx->pso_q35_attn_sk_q8_0_128x3 == nil ||
             ctx->pso_q35_attn_sk_q8_0_128x4 == nil ||
             ctx->pso_q35_attention_gqa_q8_0_256x4 == nil ||
+            ctx->pso_q35_attention_gqa_q8_0_64x4 == nil ||
             ctx->pso_q35_attention_gqa_q8_0_128x2 == nil ||
+            ctx->pso_q35_attention_gqa_q8_0_128x3 == nil ||
             ctx->pso_q35_attention_gqa_q8_0_128x4 == nil ||
             ctx->pso_f16f32 == nil ||
             ctx->pso_f32f16 == nil || ctx->pso_q8gemv == nil || ctx->pso_q4gemv == nil || ctx->pso_q4gemv_one == nil || ctx->pso_q41gemv == nil || ctx->pso_f16gemv == nil || ctx->pso_f32gemv == nil || ctx->pso_f32gemm == nil || ctx->pso_f32gemm_mma == nil || ctx->pso_f32gemm_mma_f16op == nil ||
@@ -753,6 +807,7 @@ void ch_metal_destroy(ch_metal_ctx *ctx) {
         [ctx->pso_f32f16 release];
         [ctx->pso_f16f32 release];
         [ctx->pso_axpy release];
+        [ctx->pso_add_bias release];
         [ctx->pso_copy release];
         [ctx->pso_argmax_partial release];
         [ctx->pso_argmax_final release];
@@ -770,22 +825,42 @@ void ch_metal_destroy(ch_metal_ctx *ctx) {
         [ctx->pso_q35_attention_chunk release];
         [ctx->pso_q35_attn_sk_256x4 release];
         [ctx->pso_q35_attn_sk_16x2 release];
+        [ctx->pso_q35_attn_sk_64x4 release];
         [ctx->pso_q35_attn_sk_128x2 release];
+        [ctx->pso_q35_attn_sk_128x3 release];
         [ctx->pso_q35_attn_sk_128x4 release];
         [ctx->pso_q35_attn_sk_f32_16x2 release];
+        [ctx->pso_q35_attn_sk_f32_64x4 release];
         [ctx->pso_q35_attn_sk_f32_128x2 release];
+        [ctx->pso_q35_attn_sk_f32_128x3 release];
         [ctx->pso_q35_attn_sk_f32_128x4 release];
         [ctx->pso_q35_attn_sk_merge_256x4 release];
         [ctx->pso_q35_attn_sk_merge_16x2 release];
+        [ctx->pso_q35_attn_sk_merge_64x4 release];
         [ctx->pso_q35_attn_sk_merge_128x2 release];
+        [ctx->pso_q35_attn_sk_merge_128x3 release];
         [ctx->pso_q35_attn_sk_merge_128x4 release];
         [ctx->pso_q35_attention_gqa_256x4 release];
         [ctx->pso_q35_attention_gqa_16x2 release];
+        [ctx->pso_q35_attention_gqa_64x4 release];
         [ctx->pso_q35_attention_gqa_128x2 release];
+        [ctx->pso_q35_attention_gqa_128x3 release];
         [ctx->pso_q35_attention_gqa_128x4 release];
         [ctx->pso_q35_attention_gqa_f32_16x2 release];
+        [ctx->pso_q35_attention_gqa_f32_64x4 release];
         [ctx->pso_q35_attention_gqa_f32_128x2 release];
+        [ctx->pso_q35_attention_gqa_f32_128x3 release];
         [ctx->pso_q35_attention_gqa_f32_128x4 release];
+        [ctx->pso_q35_attn_sk_q8_0_256x4 release];
+        [ctx->pso_q35_attn_sk_q8_0_64x4 release];
+        [ctx->pso_q35_attn_sk_q8_0_128x2 release];
+        [ctx->pso_q35_attn_sk_q8_0_128x3 release];
+        [ctx->pso_q35_attn_sk_q8_0_128x4 release];
+        [ctx->pso_q35_attention_gqa_q8_0_256x4 release];
+        [ctx->pso_q35_attention_gqa_q8_0_64x4 release];
+        [ctx->pso_q35_attention_gqa_q8_0_128x2 release];
+        [ctx->pso_q35_attention_gqa_q8_0_128x3 release];
+        [ctx->pso_q35_attention_gqa_q8_0_128x4 release];
         [ctx->pso_q35_attention_chunk_f32 release];
         [ctx->pso_q35_kv_store_chunk_f32 release];
         [ctx->pso_f16row_indirect release];
@@ -1137,6 +1212,46 @@ int ch_metal_f32_axpy(ch_metal_ctx *ctx, ch_metal_buffer *a, ch_metal_buffer *y,
                       float alpha, uint32_t n, char *err, size_t err_cap) {
     return ch_dispatch_1d(ctx, ctx->pso_axpy, a, y, alpha, 1, n, 0, 0, err, err_cap,
                           "f32_axpy");
+}
+
+int ch_metal_f32_add_bias(ch_metal_ctx *ctx, ch_metal_buffer *y, ch_metal_buffer *bias,
+                          uint32_t rows, uint32_t cols, char *err, size_t err_cap) {
+    if (ch_check_ctx(ctx, err, err_cap, "f32_add_bias") != CH_METAL_OK) {
+        return CH_METAL_ERR_UNSUPPORTED;
+    }
+    if (rows == 0 || cols == 0) {
+        return ch_fail(err, err_cap, CH_METAL_ERR_BOUNDS, @"f32_add_bias: empty shape");
+    }
+    uint64_t total = (uint64_t)rows * (uint64_t)cols;
+    if (total > UINT32_MAX || total > SIZE_MAX / 4u) {
+        return ch_fail(err, err_cap, CH_METAL_ERR_BOUNDS, @"f32_add_bias: shape overflow");
+    }
+    size_t y_need = (size_t)total * 4u;
+    size_t b_need = (size_t)cols * 4u;
+    if (ch_check_buffer(ctx, y, y_need, err, err_cap, "f32_add_bias.y") != CH_METAL_OK ||
+        ch_check_buffer(ctx, bias, b_need, err, err_cap, "f32_add_bias.bias") != CH_METAL_OK) {
+        return CH_METAL_ERR_BOUNDS;
+    }
+    @autoreleasepool {
+        ch_frame f;
+        id<MTLComputeCommandEncoder> enc = ch_frame_open(ctx, &f);
+        if (enc == nil) {
+            return ch_fail(err, err_cap, CH_METAL_ERR_INTERNAL,
+                           @"f32_add_bias: command encoder unavailable");
+        }
+        [enc setComputePipelineState:ctx->pso_add_bias];
+        [enc setBuffer:y->buffer offset:0 atIndex:0];
+        [enc setBuffer:bias->buffer offset:0 atIndex:1];
+        [enc setBytes:&rows length:sizeof(rows) atIndex:2];
+        [enc setBytes:&cols length:sizeof(cols) atIndex:3];
+        [f.keep addObject:y->buffer];
+        [f.keep addObject:bias->buffer];
+        NSUInteger width = ctx->pso_add_bias.threadExecutionWidth;
+        NSUInteger tg = width > 0 ? width : 32;
+        [enc dispatchThreads:MTLSizeMake((NSUInteger)total, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+        return ch_frame_commit(ctx, &f, err, err_cap, "f32_add_bias");
+    }
 }
 
 int ch_metal_argmax_f32_off(ch_metal_ctx *ctx, ch_metal_buffer *x, uint32_t x_off, uint32_t n,
@@ -3531,8 +3646,14 @@ static id<MTLComputePipelineState> ch_attn_sk_partial_pso(ch_metal_ctx *ctx, uin
         if (head_dim == 256u && group == 4u) {
             return ctx->pso_q35_attn_sk_q8_0_256x4;
         }
+        if (head_dim == 64u && group == 4u) {
+            return ctx->pso_q35_attn_sk_q8_0_64x4;
+        }
         if (head_dim == 128u && group == 2u) {
             return ctx->pso_q35_attn_sk_q8_0_128x2;
+        }
+        if (head_dim == 128u && group == 3u) {
+            return ctx->pso_q35_attn_sk_q8_0_128x3;
         }
         if (head_dim == 128u && group == 4u) {
             return ctx->pso_q35_attn_sk_q8_0_128x4;
@@ -3543,8 +3664,14 @@ static id<MTLComputePipelineState> ch_attn_sk_partial_pso(ch_metal_ctx *ctx, uin
         if (head_dim == 16u && group == 2u) {
             return ctx->pso_q35_attn_sk_f32_16x2;
         }
+        if (head_dim == 64u && group == 4u) {
+            return ctx->pso_q35_attn_sk_f32_64x4;
+        }
         if (head_dim == 128u && group == 2u) {
             return ctx->pso_q35_attn_sk_f32_128x2;
+        }
+        if (head_dim == 128u && group == 3u) {
+            return ctx->pso_q35_attn_sk_f32_128x3;
         }
         if (head_dim == 128u && group == 4u) {
             return ctx->pso_q35_attn_sk_f32_128x4;
@@ -3557,8 +3684,14 @@ static id<MTLComputePipelineState> ch_attn_sk_partial_pso(ch_metal_ctx *ctx, uin
     if (head_dim == 16u && group == 2u) {
         return ctx->pso_q35_attn_sk_16x2;
     }
+    if (head_dim == 64u && group == 4u) {
+        return ctx->pso_q35_attn_sk_64x4;
+    }
     if (head_dim == 128u && group == 2u) {
         return ctx->pso_q35_attn_sk_128x2;
+    }
+    if (head_dim == 128u && group == 3u) {
+        return ctx->pso_q35_attn_sk_128x3;
     }
     if (head_dim == 128u && group == 4u) {
         return ctx->pso_q35_attn_sk_128x4;
@@ -3572,8 +3705,14 @@ static id<MTLComputePipelineState> ch_attention_gqa_pso(ch_metal_ctx *ctx, uint3
         if (head_dim == 256u && group == 4u) {
             return ctx->pso_q35_attention_gqa_q8_0_256x4;
         }
+        if (head_dim == 64u && group == 4u) {
+            return ctx->pso_q35_attention_gqa_q8_0_64x4;
+        }
         if (head_dim == 128u && group == 2u) {
             return ctx->pso_q35_attention_gqa_q8_0_128x2;
+        }
+        if (head_dim == 128u && group == 3u) {
+            return ctx->pso_q35_attention_gqa_q8_0_128x3;
         }
         if (head_dim == 128u && group == 4u) {
             return ctx->pso_q35_attention_gqa_q8_0_128x4;
@@ -3584,8 +3723,14 @@ static id<MTLComputePipelineState> ch_attention_gqa_pso(ch_metal_ctx *ctx, uint3
         if (head_dim == 16u && group == 2u) {
             return ctx->pso_q35_attention_gqa_f32_16x2;
         }
+        if (head_dim == 64u && group == 4u) {
+            return ctx->pso_q35_attention_gqa_f32_64x4;
+        }
         if (head_dim == 128u && group == 2u) {
             return ctx->pso_q35_attention_gqa_f32_128x2;
+        }
+        if (head_dim == 128u && group == 3u) {
+            return ctx->pso_q35_attention_gqa_f32_128x3;
         }
         if (head_dim == 128u && group == 4u) {
             return ctx->pso_q35_attention_gqa_f32_128x4;
@@ -3598,8 +3743,14 @@ static id<MTLComputePipelineState> ch_attention_gqa_pso(ch_metal_ctx *ctx, uint3
     if (head_dim == 16u && group == 2u) {
         return ctx->pso_q35_attention_gqa_16x2;
     }
+    if (head_dim == 64u && group == 4u) {
+        return ctx->pso_q35_attention_gqa_64x4;
+    }
     if (head_dim == 128u && group == 2u) {
         return ctx->pso_q35_attention_gqa_128x2;
+    }
+    if (head_dim == 128u && group == 3u) {
+        return ctx->pso_q35_attention_gqa_128x3;
     }
     if (head_dim == 128u && group == 4u) {
         return ctx->pso_q35_attention_gqa_128x4;
@@ -3622,8 +3773,14 @@ static id<MTLComputePipelineState> ch_attn_sk_merge_pso(ch_metal_ctx *ctx, uint3
     if (head_dim == 16u && group == 2u) {
         return ctx->pso_q35_attn_sk_merge_16x2;
     }
+    if (head_dim == 64u && group == 4u) {
+        return ctx->pso_q35_attn_sk_merge_64x4;
+    }
     if (head_dim == 128u && group == 2u) {
         return ctx->pso_q35_attn_sk_merge_128x2;
+    }
+    if (head_dim == 128u && group == 3u) {
+        return ctx->pso_q35_attn_sk_merge_128x3;
     }
     if (head_dim == 128u && group == 4u) {
         return ctx->pso_q35_attn_sk_merge_128x4;

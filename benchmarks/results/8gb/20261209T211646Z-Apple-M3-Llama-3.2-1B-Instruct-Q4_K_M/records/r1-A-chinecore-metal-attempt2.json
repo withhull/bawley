@@ -1,0 +1,105 @@
+{
+  "schema_version": 5,
+  "run_id": "df88f9b1f693ce763f72e06adfd1ac5575f4f758fb570e2c874b211390e6f997",
+  "started_unix_ms": 1796851044173,
+  "device_id": "ba21df61ac2b1321f1d27c2a8de898bbd6fbafa969f5294b8e890a6a144fbc8e",
+  "artifact_id": "62bfe86ac3480c284c70a3c96cafc04391c02a2005a8a963e5f4fe078f5917b2",
+  "plan_id": "1496841ee1a966b5cac0dcdce9975c4dce172c622d554a08f73b20492bded420",
+  "engine": {
+    "engine": "chinecore",
+    "certified": false,
+    "backend_abi_version": 1,
+    "worker_protocol_version": 11,
+    "kernels": [
+      "E01:llama+q4_k:metal:f16op"
+    ],
+    "build_id": "chine 0.2.0 (release)"
+  },
+  "workload": {
+    "suite": "standard-v1",
+    "input_tokens": 512,
+    "output_tokens": 256,
+    "repetitions": 3,
+    "prompt_set": "frozen-synthetic-ids"
+  },
+  "cache_state": "cache-uncontrolled",
+  "samples": [
+    {
+      "prompt_id": "std-512-256-r0",
+      "ttft_ms": 1289.024083,
+      "committed_tokens": 255,
+      "generated_tokens": 256,
+      "visible_chunks": 255,
+      "total_ms": 3927.1375,
+      "gap_p95_ms": 11.157833,
+      "gap_max_ms": 13.214333,
+      "footprint_peak_bytes": 1119471008,
+      "logical_read_bytes": 0,
+      "throughput_decode_tps": 96.31821122006264,
+      "worker_total_ms": 3189.427958,
+      "worker_prefill_ms": 541.920375,
+      "worker_decode_ms": 2647.474416,
+      "kernel_impl": "metal",
+      "notes": []
+    },
+    {
+      "prompt_id": "std-512-256-r1",
+      "ttft_ms": 435.469208,
+      "committed_tokens": 256,
+      "generated_tokens": 256,
+      "visible_chunks": 256,
+      "total_ms": 3131.470208,
+      "gap_p95_ms": 11.447707999999999,
+      "gap_max_ms": 13.465084000000001,
+      "footprint_peak_bytes": 1119978912,
+      "logical_read_bytes": 0,
+      "throughput_decode_tps": 94.59743389621744,
+      "worker_total_ms": 3127.156417,
+      "worker_prefill_ms": 431.48975,
+      "worker_decode_ms": 2695.633375,
+      "kernel_impl": "metal",
+      "notes": []
+    },
+    {
+      "prompt_id": "std-512-256-r2",
+      "ttft_ms": 432.293167,
+      "committed_tokens": 255,
+      "generated_tokens": 256,
+      "visible_chunks": 255,
+      "total_ms": 3151.4,
+      "gap_p95_ms": 11.917459000000001,
+      "gap_max_ms": 24.467375,
+      "footprint_peak_bytes": 1120372152,
+      "logical_read_bytes": 0,
+      "throughput_decode_tps": 93.80104169889775,
+      "worker_total_ms": 3149.451041,
+      "worker_prefill_ms": 430.889916,
+      "worker_decode_ms": 2718.519916,
+      "kernel_impl": "metal",
+      "notes": []
+    }
+  ],
+  "summary": {
+    "ttft_median_ms": 435.469208,
+    "ttft_p95_ms": 1289.024083,
+    "throughput_median_tps": 81.23373738655835,
+    "throughput_decode_median_tps": 94.59743389621744,
+    "gap_p95_ms": 11.917459000000001,
+    "completion_rate": 1.0,
+    "footprint_peak_bytes": 1120372152
+  },
+  "performance_class": "interactive",
+  "confidence": "estimated",
+  "slow_mode_accepted": false,
+  "prefill_batch_effective": 256,
+  "caveats": [
+    "suite standard-v1 frozen: frozen workload definition; prompts are synthetic token-id sets derived deterministically from prompt ids, so no private user prompts are collected; standard measurement shape: 512 input / 256 output tokens with exact recorded prompt ids and cache conditions; cache labels are explicit: cold-declared, warm, prefix-hit, or cache-uncontrolled; a first run is not automatically a cold-storage run; reference inputs are compared only through the four-way identity in PRD section 20.1 (R0/R1/T0/T1); draft tokens are never reported as final throughput",
+    "all throughput figures count model tokens from the worker's Done frame: throughput_median_tps is end-to-end (generated tokens / total request time, including TTFT) and throughput_decode_median_tps is (generated - 1) over the worker's first-to-last sampled-token span; ttft_ms, visible_chunks, and the gap percentiles describe the visible stream (user experience), not token production",
+    "experimental backend chinecore: uncertified kernels; real weights executed, performance and quality unmeasured",
+    "logical read traffic is measured weight bytes read via positioned reads; not physical SSD counters",
+    "footprint sampled from proc_pid_rusage at ~50ms cadence",
+    "cold-start and warm-cache are separate labels; this run's cache state is declared explicitly",
+    "cache state was not controlled or established; treated as uncontrolled",
+    "ChineCore prefix cache disabled: every repetition prefills its full prompt (no cross-request reuse), comparable with engines that do not cache"
+  ]
+}
