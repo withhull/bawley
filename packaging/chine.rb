@@ -6,7 +6,7 @@
 # For tagged releases, update `url`, `version`, and `sha256` from the output of
 # `scripts/package-macos.sh` after publishing the GitHub release tarball.
 class Chine < Formula
-  desc "Mac-native, high-performance local LLM inference framework for Apple Silicon"
+  desc "Local LLM inference engine and server for Apple Silicon Macs"
   homepage "https://github.com/withhull/chine"
   version "0.2.0"
   license "Apache-2.0"

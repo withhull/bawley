@@ -37,7 +37,7 @@ pub fn install_sigint_handler() {
 #[command(
     name = "chine",
     version,
-    about = "Big models. Small footprint. High-performance local inference for Apple Silicon Macs (uncertified engineering build).",
+    about = "Local LLM inference engine and server for Apple Silicon Macs (engineering build).",
     propagate_version = true
 )]
 struct Cli {

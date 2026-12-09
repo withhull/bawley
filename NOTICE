@@ -1,0 +1,10 @@
+Chine
+Copyright 2026 Withhull
+
+This product includes software developed by Withhull
+(https://github.com/withhull/chine).
+
+Chine optionally loads llama.cpp at runtime via a separate shim for
+reference verification and benchmarking; llama.cpp is neither vendored
+nor distributed in this repository. Model weights imported or pulled by
+users are governed by their own respective licenses.

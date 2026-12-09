@@ -16,11 +16,11 @@ members = [
 version = "0.2.0"
 edition = "2021"
 rust-version = "1.96"
-# Provisional: open-source core is recommended by the PRD (S17); final licensing
-# decision (ADR) is still pending. Do not publish artifacts before clearance.
 license = "Apache-2.0"
-repository = "https://example.invalid/chine"
-description = "Chine: local-first model inference framework for Apple Silicon Macs"
+repository = "https://github.com/withhull/chine"
+homepage = "https://github.com/withhull/chine"
+readme = "README.md"
+description = "Local LLM inference engine and server for Apple Silicon Macs"
 
 [workspace.dependencies]
 chine-manifest = { path = "crates/manifest", version = "0.2.0" }
