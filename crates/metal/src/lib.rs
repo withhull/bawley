@@ -431,6 +431,16 @@ mod imp {
             err: *mut c_char,
             err_cap: usize,
         ) -> c_int;
+        pub fn ch_metal_swiglu_clamp_mul_f32(
+            ctx: *mut TmMetalCtx,
+            gate: *mut TmMetalBuffer,
+            up: *mut TmMetalBuffer,
+            out: *mut TmMetalBuffer,
+            n: u32,
+            limit: f32,
+            err: *mut c_char,
+            err_cap: usize,
+        ) -> c_int;
         pub fn ch_metal_f32_softcap(
             ctx: *mut TmMetalCtx,
             x: *mut TmMetalBuffer,
@@ -4838,6 +4848,39 @@ impl MetalContext {
                     n,
                     beta,
                     linear_beta,
+                    err.as_mut_ptr(),
+                    ERR_CAP,
+                )
+            };
+            (code, err)
+        })
+    }
+
+    /// Clamped SwiGLU gated activation (`glm5-next` / `deepseek4` / `deepseek41`):
+    /// `g = min(gate[i], limit); u = clamp(up[i], -limit, limit); out[i] = silu(g) * u`.
+    pub fn swiglu_clamp_mul(
+        &self,
+        gate: &MetalBuffer,
+        up: &MetalBuffer,
+        out: &MetalBuffer,
+        n: u32,
+        limit: f32,
+    ) -> Result<()> {
+        for (buffer, name) in [(gate, "gate"), (up, "up"), (out, "out")] {
+            self.check_owned(buffer, name)?;
+        }
+        let (gc, uc, oc) = (gate.raw, up.raw, out.raw);
+        self.operate("swiglu_clamp_mul", move |ctx| {
+            let mut err = [0 as c_char; ERR_CAP];
+            // SAFETY: raw handles were validated against this context.
+            let code = unsafe {
+                imp::ch_metal_swiglu_clamp_mul_f32(
+                    ctx,
+                    gc,
+                    uc,
+                    oc,
+                    n,
+                    limit,
                     err.as_mut_ptr(),
                     ERR_CAP,
                 )

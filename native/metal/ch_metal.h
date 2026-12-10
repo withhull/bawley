@@ -338,6 +338,12 @@ int ch_metal_situ_mul_f32(ch_metal_ctx *ctx, ch_metal_buffer *gate, ch_metal_buf
                           ch_metal_buffer *out, uint32_t n, float beta, float linear_beta,
                           char *err, size_t err_cap);
 
+/* Clamped SwiGLU gated activation (glm5-next / deepseek4 / deepseek41):
+ * g = min(gate[i], limit); u = clamp(up[i], -limit, limit); out[i] = (g / (1 + exp(-g))) * u. */
+int ch_metal_swiglu_clamp_mul_f32(ch_metal_ctx *ctx, ch_metal_buffer *gate, ch_metal_buffer *up,
+                                  ch_metal_buffer *out, uint32_t n, float limit,
+                                  char *err, size_t err_cap);
+
 /* Logit softcapping: x[i] = cap * tanh(x[i] / cap) in place. */
 int ch_metal_f32_softcap(ch_metal_ctx *ctx, ch_metal_buffer *x, uint32_t n, float cap, char *err,
                          size_t err_cap);

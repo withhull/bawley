@@ -136,6 +136,7 @@ struct ch_metal_ctx {
     id<MTLComputePipelineState> pso_gelu_tanh_mul;
     id<MTLComputePipelineState> pso_swiglu_oai_mul;
     id<MTLComputePipelineState> pso_situ_mul;
+    id<MTLComputePipelineState> pso_swiglu_clamp_mul;
     id<MTLComputePipelineState> pso_f32_softcap;
     id<MTLComputePipelineState> pso_attn_sinks_f16_chunk;
     id<MTLComputePipelineState> pso_attn_sinks_f32_chunk;
@@ -634,6 +635,7 @@ ch_metal_ctx *ch_metal_create(const char *msl_source, char *err, size_t err_cap)
         ctx->pso_gelu_tanh_mul = ch_pipeline(ctx, @"ch_gelu_tanh_mul_f32", &error);
         ctx->pso_swiglu_oai_mul = ch_pipeline(ctx, @"ch_swiglu_oai_mul_f32", &error);
         ctx->pso_situ_mul = ch_pipeline(ctx, @"ch_situ_mul_f32", &error);
+        ctx->pso_swiglu_clamp_mul = ch_pipeline(ctx, @"ch_swiglu_clamp_mul_f32", &error);
         ctx->pso_f32_softcap = ch_pipeline(ctx, @"ch_softcap_f32", &error);
         ctx->pso_attn_sinks_f16_chunk = ch_pipeline(ctx, @"ch_attention_sinks_f16_chunk", &error);
         ctx->pso_attn_sinks_f32_chunk = ch_pipeline(ctx, @"ch_attention_sinks_f32_chunk", &error);
@@ -726,7 +728,7 @@ ch_metal_ctx *ch_metal_create(const char *msl_source, char *err, size_t err_cap)
             ctx->pso_f32f16 == nil || ctx->pso_q8gemv == nil || ctx->pso_q4gemv == nil || ctx->pso_q4gemv_one == nil || ctx->pso_q41gemv == nil || ctx->pso_f16gemv == nil || ctx->pso_f32gemv == nil || ctx->pso_f32gemm == nil || ctx->pso_f32gemm_mma == nil || ctx->pso_f32gemm_mma_f16op == nil ||
             ctx->pso_q8row == nil || ctx->pso_q4row == nil || ctx->pso_q41row == nil || ctx->pso_rmsnorm == nil || ctx->pso_norm_add == nil ||
             ctx->pso_qk_norm == nil || ctx->pso_silu == nil || ctx->pso_swiglu_oai_mul == nil ||
-            ctx->pso_situ_mul == nil ||
+            ctx->pso_situ_mul == nil || ctx->pso_swiglu_clamp_mul == nil ||
             ctx->pso_f32_softcap == nil || ctx->pso_attn_sinks_f16_chunk == nil ||
             ctx->pso_attn_sinks_f32_chunk == nil || ctx->pso_attn_sinks_q8_0_chunk == nil ||
             ctx->pso_f16row == nil || ctx->pso_q8gemm == nil || ctx->pso_q4gemm == nil || ctx->pso_q41gemm == nil || ctx->pso_q8gemm_mma == nil || ctx->pso_q4gemm_mma == nil || ctx->pso_q41gemm_mma == nil ||
@@ -816,6 +818,7 @@ void ch_metal_destroy(ch_metal_ctx *ctx) {
         [ctx->pso_silu release];
         [ctx->pso_swiglu_oai_mul release];
         [ctx->pso_situ_mul release];
+        [ctx->pso_swiglu_clamp_mul release];
         [ctx->pso_f32_softcap release];
         [ctx->pso_attn_sinks_f16_chunk release];
         [ctx->pso_attn_sinks_f32_chunk release];
@@ -2031,6 +2034,44 @@ int ch_metal_situ_mul_f32(ch_metal_ctx *ctx, ch_metal_buffer *gate, ch_metal_buf
         [enc dispatchThreads:MTLSizeMake((NSUInteger)n, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
         return ch_frame_commit(ctx, &f, err, err_cap, "situ_mul");
+    }
+}
+
+int ch_metal_swiglu_clamp_mul_f32(ch_metal_ctx *ctx, ch_metal_buffer *gate, ch_metal_buffer *up,
+                                  ch_metal_buffer *out, uint32_t n, float limit,
+                                  char *err, size_t err_cap) {
+    if (ch_check_ctx(ctx, err, err_cap, "swiglu_clamp_mul") != CH_METAL_OK) {
+        return CH_METAL_ERR_UNSUPPORTED;
+    }
+    if (n == 0 || limit <= 0.0f) {
+        return ch_fail(err, err_cap, CH_METAL_ERR_BOUNDS, @"swiglu_clamp_mul: invalid n or limit");
+    }
+    size_t need = (size_t)n * 4u;
+    if (ch_check_buffer(ctx, gate, need, err, err_cap, "swiglu_clamp_mul.gate") != CH_METAL_OK ||
+        ch_check_buffer(ctx, up, need, err, err_cap, "swiglu_clamp_mul.up") != CH_METAL_OK ||
+        ch_check_buffer(ctx, out, need, err, err_cap, "swiglu_clamp_mul.out") != CH_METAL_OK) {
+        return CH_METAL_ERR_BOUNDS;
+    }
+    @autoreleasepool {
+        ch_frame f;
+        id<MTLComputeCommandEncoder> enc = ch_frame_open(ctx, &f);
+        if (enc == nil) {
+            return ch_fail(err, err_cap, CH_METAL_ERR_INTERNAL, @"swiglu_clamp_mul: no encoder");
+        }
+        [enc setComputePipelineState:ctx->pso_swiglu_clamp_mul];
+        [enc setBuffer:gate->buffer offset:0 atIndex:0];
+        [enc setBuffer:up->buffer offset:0 atIndex:1];
+        [enc setBuffer:out->buffer offset:0 atIndex:2];
+        [f.keep addObject:gate->buffer];
+        [f.keep addObject:up->buffer];
+        [f.keep addObject:out->buffer];
+        [enc setBytes:&n length:sizeof(n) atIndex:3];
+        [enc setBytes:&limit length:sizeof(limit) atIndex:4];
+        NSUInteger width = ctx->pso_swiglu_clamp_mul.threadExecutionWidth;
+        NSUInteger tg = width > 0 ? width * 8 : 256;
+        [enc dispatchThreads:MTLSizeMake((NSUInteger)n, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+        return ch_frame_commit(ctx, &f, err, err_cap, "swiglu_clamp_mul");
     }
 }
 

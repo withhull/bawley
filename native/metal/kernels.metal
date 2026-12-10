@@ -633,6 +633,24 @@ kernel void ch_situ_mul_f32(device const float *gate [[buffer(0)]],
     out[gid] = act * u_act;
 }
 
+/* Clamped SwiGLU gated activation (glm5-next / deepseek4 / deepseek41;
+ * matches ggml_compute_forward_swiglu_clamp_f32):
+ * g = min(gate[i], limit); u = clamp(up[i], -limit, limit);
+ * out[i] = (g / (1 + exp(-g))) * u. */
+kernel void ch_swiglu_clamp_mul_f32(device const float *gate [[buffer(0)]],
+                                    device const float *up [[buffer(1)]],
+                                    device float *out [[buffer(2)]],
+                                    constant uint &n [[buffer(3)]],
+                                    constant float &limit [[buffer(4)]],
+                                    uint gid [[thread_position_in_grid]]) {
+    if (gid >= n) {
+        return;
+    }
+    const float g = min(gate[gid], limit);
+    const float u = clamp(up[gid], -limit, limit);
+    out[gid] = (g / (1.0f + exp(-g))) * u;
+}
+
 /* Logit softcapping (gemma4 / inkling2): x[i] = cap * tanh(x[i] / cap). */
 kernel void ch_softcap_f32(device float *x [[buffer(0)]],
                            constant uint &n [[buffer(1)]],

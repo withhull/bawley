@@ -69,6 +69,43 @@ pub struct HyperConnSpec {
     pub low_rank: usize,
 }
 
+/// Sinkhorn-normalized manifold Hyper-Connections (`glm5-next`, `deepseek4`,
+/// `deepseek41`): collapses `hc_count` (`4`) streams into one hidden vector via
+/// `pre = sigmoid(mixes[0..4] * scale[0] + base[0..4]) + hc_eps`, projects
+/// `post = 2 * sigmoid(mixes[4..8] * scale[1] + base[4..8])`, normalizes the
+/// `4x4` stream mixing matrix `comb` with row softmax + `sinkhorn_iters`
+/// Sinkhorn column/row normalizations, and scatters the block output back into
+/// `res_hc`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SinkhornHcSpec {
+    /// `[hc_count * hidden, (2 + hc_count) * hc_count]` (`hc_{attn,ffn}_fn.weight`)
+    pub fn_proj: Tensor,
+    /// `[(2 + hc_count) * hc_count]` (`hc_{attn,ffn}_base.weight`)
+    pub base: Tensor,
+    /// `[3]` (`hc_{attn,ffn}_scale.weight`)
+    pub scale: Tensor,
+    pub hc_count: usize,
+    pub sinkhorn_iters: usize,
+    pub hc_eps: f32,
+}
+
+/// Hyper-connection mixer variant for a layer's attention or FFN sub-block.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HcBlockSpec {
+    Qwen4(HyperConnSpec),
+    Sinkhorn(SinkhornHcSpec),
+}
+
+/// Final hyper-connection stream collapse before `final_norm` / `head`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HcHeadSpec {
+    /// Qwen4exp low-rank gated head mixer (replaces `output_norm`).
+    Qwen4(HyperConnSpec),
+    /// Arithmetic mean across all `hc_count` streams (`glm5-next` `build_hc_mean`),
+    /// followed by `final_norm` (`output_norm`).
+    Mean,
+}
+
 /// Off-GPU Per-Layer N-Gram Embedding (PLE / Engram) module (`qwen4exp`):
 /// gathers `ple_n_heads` rows per token from `per_layer_token_embd.weight`
 /// via exact XOR-multiply n-gram hashing without uploading the table to VRAM,
@@ -246,9 +283,29 @@ pub enum DsaIndexerSpec {
         /// LayerNorm epsilon for `k_norm` (`1e-6`).
         norm_eps: f32,
     },
-    /// Shared indexer layer (`glm-dsa`): reuses `prev_top_k` from the last
-    /// full-indexer layer in the same forward pass.
+    /// Shared indexer layer (`glm-dsa`, `glm5-next`): reuses `prev_top_k` from
+    /// the last full-indexer layer in the same forward pass.
     Shared { top_k: usize },
+    /// K-Pool compressed DSA Lightning Indexer (`glm5-next`): caches per-token
+    /// LayerNormed `k` + `kpool_gate` scores, pools every `kpool` tokens via
+    /// per-channel softmax(`gate + ape`), scores completed pools with
+    /// `sum_h (weights[h] / sqrt(n_head * head_dim)) * relu(dot(iq[h], pooled_k[p]))`,
+    /// selects top `top_k / kpool` pools, and optionally appends the incomplete tail.
+    KPoolFull {
+        q_b: Tensor,
+        k: Tensor,
+        k_norm_weight: Tensor,
+        k_norm_bias: Tensor,
+        proj: Tensor,
+        kpool_gate: Tensor,
+        kpool_ape: Tensor,
+        n_head: usize,
+        head_dim: usize,
+        top_k: usize,
+        kpool: usize,
+        select_tail: bool,
+        norm_eps: f32,
+    },
 }
 
 /// Absorbed Multi-head Latent Attention (MLA, `deepseek2.cpp` / `deepseek32.cpp`
@@ -279,6 +336,34 @@ pub struct MlaSpec {
     pub kq_scale: f32,
     /// Optional DSA Lightning Indexer (`deepseek32`, `glm-dsa`).
     pub dsa: Option<DsaIndexerSpec>,
+}
+
+/// Cross-pass AttnRes control gates for a looped core layer (`inkling2-loop.cpp`):
+/// on `pass > 0`, mixes 4 messages (`Q=0, K=1, V=2, FFN=3`) from the previous
+/// pass's AttnRes bank and blends each input via low-rank tanh gain/forget gates:
+/// `(1 - forget) * cur + gain * message`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Inkling2LoopCtrlSpec {
+    pub gate_rank: usize,
+    /// `[hidden, 4]` (`blk.{ip}.loop_msg_query.weight`)
+    pub msg_query: Tensor,
+    /// `[2 * hidden, gate_rank]` for `[Q, K, V, FFN]`
+    pub ctrl_down: [Tensor; 4],
+    /// `[gate_rank, hidden]` for `[Q, K, V, FFN]`
+    pub ctrl_gain: [Tensor; 4],
+    /// `[gate_rank, hidden]` for `[Q, K, V, FFN]`
+    pub ctrl_forget: [Tensor; 4],
+}
+
+/// Looped core schedule for `inkling2_loop`: executes physical layers
+/// `0..core_start`, repeats `core_start..core_end` for `n_passes` passes
+/// (sharing physical weights with distinct per-pass KV/shortconv state and
+/// cross-pass control messages on `pass > 0`), then executes `core_end..n_phys`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Inkling2LoopSpec {
+    pub core_start: usize,
+    pub core_end: usize,
+    pub n_passes: usize,
 }
 
 /// Inkling 2 (`inkling2.cpp`) RoPE-free relative-position attention with
@@ -324,6 +409,40 @@ pub struct Inkling2AttnSpec {
     /// `true` when `l % attn_res_block_size == 0` (pushes `inpSA` to AttnRes
     /// `blocks` and starts a new residual stream from `attn_out`).
     pub starts_new_res_block: bool,
+    /// Number of KV/shortconv pass slots owned by this physical layer (`1` for
+    /// non-looped or prelude/postlude layers, `n_passes` for looped core layers).
+    pub loop_passes: usize,
+    /// Optional cross-pass control gates for looped core layers (`inkling2_loop`).
+    pub loop_ctrl: Option<Inkling2LoopCtrlSpec>,
+}
+
+/// Kimi Delta Attention (KDA, `glm5-next.cpp`): separate Q/K/V causal conv1d +
+/// SiLU, per-head L2 norm (`1e-6`), vector-valued low-rank decay gate `g1`
+/// (`softplus(g_lin) * ssm_a` or bounded `lb * sigmoid(-(g_lin * ssm_a))`),
+/// scalar `beta = sigmoid(ssm_beta @ x)`, delta-rule state recurrence
+/// `M[j, i] *= exp(g1[i])`, low-rank sigmoid output gate `g2`, RMSNorm `ssm_norm`,
+/// and output projection `wo`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KdaSpec {
+    pub q: Tensor,
+    pub k: Tensor,
+    pub v: Tensor,
+    pub o: Tensor,
+    pub q_conv: Tensor,
+    pub k_conv: Tensor,
+    pub v_conv: Tensor,
+    pub f_a: Tensor,
+    pub f_b: Tensor,
+    pub dt_b: Tensor,
+    pub ssm_a: Tensor,
+    pub beta: Tensor,
+    pub g_a: Tensor,
+    pub g_b: Tensor,
+    pub o_norm: Tensor,
+    pub heads: usize,
+    pub head_dim: usize,
+    pub conv_kernel: usize,
+    pub gate_lower_bound: Option<f32>,
 }
 
 /// The token mixer of a layer.
@@ -334,6 +453,7 @@ pub enum MixerSpec {
     GatedDeltaNet(GatedDeltaNetSpec),
     Mla(MlaSpec),
     Inkling2(Inkling2AttnSpec),
+    Kda(KdaSpec),
 }
 
 /// Optional shared expert accompanying a routed MoE block (e.g. Qwen3.5-MoE, Gemma 4 26B-A4B).
@@ -380,6 +500,7 @@ pub enum MoeActivation {
     GeluTanh,
     SwiGluOai { alpha: f32, limit: f32 },
     Situ { beta: f32, linear_beta: f32 },
+    SwiGluClamp { limit: f32 },
 }
 
 /// Gate+up projection layout for dense gated FFNs.
@@ -428,6 +549,14 @@ pub enum FfnSpec {
         alpha: f32,
         limit: f32,
     },
+    /// `down(swiglu_clamp(gate x, up x, limit))` (`glm5-next` / `deepseek4` / `deepseek41`).
+    SwiGluClamp {
+        gate: Tensor,
+        up: Tensor,
+        down: Tensor,
+        width: usize,
+        limit: f32,
+    },
     /// Sparse Mixture-of-Experts SwiGLU (ADR-014 item 6): exact softmax or
     /// sigmoid gating over all `expert_count` router logits, optional
     /// selection bias (`exp_probs_b`, applied only to top-K selection while
@@ -473,6 +602,7 @@ pub enum GluActivation {
     Silu,
     GeluTanh,
     SwiGluOai { alpha: f32, limit: f32 },
+    SwiGluClamp { limit: f32 },
 }
 
 impl FfnSpec {
@@ -483,7 +613,8 @@ impl FfnSpec {
             Self::SwiGlu { width, .. }
             | Self::SwiGluMerged { width, .. }
             | Self::GeGlu { width, .. }
-            | Self::SwiGluOai { width, .. } => *width,
+            | Self::SwiGluOai { width, .. }
+            | Self::SwiGluClamp { width, .. } => *width,
             Self::Moe { .. } => 0,
         }
     }
@@ -548,6 +679,21 @@ impl FfnSpec {
                     limit: *limit,
                 },
             )),
+            Self::SwiGluClamp {
+                gate,
+                up,
+                down,
+                width,
+                limit,
+            } => Some((
+                DenseGateUpSpec::Split {
+                    gate: *gate,
+                    up: *up,
+                },
+                *down,
+                *width,
+                GluActivation::SwiGluClamp { limit: *limit },
+            )),
             Self::Moe { .. } => None,
         }
     }
@@ -560,12 +706,12 @@ impl FfnSpec {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LayerSpec {
     pub pre_norm: Option<Tensor>,
-    pub hc_attn: Option<HyperConnSpec>,
+    pub hc_attn: Option<HcBlockSpec>,
     pub mixer: MixerSpec,
     /// RMS norm on the mixer output before its residual add.
     pub mixer_out_norm: Option<Tensor>,
     pub post_norm: Option<Tensor>,
-    pub hc_ffn: Option<HyperConnSpec>,
+    pub hc_ffn: Option<HcBlockSpec>,
     pub ffn: FfnSpec,
     /// RMS norm on the FFN output before its residual add.
     pub ffn_out_norm: Option<Tensor>,
@@ -614,10 +760,12 @@ pub struct ModelGraph {
     pub layers: Vec<LayerSpec>,
     /// Optional AttnRes final mixing query (`inkling2` `output_res_query.weight`).
     pub output_res_query: Option<Tensor>,
+    /// Optional looped-core execution schedule (`inkling2_loop`).
+    pub inkling2_loop: Option<Inkling2LoopSpec>,
     /// Final RMSNorm before `head` (`None` when `hc_head` replaces it).
     pub final_norm: Option<Tensor>,
-    /// Final hyper-connection mixer before `head` (`qwen4exp` has no `output_norm`).
-    pub hc_head: Option<HyperConnSpec>,
+    /// Final hyper-connection mixer before `final_norm` / `head`.
+    pub hc_head: Option<HcHeadSpec>,
     /// Optional off-GPU Per-Layer N-Gram Embedding table (`qwen4exp`).
     pub ple: Option<PleSpec>,
     /// Optional Gemma 4 global Per-Layer Embedding projection (`gemma4`).

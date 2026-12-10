@@ -2,9 +2,10 @@
 //! adapter only describes; it never executes.
 
 use super::graph::{
-    AttentionSpec, FfnSpec, GatedDeltaNetSpec, GluActivation, HyperConnDownSpec, HyperConnSpec,
-    LayerSpec, MixerSpec, ModelGraph, MoeActivation, MoeGateUpSpec, MoeGating, MtpSpec, PleSpec,
-    QsaIndexerSpec, SharedExpertSpec, Tensor,
+    AttentionSpec, FfnSpec, GatedDeltaNetSpec, GluActivation, HcBlockSpec, HcHeadSpec,
+    HyperConnDownSpec, HyperConnSpec, LayerSpec, MixerSpec, ModelGraph, MoeActivation,
+    MoeGateUpSpec, MoeGating, MtpSpec, PleSpec, QsaIndexerSpec, SharedExpertSpec, SinkhornHcSpec,
+    Tensor,
 };
 use crate::model::{Qwen3Config, TensorNames};
 use crate::qwen35::{Qwen35AttentionTensors, Qwen35Config, Qwen35Layout};
@@ -136,6 +137,7 @@ fn qwen35_graph(
         hc_count: 1,
         layers,
         output_res_query: None,
+        inkling2_loop: None,
         final_norm: Some(t(&layout.output_norm)),
         hc_head: None,
         ple: None,
@@ -237,6 +239,7 @@ pub fn qwen3(cfg: &Qwen3Config, names: &TensorNames, insp: &GgufInspection) -> R
         hc_count: 1,
         layers,
         output_res_query: None,
+        inkling2_loop: None,
         final_norm: Some(index(&names.output_norm)?),
         hc_head: None,
         ple: None,
@@ -399,6 +402,7 @@ pub fn gemma3(insp: &GgufInspection) -> Result<ModelGraph> {
         hc_count: 1,
         layers,
         output_res_query: None,
+        inkling2_loop: None,
         final_norm: Some(index("output_norm.weight")?),
         hc_head: None,
         ple: None,
@@ -748,6 +752,7 @@ pub fn gemma4(insp: &GgufInspection) -> Result<ModelGraph> {
         hc_count: 1,
         layers,
         output_res_query: None,
+        inkling2_loop: None,
         final_norm: Some(final_norm),
         hc_head: None,
         ple: None,
@@ -914,6 +919,7 @@ pub fn llama(insp: &GgufInspection) -> Result<ModelGraph> {
         hc_count: 1,
         layers,
         output_res_query: None,
+        inkling2_loop: None,
         final_norm: Some(index("output_norm.weight")?),
         hc_head: None,
         ple: None,
@@ -1080,6 +1086,7 @@ pub fn qwen2(insp: &GgufInspection) -> Result<ModelGraph> {
         hc_count: 1,
         layers,
         output_res_query: None,
+        inkling2_loop: None,
         final_norm: Some(index("output_norm.weight")?),
         hc_head: None,
         ple: None,
@@ -1297,6 +1304,7 @@ pub fn qwen3moe(insp: &GgufInspection) -> Result<ModelGraph> {
         hc_count: 1,
         layers,
         output_res_query: None,
+        inkling2_loop: None,
         final_norm: Some(index("output_norm.weight")?),
         hc_head: None,
         ple: None,
@@ -1653,6 +1661,7 @@ pub fn qwen35moe(insp: &GgufInspection) -> Result<ModelGraph> {
         hc_count: 1,
         layers,
         output_res_query: None,
+        inkling2_loop: None,
         final_norm: Some(output_norm),
         hc_head: None,
         ple: None,
@@ -1967,7 +1976,7 @@ pub fn qwen4exp(insp: &GgufInspection) -> Result<ModelGraph> {
         None
     };
 
-    let build_hc = |l: usize, kind: &str| -> Result<HyperConnSpec> {
+    let build_hc = |l: usize, kind: &str| -> Result<HcBlockSpec> {
         let p = |s: &str| format!("blk.{l}.hc_{kind}_{s}.weight");
         let down = if let Some(merged) = find(&p("down_inject")) {
             HyperConnDownSpec::Merged(merged)
@@ -1977,13 +1986,13 @@ pub fn qwen4exp(insp: &GgufInspection) -> Result<ModelGraph> {
                 inject: Some(index(&p("inject"))?),
             }
         };
-        Ok(HyperConnSpec {
+        Ok(HcBlockSpec::Qwen4(HyperConnSpec {
             norm: index(&p("norm"))?,
             down,
             up: index(&p("up"))?,
             hc_count,
             low_rank: hc_low_rank,
-        })
+        }))
     };
 
     let mut layers = Vec::with_capacity(layers_n);
@@ -2161,8 +2170,9 @@ pub fn qwen4exp(insp: &GgufInspection) -> Result<ModelGraph> {
         hc_count,
         layers,
         output_res_query: None,
+        inkling2_loop: None,
         final_norm: None,
-        hc_head: Some(hc_head),
+        hc_head: Some(HcHeadSpec::Qwen4(hc_head)),
         ple,
         gemma4_ple: None,
         head,
@@ -2373,6 +2383,7 @@ pub fn qwen2moe(insp: &GgufInspection) -> Result<ModelGraph> {
         hc_count: 1,
         layers,
         output_res_query: None,
+        inkling2_loop: None,
         final_norm: Some(final_norm),
         hc_head: None,
         ple: None,
@@ -2598,6 +2609,7 @@ pub fn deepseek(insp: &GgufInspection) -> Result<ModelGraph> {
         hc_count: 1,
         layers,
         output_res_query: None,
+        inkling2_loop: None,
         final_norm: Some(final_norm),
         hc_head: None,
         ple: None,
@@ -2752,6 +2764,7 @@ pub fn glm4(insp: &GgufInspection) -> Result<ModelGraph> {
         hc_count: 1,
         layers,
         output_res_query: None,
+        inkling2_loop: None,
         final_norm: Some(final_norm),
         hc_head: None,
         ple: None,
@@ -3002,6 +3015,7 @@ pub fn glm4moe(insp: &GgufInspection) -> Result<ModelGraph> {
         hc_count: 1,
         layers,
         output_res_query: None,
+        inkling2_loop: None,
         final_norm: Some(final_norm),
         hc_head: None,
         ple: None,
@@ -3227,6 +3241,7 @@ pub fn gpt_oss(insp: &GgufInspection) -> Result<ModelGraph> {
         hc_count: 1,
         layers,
         output_res_query: None,
+        inkling2_loop: None,
         final_norm: Some(final_norm),
         hc_head: None,
         ple: None,
@@ -3425,6 +3440,7 @@ pub fn minimax_m2(insp: &GgufInspection) -> Result<ModelGraph> {
         hc_count: 1,
         layers,
         output_res_query: None,
+        inkling2_loop: None,
         final_norm: Some(final_norm),
         hc_head: None,
         ple: None,
@@ -3737,6 +3753,7 @@ pub fn minimax_m3(insp: &GgufInspection) -> Result<ModelGraph> {
         hc_count: 1,
         layers,
         output_res_query: None,
+        inkling2_loop: None,
         final_norm: Some(final_norm),
         hc_head: None,
         ple: None,
@@ -4127,6 +4144,7 @@ fn build_mla_graph(insp: &GgufInspection, arch: &str, dsa_mode: MlaDsaMode) -> R
         hc_count: 1,
         layers,
         output_res_query: None,
+        inkling2_loop: None,
         final_norm: Some(final_norm),
         hc_head: None,
         ple: None,
@@ -4176,26 +4194,43 @@ pub fn glm_dsa(insp: &GgufInspection) -> Result<ModelGraph> {
 /// sigmoid SiTU MoE (`expert_weights_norm_eps = 1e-20`), final logit softcap,
 /// and padded vocabulary slicing (`vocab_size_unpadded`).
 pub fn inkling2(insp: &GgufInspection) -> Result<ModelGraph> {
+    build_inkling2_graph(insp, "inkling2", false)
+}
+
+/// Looped Inkling 2 (`general.architecture = "inkling2_loop"`): derived
+/// verbatim from `llama.cpp b13122` (`src/models/inkling2-loop.cpp`). Shares
+/// physical core weights across `n_passes` passes over `[core_start, core_end)`
+/// with distinct per-pass KV/shortconv state, cross-pass AttnRes bank mixing,
+/// and low-rank tanh gain/forget control gates on Q/K/V/FFN.
+pub fn inkling2_loop(insp: &GgufInspection) -> Result<ModelGraph> {
+    build_inkling2_graph(insp, "inkling2_loop", true)
+}
+
+fn build_inkling2_graph(insp: &GgufInspection, arch: &str, looped: bool) -> Result<ModelGraph> {
     let refuse = |what: String| {
         BawleyError::new(ErrorCode::UnsupportedArchitecture, what).with_action(
             "Confirm the artifact with 'bawley inspect'; Inkling 2 parameters are never guessed.",
         )
     };
-    let req_u64 = |key: &str| -> Result<usize> {
-        insp.get_u64(key)
+    let k = |suffix: &str| format!("{arch}.{suffix}");
+    let req_u64 = |suffix: &str| -> Result<usize> {
+        let key = k(suffix);
+        insp.get_u64(&key)
             .filter(|&v| v > 0)
             .map(|v| v as usize)
-            .ok_or_else(|| refuse(format!("inkling2 artifact is missing positive {key:?}")))
+            .ok_or_else(|| refuse(format!("{arch} artifact is missing positive {key:?}")))
     };
-    let req_f32 = |key: &str| -> Result<f32> {
-        insp.get(key)
+    let req_f32 = |suffix: &str| -> Result<f32> {
+        let key = k(suffix);
+        insp.get(&key)
             .and_then(|v| v.as_f64())
             .map(|v| v as f32)
             .filter(|v| v.is_finite())
-            .ok_or_else(|| refuse(format!("inkling2 artifact is missing finite {key:?}")))
+            .ok_or_else(|| refuse(format!("{arch} artifact is missing finite {key:?}")))
     };
-    let get_u64_at = |key: &str, l: usize| -> Option<usize> {
-        match insp.get(key) {
+    let get_u64_at = |suffix: &str, l: usize| -> Option<usize> {
+        let key = k(suffix);
+        match insp.get(&key) {
             Some(bawley_manifest::gguf::GgufValue::Array(arr)) => {
                 arr.get(l).and_then(|v| v.as_u64()).map(|v| v as usize)
             }
@@ -4204,57 +4239,91 @@ pub fn inkling2(insp: &GgufInspection) -> Result<ModelGraph> {
         }
     };
 
-    let n_layers = req_u64("inkling2.block_count")?;
-    let hidden = req_u64("inkling2.embedding_length")?;
-    let eps = req_f32("inkling2.attention.layer_norm_rms_epsilon")?;
-    let qk_clip = req_f32("inkling2.attention.qk_clip")?;
-    let attn_res_block_size = req_u64("inkling2.attn_res.block_size")?;
-    let n_conv = req_u64("inkling2.shortconv.l_cache")?;
+    let n_layers = req_u64("block_count")?;
+    let hidden = req_u64("embedding_length")?;
+    let eps = req_f32("attention.layer_norm_rms_epsilon")?;
+    let qk_clip = req_f32("attention.qk_clip")?;
+    let attn_res_block_size = req_u64("attn_res.block_size")?;
+    let n_conv = req_u64("shortconv.l_cache")?;
     if !(2..=64).contains(&n_conv) {
         return Err(refuse(format!(
-            "inkling2 shortconv.l_cache ({n_conv}) must be in 2..=64"
+            "{arch} shortconv.l_cache ({n_conv}) must be in 2..=64"
         )));
     }
-    let n_rel = req_u64("inkling2.attention.relative_length")?;
-    let rel_extent_full = req_u64("inkling2.attention.relative_extent")?;
-    let rel_clip = req_f32("inkling2.attention.relative_clip")?;
-    let log_scale_floor = req_u64("inkling2.attention.log_scale_floor")?;
-    let log_scale_alpha = req_f32("inkling2.attention.log_scale_alpha")?;
-    let n_swa = req_u64("inkling2.attention.sliding_window")?;
-    let vocab_padded = req_u64("inkling2.vocab_size")?;
-    let vocab_unpadded = req_u64("inkling2.vocab_size_unpadded")?;
+    let n_rel = req_u64("attention.relative_length")?;
+    let rel_extent_full = req_u64("attention.relative_extent")?;
+    let rel_clip = req_f32("attention.relative_clip")?;
+    let log_scale_floor = req_u64("attention.log_scale_floor")?;
+    let log_scale_alpha = req_f32("attention.log_scale_alpha")?;
+    let n_swa = req_u64("attention.sliding_window")?;
+    let vocab_padded = req_u64("vocab_size")?;
+    let vocab_unpadded = req_u64("vocab_size_unpadded")?;
     if vocab_unpadded > vocab_padded {
         return Err(refuse(format!(
-            "inkling2 vocab_size_unpadded ({vocab_unpadded}) > vocab_size ({vocab_padded})"
+            "{arch} vocab_size_unpadded ({vocab_unpadded}) > vocab_size ({vocab_padded})"
         )));
     }
-    let situ_beta = req_f32("inkling2.activation.situ_beta")?;
-    let situ_linear_beta = req_f32("inkling2.activation.situ_linear_beta")?;
+    let situ_beta = req_f32("activation.situ_beta")?;
+    let situ_linear_beta = req_f32("activation.situ_linear_beta")?;
     if eps <= 0.0
         || qk_clip <= 0.0
         || rel_clip <= 0.0
         || situ_beta <= 0.0
         || situ_linear_beta <= 0.0
     {
-        return Err(refuse(
-            "inkling2 norm/clip/situ parameters must be positive".into(),
-        ));
+        return Err(refuse(format!(
+            "{arch} norm/clip/situ parameters must be positive"
+        )));
     }
     let weights_scale = insp
-        .get("inkling2.expert_weights_scale")
+        .get(&k("expert_weights_scale"))
         .and_then(|v| v.as_f64())
         .map(|v| v as f32)
         .filter(|&v| v > 0.0)
         .unwrap_or(1.0);
     let final_logit_softcap = insp
-        .get("inkling2.final_logit_softcapping")
+        .get(&k("final_logit_softcapping"))
         .and_then(|v| v.as_f64())
         .map(|v| v as f32)
         .filter(|&v| v > 0.0);
-    let expert_count = req_u64("inkling2.expert_count")?;
+    let expert_count = req_u64("expert_count")?;
 
-    // Per-layer SWA pattern (`inkling2.attention.sliding_window_pattern`).
-    let swa_pattern: Vec<bool> = match insp.get("inkling2.attention.sliding_window_pattern") {
+    let loop_cfg: Option<(super::graph::Inkling2LoopSpec, usize)> = if looped {
+        let core_start = req_u64("loop.start")?;
+        let core_end = req_u64("loop.end")?;
+        let n_passes = req_u64("loop.count")?;
+        let gate_rank = req_u64("loop.gate_rank")?;
+        let varying = match insp.get(&k("loop.varying")) {
+            Some(bawley_manifest::gguf::GgufValue::Bool(b)) => *b,
+            Some(v) => v.as_u64().unwrap_or(0) != 0,
+            None => false,
+        };
+        let min_passes = if varying { 1 } else { 2 };
+        if n_passes < min_passes
+            || core_start == 0
+            || core_start >= core_end
+            || core_end > n_layers
+            || !core_start.is_multiple_of(attn_res_block_size)
+            || !core_end.is_multiple_of(attn_res_block_size)
+        {
+            return Err(refuse(format!(
+                "inkling2_loop: invalid loop core [{core_start}, {core_end}) with block size {attn_res_block_size}, {n_passes} passes, gate_rank {gate_rank} for {n_layers} layers"
+            )));
+        }
+        Some((
+            super::graph::Inkling2LoopSpec {
+                core_start,
+                core_end,
+                n_passes,
+            },
+            gate_rank,
+        ))
+    } else {
+        None
+    };
+
+    // Per-layer SWA pattern (`<arch>.attention.sliding_window_pattern`).
+    let swa_pattern: Vec<bool> = match insp.get(&k("attention.sliding_window_pattern")) {
         Some(bawley_manifest::gguf::GgufValue::Array(arr)) if arr.len() == n_layers => arr
             .iter()
             .map(|v| match v {
@@ -4264,7 +4333,7 @@ pub fn inkling2(insp: &GgufInspection) -> Result<ModelGraph> {
             .collect(),
         _ => {
             return Err(refuse(format!(
-                "inkling2 artifact is missing boolean/u32 sliding_window_pattern of length {n_layers}"
+                "{arch} artifact is missing boolean/u32 sliding_window_pattern of length {n_layers}"
             )));
         }
     };
@@ -4276,7 +4345,7 @@ pub fn inkling2(insp: &GgufInspection) -> Result<ModelGraph> {
             .map(|index| Tensor { index })
     };
     let index = |name: &str| -> Result<Tensor> {
-        find(name).ok_or_else(|| refuse(format!("inkling2 artifact is missing tensor {name:?}")))
+        find(name).ok_or_else(|| refuse(format!("{arch} artifact is missing tensor {name:?}")))
     };
 
     let embedding = index("token_embd.weight")?;
@@ -4288,24 +4357,24 @@ pub fn inkling2(insp: &GgufInspection) -> Result<ModelGraph> {
     let mut layers = Vec::with_capacity(n_layers);
     for (l, &is_swa) in swa_pattern.iter().enumerate() {
         let pw = |s: &str| format!("blk.{l}.{s}.weight");
-        let heads = get_u64_at("inkling2.attention.head_count", l)
+        let heads = get_u64_at("attention.head_count", l)
             .filter(|&v| v > 0)
-            .ok_or_else(|| refuse(format!("inkling2 missing head_count for layer {l}")))?;
-        let kv_heads = get_u64_at("inkling2.attention.head_count_kv", l)
+            .ok_or_else(|| refuse(format!("{arch} missing head_count for layer {l}")))?;
+        let kv_heads = get_u64_at("attention.head_count_kv", l)
             .filter(|&v| v > 0)
-            .ok_or_else(|| refuse(format!("inkling2 missing head_count_kv for layer {l}")))?;
+            .ok_or_else(|| refuse(format!("{arch} missing head_count_kv for layer {l}")))?;
         if !heads.is_multiple_of(kv_heads) {
             return Err(refuse(format!(
-                "inkling2 layer {l} head_count ({heads}) not divisible by head_count_kv ({kv_heads})"
+                "{arch} layer {l} head_count ({heads}) not divisible by head_count_kv ({kv_heads})"
             )));
         }
         let q_t = index(&pw("attn_q"))?;
-        let head_dim = get_u64_at("inkling2.attention.key_length", l)
+        let head_dim = get_u64_at("attention.key_length", l)
             .filter(|&v| v > 0)
             .unwrap_or_else(|| (insp.tensors[q_t.index].dims[1] as usize) / heads);
-        let expert_used = get_u64_at("inkling2.expert_used_count", l)
+        let expert_used = get_u64_at("expert_used_count", l)
             .filter(|&v| v > 0 && v <= expert_count)
-            .ok_or_else(|| refuse(format!("inkling2 missing expert_used_count for layer {l}")))?;
+            .ok_or_else(|| refuse(format!("{arch} missing expert_used_count for layer {l}")))?;
 
         let (q_inp_norm, k_inp_norm, v_inp_norm, k_conv_proj, v_conv_proj) = if is_swa {
             let n = index(&pw("attn_norm"))?;
@@ -4324,9 +4393,37 @@ pub fn inkling2(insp: &GgufInspection) -> Result<ModelGraph> {
         } else {
             None
         };
+        let (loop_passes, loop_ctrl) = match loop_cfg {
+            Some((lp, gate_rank)) if l >= lp.core_start && l < lp.core_end => (
+                lp.n_passes,
+                Some(super::graph::Inkling2LoopCtrlSpec {
+                    gate_rank,
+                    msg_query: index(&pw("loop_msg_query"))?,
+                    ctrl_down: [
+                        index(&pw("loop_q_ctrl_down"))?,
+                        index(&pw("loop_k_ctrl_down"))?,
+                        index(&pw("loop_v_ctrl_down"))?,
+                        index(&pw("loop_ffn_ctrl_down"))?,
+                    ],
+                    ctrl_gain: [
+                        index(&pw("loop_q_ctrl_gain"))?,
+                        index(&pw("loop_k_ctrl_gain"))?,
+                        index(&pw("loop_v_ctrl_gain"))?,
+                        index(&pw("loop_ffn_ctrl_gain"))?,
+                    ],
+                    ctrl_forget: [
+                        index(&pw("loop_q_ctrl_forget"))?,
+                        index(&pw("loop_k_ctrl_forget"))?,
+                        index(&pw("loop_v_ctrl_forget"))?,
+                        index(&pw("loop_ffn_ctrl_forget"))?,
+                    ],
+                }),
+            ),
+            _ => (1, None),
+        };
         let gate_up_exps = index(&pw("ffn_gate_up_exps"))?;
         let down_exps = index(&pw("ffn_down_exps"))?;
-        let exp_width = get_u64_at("inkling2.expert_feed_forward_length", l)
+        let exp_width = get_u64_at("expert_feed_forward_length", l)
             .filter(|&v| v > 0)
             .unwrap_or_else(|| insp.tensors[down_exps.index].dims[0] as usize);
 
@@ -4368,6 +4465,8 @@ pub fn inkling2(insp: &GgufInspection) -> Result<ModelGraph> {
                 ffn_res_query: index(&pw("ffn_res_query"))?,
                 ffn_post_conv: index(&pw("ffn_post_conv"))?,
                 starts_new_res_block: l.is_multiple_of(attn_res_block_size),
+                loop_passes,
+                loop_ctrl,
             }),
             mixer_out_norm: None,
             post_norm: Some(index(&pw("ffn_norm"))?),
@@ -4405,7 +4504,7 @@ pub fn inkling2(insp: &GgufInspection) -> Result<ModelGraph> {
     }
 
     Ok(ModelGraph {
-        architecture: "inkling2".to_string(),
+        architecture: arch.to_string(),
         hidden,
         vocab: vocab_padded,
         eps,
@@ -4415,6 +4514,7 @@ pub fn inkling2(insp: &GgufInspection) -> Result<ModelGraph> {
         hc_count: 1,
         layers,
         output_res_query: Some(output_res_query),
+        inkling2_loop: loop_cfg.map(|(lp, _)| lp),
         final_norm: Some(final_norm),
         hc_head: None,
         ple: None,
@@ -4422,6 +4522,353 @@ pub fn inkling2(insp: &GgufInspection) -> Result<ModelGraph> {
         gemma4_ple: None,
         vocab_unpadded: (vocab_unpadded < vocab_padded).then_some(vocab_unpadded),
         final_logit_softcap,
+        mtp: None,
+        eos_token_id: insp
+            .get_u64("tokenizer.ggml.eos_token_id")
+            .map(|v| v as u32),
+    })
+}
+
+/// GLM-5.3-Flash (`general.architecture = "glm5-next"`): derived verbatim from
+/// `llama.cpp b13122` (`src/models/glm5-next.cpp`). Combines 4-stream Sinkhorn
+/// mHC residual mixing (`hc_mult = 4`, `build_hc_mean` head collapse), hybrid
+/// Kimi Delta Attention (KDA) linear layers (`head_count_kv[l] == 0`) and NoPE
+/// absorbed MLA with K-Pool DSA sparse indexer (full and shared layers),
+/// leading dense FFN, and clamped SwiGLU MoE + shared expert.
+pub fn glm5_next(insp: &GgufInspection) -> Result<ModelGraph> {
+    let refuse = |what: String| {
+        BawleyError::new(ErrorCode::UnsupportedArchitecture, what).with_action(
+            "Confirm the artifact with 'bawley inspect'; GLM-5.3-Flash parameters are never guessed.",
+        )
+    };
+    let req_u64 = |key: &str| -> Result<usize> {
+        insp.get_u64(key)
+            .filter(|&v| v > 0)
+            .map(|v| v as usize)
+            .ok_or_else(|| refuse(format!("glm5-next artifact is missing positive {key:?}")))
+    };
+    let req_f32 = |key: &str| -> Result<f32> {
+        insp.get(key)
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32)
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| refuse(format!("glm5-next artifact is missing finite {key:?}")))
+    };
+    let get_u64_at = |key: &str, l: usize| -> Option<usize> {
+        match insp.get(key) {
+            Some(bawley_manifest::gguf::GgufValue::Array(arr)) => {
+                arr.get(l).and_then(|v| v.as_u64()).map(|v| v as usize)
+            }
+            Some(v) => v.as_u64().map(|v| v as usize),
+            None => None,
+        }
+    };
+    let get_f32_at = |key: &str, l: usize| -> Option<f32> {
+        match insp.get(key) {
+            Some(bawley_manifest::gguf::GgufValue::Array(arr)) => {
+                arr.get(l).and_then(|v| v.as_f64()).map(|v| v as f32)
+            }
+            Some(v) => v.as_f64().map(|v| v as f32),
+            None => None,
+        }
+    };
+
+    let n_layers = req_u64("glm5-next.block_count")?;
+    let hidden = req_u64("glm5-next.embedding_length")?;
+    let eps = req_f32("glm5-next.attention.layer_norm_rms_epsilon")?;
+    let norm_eps = insp
+        .get("glm5-next.attention.layer_norm_epsilon")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(1e-6);
+    let head_k_mla = req_u64("glm5-next.attention.key_length_mla")?;
+    let head_v_mla = req_u64("glm5-next.attention.value_length_mla")?;
+    let q_lora_rank = req_u64("glm5-next.attention.q_lora_rank")?;
+    let kv_lora_rank = req_u64("glm5-next.attention.kv_lora_rank")?;
+    let conv_kernel = req_u64("glm5-next.ssm.conv_kernel")?;
+    let kda_head_dim = req_u64("glm5-next.kda.head_dim")?;
+    let kda_gate_lower_bound = insp
+        .get("glm5-next.kda.gate_lower_bound")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .filter(|v| v.is_finite());
+
+    let idx_n_head = req_u64("glm5-next.attention.indexer.head_count")?;
+    let idx_head_dim = req_u64("glm5-next.attention.indexer.key_length")?;
+    let idx_top_k = req_u64("glm5-next.attention.indexer.top_k")?;
+    let idx_kpool = req_u64("glm5-next.attention.indexer.kpool")?;
+    if idx_kpool <= 1 || !idx_top_k.is_multiple_of(idx_kpool) {
+        return Err(refuse(format!(
+            "glm5-next indexer kpool ({idx_kpool}) must be > 1 and divide top_k ({idx_top_k})"
+        )));
+    }
+    let idx_select_tail = match insp.get("glm5-next.attention.indexer.kpool_select_tail") {
+        Some(bawley_manifest::gguf::GgufValue::Bool(b)) => *b,
+        Some(v) => v.as_u64().unwrap_or(1) != 0,
+        None => true,
+    };
+
+    let hc_count = req_u64("glm5-next.hyper_connection.count")?;
+    if hc_count != 4 {
+        return Err(refuse(format!(
+            "glm5-next requires hyper_connection.count == 4 (got {hc_count})"
+        )));
+    }
+    let sinkhorn_iters = req_u64("glm5-next.hyper_connection.sinkhorn_iterations")?;
+    let hc_eps = req_f32("glm5-next.hyper_connection.epsilon")?;
+
+    let leading_dense = insp
+        .get_u64("glm5-next.leading_dense_block_count")
+        .unwrap_or(0) as usize;
+    let expert_count = req_u64("glm5-next.expert_count")?;
+    let expert_shared = insp.get_u64("glm5-next.expert_shared_count").unwrap_or(1) as usize;
+    let weights_scale = insp
+        .get("glm5-next.expert_weights_scale")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(1.0);
+    let norm_topk_prob = match insp.get("glm5-next.expert_weights_norm") {
+        Some(bawley_manifest::gguf::GgufValue::Bool(b)) => *b,
+        Some(v) => v.as_u64().unwrap_or(1) != 0,
+        None => true,
+    };
+    let gating = match insp.get_u64("glm5-next.expert_gating_func").unwrap_or(0) {
+        1 => MoeGating::Softmax,
+        _ => MoeGating::Sigmoid,
+    };
+
+    let find = |name: &str| -> Option<Tensor> {
+        insp.tensors
+            .iter()
+            .position(|t| t.name == name)
+            .map(|index| Tensor { index })
+    };
+    let index = |name: &str| -> Result<Tensor> {
+        find(name).ok_or_else(|| refuse(format!("glm5-next artifact is missing tensor {name:?}")))
+    };
+
+    let embedding = index("token_embd.weight")?;
+    let vocab = insp.tensors[embedding.index].dims[1] as usize;
+    let final_norm = index("output_norm.weight")?;
+    let head = index("output.weight")?;
+
+    let mut layers = Vec::with_capacity(n_layers);
+    let mut seen_full_indexer = false;
+    for l in 0..n_layers {
+        let pw = |s: &str| format!("blk.{l}.{s}.weight");
+        let heads = get_u64_at("glm5-next.attention.head_count", l)
+            .filter(|&v| v > 0)
+            .ok_or_else(|| refuse(format!("glm5-next missing head_count for layer {l}")))?;
+        let kv_heads = get_u64_at("glm5-next.attention.head_count_kv", l).unwrap_or(0);
+        let is_recr = kv_heads == 0;
+
+        let make_hc = |kind: &str| -> Result<HcBlockSpec> {
+            Ok(HcBlockSpec::Sinkhorn(SinkhornHcSpec {
+                fn_proj: index(&pw(&format!("hc_{kind}_fn")))?,
+                base: index(&pw(&format!("hc_{kind}_base")))?,
+                scale: index(&pw(&format!("hc_{kind}_scale")))?,
+                hc_count,
+                sinkhorn_iters,
+                hc_eps,
+            }))
+        };
+
+        let mixer = if is_recr {
+            MixerSpec::Kda(super::graph::KdaSpec {
+                q: index(&pw("attn_q"))?,
+                k: index(&pw("attn_k"))?,
+                v: index(&pw("attn_v"))?,
+                o: index(&pw("attn_output"))?,
+                q_conv: index(&pw("ssm_conv1d_q"))?,
+                k_conv: index(&pw("ssm_conv1d_k"))?,
+                v_conv: index(&pw("ssm_conv1d_v"))?,
+                f_a: index(&pw("ssm_f_a"))?,
+                f_b: index(&pw("ssm_f_b"))?,
+                dt_b: index(&format!("blk.{l}.ssm_dt.bias"))?,
+                ssm_a: index(&format!("blk.{l}.ssm_a"))?,
+                beta: index(&pw("ssm_beta"))?,
+                g_a: index(&pw("ssm_g_a"))?,
+                g_b: index(&pw("ssm_g_b"))?,
+                o_norm: index(&pw("ssm_norm"))?,
+                heads,
+                head_dim: kda_head_dim,
+                conv_kernel,
+                gate_lower_bound: kda_gate_lower_bound,
+            })
+        } else {
+            let is_full_idx = get_u64_at("glm5-next.attention.indexer.types", l)
+                .map(|v| v != 0)
+                .unwrap_or(true);
+            let dsa = if is_full_idx {
+                seen_full_indexer = true;
+                Some(super::graph::DsaIndexerSpec::KPoolFull {
+                    q_b: index(&pw("indexer.attn_q_b"))?,
+                    k: index(&pw("indexer.attn_k"))?,
+                    k_norm_weight: index(&pw("indexer.k_norm"))?,
+                    k_norm_bias: index(&format!("blk.{l}.indexer.k_norm.bias"))?,
+                    proj: index(&pw("indexer.proj"))?,
+                    kpool_gate: index(&pw("indexer_compressor_gate"))?,
+                    kpool_ape: index(&pw("indexer_compressor_ape"))?,
+                    n_head: idx_n_head,
+                    head_dim: idx_head_dim,
+                    top_k: idx_top_k,
+                    kpool: idx_kpool,
+                    select_tail: idx_select_tail,
+                    norm_eps,
+                })
+            } else {
+                if !seen_full_indexer {
+                    return Err(refuse(format!(
+                        "glm5-next layer {l} has shared indexer before any full indexer layer"
+                    )));
+                }
+                Some(super::graph::DsaIndexerSpec::Shared { top_k: idx_top_k })
+            };
+            MixerSpec::Mla(super::graph::MlaSpec {
+                q_proj: super::graph::MlaQProjSpec::Lora {
+                    q_a: index(&pw("attn_q_a"))?,
+                    q_a_norm: index(&pw("attn_q_a_norm"))?,
+                    q_b: index(&pw("attn_q_b"))?,
+                    q_lora_rank,
+                },
+                kv_a_mqa: index(&pw("attn_kv_a_mqa"))?,
+                kv_a_norm: index(&pw("attn_kv_a_norm"))?,
+                k_b: index(&pw("attn_k_b"))?,
+                v_b: index(&pw("attn_v_b"))?,
+                o: index(&pw("attn_output"))?,
+                heads,
+                kv_lora_rank,
+                nope_dim: head_k_mla,
+                rope_dims: 0,
+                v_dim: head_v_mla,
+                rope_base: 10_000.0,
+                rope_interleaved: true,
+                rope_freqs: None,
+                kq_scale: 1.0f32 / (head_k_mla as f32).sqrt(),
+                dsa,
+            })
+        };
+
+        let clamp_exp =
+            get_f32_at("glm5-next.swiglu_clamp_exp", l).filter(|&v| v.is_finite() && v > 1e-6);
+        let clamp_shexp = get_f32_at("glm5-next.swiglu_clamp_shexp", l)
+            .filter(|&v| v.is_finite() && v > 1e-6)
+            .or(clamp_exp);
+
+        let ffn = if l < leading_dense {
+            let gate = index(&pw("ffn_gate"))?;
+            let up = index(&pw("ffn_up"))?;
+            let down = index(&pw("ffn_down"))?;
+            let width = insp.tensors[gate.index].dims[1] as usize;
+            match clamp_shexp {
+                Some(limit) => FfnSpec::SwiGluClamp {
+                    gate,
+                    up,
+                    down,
+                    width,
+                    limit,
+                },
+                None => FfnSpec::SwiGlu {
+                    gate,
+                    up,
+                    down,
+                    width,
+                },
+            }
+        } else {
+            let expert_used = get_u64_at("glm5-next.expert_used_count", l)
+                .filter(|&v| v > 0 && v <= expert_count)
+                .ok_or_else(|| {
+                    refuse(format!("glm5-next missing expert_used_count for layer {l}"))
+                })?;
+            let gate_exps = index(&pw("ffn_gate_exps"))?;
+            let up_exps = index(&pw("ffn_up_exps"))?;
+            let down_exps = index(&pw("ffn_down_exps"))?;
+            let exp_width = get_u64_at("glm5-next.expert_feed_forward_length", l)
+                .filter(|&v| v > 0)
+                .unwrap_or_else(|| insp.tensors[down_exps.index].dims[0] as usize);
+            let shexp_gate = index(&pw("ffn_gate_shexp"))?;
+            let shexp_up = index(&pw("ffn_up_shexp"))?;
+            let shexp_down = index(&pw("ffn_down_shexp"))?;
+            let shexp_width = insp.tensors[shexp_gate.index].dims[1] as usize;
+            let _ = expert_shared;
+            FfnSpec::Moe {
+                router: index(&pw("ffn_gate_inp"))?,
+                router_bias: None,
+                router_scale: None,
+                gate_up: MoeGateUpSpec::Split {
+                    gate: gate_exps,
+                    up: up_exps,
+                },
+                down_exps,
+                gate_exps_bias: None,
+                up_exps_bias: None,
+                down_exps_bias: None,
+                down_exps_scale: None,
+                moe_pre_norm: None,
+                moe_out_norm: None,
+                expert_count,
+                expert_used,
+                width: exp_width,
+                gating,
+                activation: match clamp_exp {
+                    Some(limit) => MoeActivation::SwiGluClamp { limit },
+                    None => MoeActivation::Silu,
+                },
+                exp_probs_bias: find(&format!("blk.{l}.exp_probs_b.bias")),
+                norm_topk_prob,
+                weights_norm_eps: 0.0,
+                weights_scale,
+                shared: Some(SharedExpertSpec {
+                    gate: shexp_gate,
+                    up: shexp_up,
+                    down: shexp_down,
+                    width: shexp_width,
+                    gate_inp: None,
+                    activation: match clamp_shexp {
+                        Some(limit) => GluActivation::SwiGluClamp { limit },
+                        None => GluActivation::Silu,
+                    },
+                    out_norm: None,
+                }),
+            }
+        };
+
+        layers.push(LayerSpec {
+            pre_norm: Some(index(&pw("attn_norm"))?),
+            hc_attn: Some(make_hc("attn")?),
+            mixer,
+            mixer_out_norm: None,
+            post_norm: Some(index(&pw("ffn_norm"))?),
+            hc_ffn: Some(make_hc("ffn")?),
+            ffn,
+            ffn_out_norm: None,
+            gemma4_ple_layer: None,
+            out_scale: None,
+        });
+    }
+
+    Ok(ModelGraph {
+        architecture: "glm5-next".to_string(),
+        hidden,
+        vocab,
+        eps,
+        embedding,
+        tok_norm: None,
+        embedding_scale: None,
+        hc_count,
+        layers,
+        output_res_query: None,
+        inkling2_loop: None,
+        final_norm: Some(final_norm),
+        hc_head: Some(HcHeadSpec::Mean),
+        ple: None,
+        head,
+        gemma4_ple: None,
+        vocab_unpadded: None,
+        final_logit_softcap: None,
         mtp: None,
         eos_token_id: insp
             .get_u64("tokenizer.ggml.eos_token_id")

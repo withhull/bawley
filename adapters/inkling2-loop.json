@@ -1,0 +1,66 @@
+{
+  "schema_version": 2,
+  "id": "inkling2_loop",
+  "display_name": "Inkling 2 Looped Core AttnRes ShortConv SiTU-MoE (GGUF)",
+  "family": "inkling2",
+  "architecture": "inkling2_loop",
+  "traits": {
+    "dense": false,
+    "moe": true,
+    "hybrid_linear_attention": false,
+    "ternary_quantized": false
+  },
+  "status": "implemented",
+  "certification": {
+    "state": "unmeasured",
+    "notes": [
+      "Looped Inkling 2: prelude + multi-pass weight-shared looped core with cross-pass AttnRes bank mixing and low-rank tanh gain/forget control gates + postlude, per-pass KV and shortconv state, and sigmoid SiTU MoE."
+    ]
+  },
+  "required_kernels": ["K01", "K02", "K03", "K08"],
+  "required_transforms": [],
+  "metadata_requirements": [
+    { "key": "general.architecture", "kind": "string", "required": true },
+    { "key": "inkling2_loop.block_count", "kind": "u32", "required": true },
+    { "key": "inkling2_loop.context_length", "kind": "u32", "required": true },
+    { "key": "inkling2_loop.embedding_length", "kind": "u32", "required": true },
+    { "key": "inkling2_loop.attention.head_count", "kind": "any", "required": true },
+    { "key": "inkling2_loop.attention.head_count_kv", "kind": "any", "required": true },
+    { "key": "inkling2_loop.attention.sliding_window", "kind": "u32", "required": true },
+    { "key": "inkling2_loop.attention.sliding_window_pattern", "kind": "array", "required": true },
+    { "key": "inkling2_loop.attention.relative_length", "kind": "u32", "required": true },
+    { "key": "inkling2_loop.attention.relative_extent", "kind": "u32", "required": true },
+    { "key": "inkling2_loop.attention.qk_clip", "kind": "f32", "required": true },
+    { "key": "inkling2_loop.attention.relative_clip", "kind": "f32", "required": true },
+    { "key": "inkling2_loop.attention.log_scale_floor", "kind": "u32", "required": true },
+    { "key": "inkling2_loop.attention.log_scale_alpha", "kind": "f32", "required": true },
+    { "key": "inkling2_loop.attn_res.block_size", "kind": "u32", "required": true },
+    { "key": "inkling2_loop.shortconv.l_cache", "kind": "u32", "required": true },
+    { "key": "inkling2_loop.vocab_size", "kind": "u32", "required": true },
+    { "key": "inkling2_loop.vocab_size_unpadded", "kind": "u32", "required": true },
+    { "key": "inkling2_loop.activation.situ_beta", "kind": "f32", "required": true },
+    { "key": "inkling2_loop.activation.situ_linear_beta", "kind": "f32", "required": true },
+    { "key": "inkling2_loop.expert_count", "kind": "u32", "required": true },
+    { "key": "inkling2_loop.expert_used_count", "kind": "any", "required": true },
+    { "key": "inkling2_loop.loop.start", "kind": "u32", "required": true },
+    { "key": "inkling2_loop.loop.end", "kind": "u32", "required": true },
+    { "key": "inkling2_loop.loop.count", "kind": "u32", "required": true },
+    { "key": "inkling2_loop.loop.gate_rank", "kind": "u32", "required": true },
+    { "key": "tokenizer.ggml.tokens", "kind": "array", "required": true }
+  ],
+  "kv": {
+    "layers_key": "inkling2_loop.block_count",
+    "head_count_key": "inkling2_loop.attention.head_count",
+    "kv_head_count_key": "inkling2_loop.attention.head_count_kv",
+    "embedding_key": "inkling2_loop.embedding_length",
+    "key_length_key": "inkling2_loop.attention.key_length",
+    "value_length_key": "inkling2_loop.attention.value_length"
+  },
+  "expert_meta": {
+    "count_key": "inkling2_loop.expert_count",
+    "used_key": "inkling2_loop.expert_used_count"
+  },
+  "notes": [
+    "Looped Inkling 2 shares physical core layer weights across n_passes iterations while keeping distinct KV caches, shortconv histories, and cross-pass control gates per pass."
+  ]
+}
