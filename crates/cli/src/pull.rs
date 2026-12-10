@@ -118,8 +118,8 @@ pub const CATALOG: &[CatalogEntry] = &[
     CatalogEntry {
         tag: "qwen3.6:35b-a3b",
         repo: "unsloth/Qwen3.6-35B-A3B-GGUF",
-        quant: "Q4_K_M",
-        notes: "Hybrid Qwen3.6 35B-A3B MoE (Q4_K_M, ~21 GiB)",
+        quant: "UD-Q4_K_M",
+        notes: "Hybrid Qwen3.6 35B-A3B MoE (UD-Q4_K_M, ~21 GiB)",
     },
     // ---- Qwen3 family (qwen3 & qwen3moe) ----
     CatalogEntry {
@@ -346,6 +346,70 @@ struct HfLfsInfo {
     size: Option<u64>,
 }
 
+/// Parse `<stem>-<shard:05>-of-<total:05>.gguf` (case-insensitive `.gguf`).
+fn parse_shard_path(path: &str) -> Option<(&str, usize, usize)> {
+    let lower = path.to_ascii_lowercase();
+    if !lower.ends_with(".gguf") || path.len() < 21 {
+        return None;
+    }
+    let without_ext = &path[..path.len() - 5];
+    let (before_of, total_str) = without_ext.rsplit_once("-of-")?;
+    if total_str.len() != 5 || !total_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (stem, shard_str) = before_of.rsplit_once('-')?;
+    if shard_str.len() != 5 || !shard_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let shard: usize = shard_str.parse().ok()?;
+    let total: usize = total_str.parse().ok()?;
+    if shard >= 1 && total >= 2 && shard <= total {
+        Some((stem, shard, total))
+    } else {
+        None
+    }
+}
+
+/// If `primary` is shard 1 of a multi-shard GGUF, return all `total` ordered
+/// shards (`1..=total`) from `entries`; otherwise return `[primary]`.
+fn collect_shard_group<'a>(
+    entries: &'a [HfTreeEntry],
+    primary: &'a HfTreeEntry,
+    repo: &str,
+) -> Result<Vec<&'a HfTreeEntry>> {
+    let Some((stem, shard, total)) = parse_shard_path(&primary.path) else {
+        return Ok(vec![primary]);
+    };
+    if shard != 1 {
+        return Err(BawleyError::new(
+            ErrorCode::InvalidRequest,
+            format!(
+                "selected file {:?} is shard {shard} of {total}; select shard 1 (-00001-of-{total:05}.gguf)",
+                primary.path
+            ),
+        ));
+    }
+    let mut group: Vec<(usize, &'a HfTreeEntry)> = entries
+        .iter()
+        .filter(|e| e.kind.as_deref().unwrap_or("file") == "file")
+        .filter_map(|e| {
+            let (s, idx, tot) = parse_shard_path(&e.path)?;
+            (s == stem && tot == total).then_some((idx, e))
+        })
+        .collect();
+    group.sort_by_key(|(idx, _)| *idx);
+    if group.len() != total || group.iter().enumerate().any(|(i, (idx, _))| *idx != i + 1) {
+        return Err(BawleyError::new(
+            ErrorCode::InvalidArtifact,
+            format!(
+                "sharded GGUF {stem:?} in {repo} is incomplete (found {} of {total} shards)",
+                group.len()
+            ),
+        ));
+    }
+    Ok(group.into_iter().map(|(_, e)| e).collect())
+}
+
 fn select_hf_gguf<'a>(
     entries: &'a [HfTreeEntry],
     repo: &str,
@@ -383,6 +447,15 @@ fn select_hf_gguf<'a>(
         if sub.len() == 1 {
             return Ok(sub[0]);
         }
+        // If every match belongs to a single multi-shard group, pick shard 1.
+        let shard1s: Vec<&HfTreeEntry> = sub
+            .iter()
+            .copied()
+            .filter(|e| matches!(parse_shard_path(&e.path), Some((_, 1, _))))
+            .collect();
+        if shard1s.len() == 1 {
+            return Ok(shard1s[0]);
+        }
         let listing = format_gguf_listing(&ggufs);
         return Err(BawleyError::new(
             ErrorCode::InvalidArtifact,
@@ -409,16 +482,31 @@ fn select_hf_gguf<'a>(
         if matched.len() == 1 {
             return Ok(matched[0]);
         }
-        // Disambiguate repos that publish both standard `-Q4_K_M.gguf` and
-        // dynamic `-UD-Q4_K_M.gguf` (e.g. unsloth) or imatrix variants.
-        if matched.len() > 1 {
-            let dash = format!("-{q}.gguf");
-            let under = format!("_{q}.gguf");
-            let exact_suffix: Vec<&HfTreeEntry> = matched
+        // Collapse multi-shard groups to their shard-1 representatives first.
+        let primary_candidates: Vec<&HfTreeEntry> = matched
+            .iter()
+            .copied()
+            .filter(|e| match parse_shard_path(&e.path) {
+                Some((_, shard, _)) => shard == 1,
+                None => true,
+            })
+            .collect();
+        if primary_candidates.len() == 1 {
+            return Ok(primary_candidates[0]);
+        }
+        // Disambiguate repos that publish both standard `-Q4_K_M` and
+        // dynamic `-UD-Q4_K_M` (e.g. unsloth) or imatrix variants.
+        if primary_candidates.len() > 1 {
+            let dash = format!("-{q}");
+            let under = format!("_{q}");
+            let exact_suffix: Vec<&HfTreeEntry> = primary_candidates
                 .iter()
                 .copied()
                 .filter(|e| {
-                    let p = e.path.to_ascii_lowercase();
+                    let stem = parse_shard_path(&e.path)
+                        .map(|(s, _, _)| s)
+                        .unwrap_or_else(|| e.path.strip_suffix(".gguf").unwrap_or(&e.path));
+                    let p = stem.to_ascii_lowercase();
                     let is_suffix = p.ends_with(&dash) || p.ends_with(&under);
                     let skip_ud = !q.contains("ud-") && p.contains("ud-");
                     is_suffix && !skip_ud
@@ -440,6 +528,14 @@ fn select_hf_gguf<'a>(
     }
     if ggufs.len() == 1 {
         return Ok(ggufs[0]);
+    }
+    let shard1s: Vec<&HfTreeEntry> = ggufs
+        .iter()
+        .copied()
+        .filter(|e| matches!(parse_shard_path(&e.path), Some((_, 1, _))))
+        .collect();
+    if shard1s.len() == 1 {
+        return Ok(shard1s[0]);
     }
     let listing = format_gguf_listing(&ggufs);
     Err(BawleyError::new(
@@ -619,103 +715,159 @@ pub fn run_pull(layout: &StoreLayout, args: &PullArgs<'_>) -> Result<serde_json:
     let expected_override = args.expected_sha256.map(validate_sha256_hex).transpose()?;
     let effective_quant = args.quant.or_else(|| catalog.map(|c| c.quant));
 
-    let (download_url, filename, expected_sha256, expected_size, source_uri, local_direct) =
-        match source {
-            PullSource::LocalFile(p) => {
-                let fname = p
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("model.gguf")
-                    .to_string();
-                let uri = format!("file://{}", p.display());
-                (None, fname, expected_override, None, uri, Some(p))
+    struct DownloadItem {
+        url: String,
+        filename: String,
+        expected_sha256: Option<String>,
+        expected_size: Option<u64>,
+    }
+
+    let (items, filename, expected_sha256, source_uri, local_direct) = match source {
+        PullSource::LocalFile(p) => {
+            let fname = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("model.gguf")
+                .to_string();
+            let uri = format!("file://{}", p.display());
+            (Vec::new(), fname, expected_override, uri, Some(p))
+        }
+        PullSource::Url { url, filename } => {
+            let uri = url.clone();
+            let item = DownloadItem {
+                url,
+                filename: filename.clone(),
+                expected_sha256: expected_override.clone(),
+                expected_size: None,
+            };
+            (vec![item], filename, expected_override, uri, None)
+        }
+        PullSource::HuggingFace { repo, file } => {
+            let endpoint = hf_endpoint();
+            let tree_url = format!(
+                "{endpoint}/api/models/{repo}/tree/{}?recursive=true",
+                args.revision
+            );
+            if !args.quiet && !args.json {
+                eprintln!("bawley pull: inspecting {repo}@{} ...", args.revision);
             }
-            PullSource::Url { url, filename } => {
-                let uri = url.clone();
-                (Some(url), filename, expected_override, None, uri, None)
-            }
-            PullSource::HuggingFace { repo, file } => {
-                let endpoint = hf_endpoint();
-                let tree_url = format!("{endpoint}/api/models/{repo}/tree/{}", args.revision);
-                if !args.quiet && !args.json {
-                    eprintln!("bawley pull: inspecting {repo}@{} ...", args.revision);
-                }
-                let raw = curl_fetch_json(&tree_url, token)?;
-                let entries: Vec<HfTreeEntry> = serde_json::from_slice(&raw).map_err(|e| {
-                    BawleyError::new(
-                        ErrorCode::Io,
-                        format!("invalid Hugging Face tree metadata for {repo}: {e}"),
-                    )
-                })?;
-                let hint = args.file.or(file.as_deref());
-                let entry = select_hf_gguf(&entries, &repo, hint, effective_quant)?;
-                let lfs_oid = entry
+            let raw = curl_fetch_json(&tree_url, token)?;
+            let entries: Vec<HfTreeEntry> = serde_json::from_slice(&raw).map_err(|e| {
+                BawleyError::new(
+                    ErrorCode::Io,
+                    format!("invalid Hugging Face tree metadata for {repo}: {e}"),
+                )
+            })?;
+            let hint = args.file.or(file.as_deref());
+            let entry = select_hf_gguf(&entries, &repo, hint, effective_quant)?;
+            let shards = collect_shard_group(&entries, entry, &repo)?;
+            let mut download_items = Vec::with_capacity(shards.len());
+            for (idx, shard) in shards.iter().enumerate() {
+                let lfs_oid = shard
                     .lfs
                     .as_ref()
                     .map(|l| validate_sha256_hex(&l.oid))
                     .transpose()?;
-                let expected = expected_override.or(lfs_oid);
-                let size = entry.lfs.as_ref().and_then(|l| l.size).or(entry.size);
-                let url = format!("{endpoint}/{repo}/resolve/{}/{}", args.revision, entry.path);
-                let uri = format!("hf://{repo}@{}#{}", args.revision, entry.path);
-                (Some(url), entry.path.clone(), expected, size, uri, None)
+                let exp = if idx == 0 {
+                    expected_override.clone().or(lfs_oid)
+                } else {
+                    lfs_oid
+                };
+                let size = shard.lfs.as_ref().and_then(|l| l.size).or(shard.size);
+                let url = format!("{endpoint}/{repo}/resolve/{}/{}", args.revision, shard.path);
+                download_items.push(DownloadItem {
+                    url,
+                    filename: shard.path.clone(),
+                    expected_sha256: exp,
+                    expected_size: size,
+                });
             }
-        };
+            let primary_sha = download_items
+                .first()
+                .and_then(|i| i.expected_sha256.clone());
+            let uri = format!("hf://{repo}@{}#{}", args.revision, entry.path);
+            (download_items, entry.path.clone(), primary_sha, uri, None)
+        }
+    };
 
     let stage_path = if let Some(local) = local_direct {
         local
     } else {
-        let url = download_url.expect("non-local source has url");
         let downloads_dir = layout.root().join("downloads");
         fs::create_dir_all(&downloads_dir).map_err(BawleyError::from)?;
-        let safe = sanitize_download_name(&format!("{source_uri}__{filename}"));
-        let part_path = downloads_dir.join(format!("{safe}.part"));
-        let final_path = downloads_dir.join(&safe);
-
-        if !final_path.is_file() {
-            if !args.quiet && !args.json {
-                let sz = expected_size
-                    .map(|b| format!(" ({})", Bytes(b)))
-                    .unwrap_or_default();
-                eprintln!("bawley pull: downloading {filename}{sz} ...");
-            }
-            curl_download_resumable(&url, &part_path, token, args.quiet || args.json)?;
-            if let Some(exp_size) = expected_size {
-                let got_size = fs::metadata(&part_path).map_err(BawleyError::from)?.len();
-                if got_size != exp_size {
-                    let _ = fs::remove_file(&part_path);
-                    return Err(BawleyError::new(
-                        ErrorCode::IntegrityFailure,
-                        format!(
-                            "downloaded file size {got_size} does not match expected {exp_size} bytes; removed partial file"
-                        ),
-                    ));
-                }
-            }
-            if let Some(expected) = &expected_sha256 {
+        let multi = items.len() > 1;
+        let shard_dir = if multi {
+            let d = downloads_dir.join(sanitize_download_name(&source_uri));
+            fs::create_dir_all(&d).map_err(BawleyError::from)?;
+            Some(d)
+        } else {
+            None
+        };
+        let mut first_path: Option<PathBuf> = None;
+        for (idx, item) in items.iter().enumerate() {
+            let final_path = if let Some(ref d) = shard_dir {
+                let base = item.filename.rsplit('/').next().unwrap_or(&item.filename);
+                d.join(base)
+            } else {
+                let safe = sanitize_download_name(&format!("{source_uri}__{}", item.filename));
+                downloads_dir.join(&safe)
+            };
+            let part_path = PathBuf::from(format!("{}.part", final_path.display()));
+            if !final_path.is_file() {
                 if !args.quiet && !args.json {
-                    eprintln!("bawley pull: verifying SHA-256 ...");
+                    let sz = item
+                        .expected_size
+                        .map(|b| format!(" ({})", Bytes(b)))
+                        .unwrap_or_default();
+                    let prefix = if multi {
+                        format!("[{}/{}] ", idx + 1, items.len())
+                    } else {
+                        String::new()
+                    };
+                    eprintln!("bawley pull: {prefix}downloading {}{sz} ...", item.filename);
                 }
-                let actual = sha256_file_hex(&part_path)?;
-                if &actual != expected {
-                    let _ = fs::remove_file(&part_path);
-                    return Err(BawleyError::new(
-                        ErrorCode::IntegrityFailure,
-                        format!(
-                            "SHA-256 mismatch for {filename}: expected {expected}, got {actual}; corrupt download deleted"
-                        ),
-                    )
-                    .with_action("Re-run `bawley pull` or verify the source artifact's digest."));
+                curl_download_resumable(&item.url, &part_path, token, args.quiet || args.json)?;
+                if let Some(exp_size) = item.expected_size {
+                    let got_size = fs::metadata(&part_path).map_err(BawleyError::from)?.len();
+                    if got_size != exp_size {
+                        let _ = fs::remove_file(&part_path);
+                        return Err(BawleyError::new(
+                            ErrorCode::IntegrityFailure,
+                            format!(
+                                "downloaded file size {got_size} does not match expected {exp_size} bytes; removed partial file"
+                            ),
+                        ));
+                    }
                 }
+                if let Some(expected) = &item.expected_sha256 {
+                    if !args.quiet && !args.json {
+                        eprintln!("bawley pull: verifying SHA-256 ...");
+                    }
+                    let actual = sha256_file_hex(&part_path)?;
+                    if &actual != expected {
+                        let _ = fs::remove_file(&part_path);
+                        return Err(BawleyError::new(
+                            ErrorCode::IntegrityFailure,
+                            format!(
+                                "SHA-256 mismatch for {}: expected {expected}, got {actual}; corrupt download deleted",
+                                item.filename
+                            ),
+                        )
+                        .with_action("Re-run `bawley pull` or verify the source artifact's digest."));
+                    }
+                }
+                fs::rename(&part_path, &final_path).map_err(|e| {
+                    BawleyError::from(io::Error::new(
+                        e.kind(),
+                        format!("failed to finalize download {}: {e}", final_path.display()),
+                    ))
+                })?;
             }
-            fs::rename(&part_path, &final_path).map_err(|e| {
-                BawleyError::from(io::Error::new(
-                    e.kind(),
-                    format!("failed to finalize download {}: {e}", final_path.display()),
-                ))
-            })?;
+            if idx == 0 {
+                first_path = Some(final_path);
+            }
         }
-        final_path
+        first_path.expect("non-local source has at least one download item")
     };
 
     if let Some(expected) = &expected_sha256 {
@@ -815,6 +967,52 @@ mod tests {
                 .unwrap()
                 .path,
             "Model-Q8_0.gguf"
+        );
+    }
+
+    #[test]
+    fn select_hf_gguf_resolves_sharded_subdir_groups() {
+        let entries = vec![
+            HfTreeEntry {
+                kind: Some("file".into()),
+                path: "Q4_K_M/gpt-oss-120b-Q4_K_M-00001-of-00002.gguf".into(),
+                size: Some(30_000),
+                lfs: None,
+            },
+            HfTreeEntry {
+                kind: Some("file".into()),
+                path: "Q4_K_M/gpt-oss-120b-Q4_K_M-00002-of-00002.gguf".into(),
+                size: Some(30_000),
+                lfs: None,
+            },
+            HfTreeEntry {
+                kind: Some("file".into()),
+                path: "UD-Q4_K_M/gpt-oss-120b-UD-Q4_K_M-00001-of-00002.gguf".into(),
+                size: Some(31_000),
+                lfs: None,
+            },
+            HfTreeEntry {
+                kind: Some("file".into()),
+                path: "UD-Q4_K_M/gpt-oss-120b-UD-Q4_K_M-00002-of-00002.gguf".into(),
+                size: Some(31_000),
+                lfs: None,
+            },
+        ];
+        let primary =
+            select_hf_gguf(&entries, "unsloth/gpt-oss-120b-GGUF", None, Some("Q4_K_M")).unwrap();
+        assert_eq!(
+            primary.path,
+            "Q4_K_M/gpt-oss-120b-Q4_K_M-00001-of-00002.gguf"
+        );
+        let group = collect_shard_group(&entries, primary, "unsloth/gpt-oss-120b-GGUF").unwrap();
+        assert_eq!(group.len(), 2);
+        assert_eq!(
+            group[0].path,
+            "Q4_K_M/gpt-oss-120b-Q4_K_M-00001-of-00002.gguf"
+        );
+        assert_eq!(
+            group[1].path,
+            "Q4_K_M/gpt-oss-120b-Q4_K_M-00002-of-00002.gguf"
         );
     }
 }

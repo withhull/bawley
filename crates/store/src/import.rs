@@ -198,8 +198,51 @@ pub fn import_local(
     }
 
     // Validate the completed file (header, index, offsets) before publish.
+    // For multi-shard GGUFs (`split.count > 1`), inspect against the original
+    // shard-1 path so all sibling shards are validated together, and copy
+    // sibling shards into the artifact directory alongside `model.bin`.
     let mut warnings = Vec::new();
-    let inspection = validate_payload(&partial)?;
+    let mut inspection = validate_payload(&partial)?;
+    let mut sibling_shards: Vec<PathBuf> = Vec::new();
+    if let Some(ref g) = inspection.gguf {
+        let split_count = g.get_u64("split.count").unwrap_or(1);
+        if split_count > 1 {
+            let full_insp =
+                bawley_manifest::gguf::inspect(source, &bawley_manifest::gguf::Limits::default())?;
+            let total_bytes = full_insp.file_len;
+            sibling_shards = full_insp
+                .shard_paths
+                .iter()
+                .skip(1)
+                .map(PathBuf::from)
+                .collect();
+            let extra_bytes = total_bytes.saturating_sub(identity.len);
+            if extra_bytes > 0 {
+                layout.ensure_space_for(
+                    Bytes(extra_bytes.saturating_add(16 * 1024 * 1024)),
+                    &layout.artifacts_dir(),
+                )?;
+            }
+            let stats = full_insp.tensor_stats();
+            inspection = InspectionSummary {
+                format: ModelFormat::Gguf,
+                tensor_index_hash: full_insp.tensor_index_hash()?,
+                metadata_hash: full_insp.metadata_hash()?,
+                tokenizer_hash: full_insp.tokenizer_hash()?,
+                arch_id: full_insp.arch_id(),
+                model_name: full_insp.model_name().map(|s| s.to_string()),
+                advertised_context_length: full_insp.advertised_context_length(),
+                quant_label: dominant_quant_label(&stats),
+                tensor_stats: stats,
+                gguf: Some(full_insp),
+            };
+        }
+    }
+    let file_bytes = inspection
+        .gguf
+        .as_ref()
+        .map(|g| g.file_len)
+        .unwrap_or(identity.len);
     let mut artifact = ModelArtifact {
         schema_version: SCHEMA_VERSION,
         artifact_id: artifact_id.clone(),
@@ -214,7 +257,7 @@ pub fn import_local(
             .file_name()
             .map(|f| f.to_string_lossy().to_string())
             .unwrap_or_else(|| "model".into()),
-        file_bytes: identity.len,
+        file_bytes,
         content_hash: content_hash.clone(),
         tensor_index_hash: inspection.tensor_index_hash,
         metadata_hash: inspection.metadata_hash,
@@ -270,9 +313,15 @@ pub fn import_local(
         warnings.push("artifact declares no architecture; planning will require an adapter".into());
     }
 
-    // Atomic publish: directory first (payload), then manifest.
+    // Atomic publish: directory first (payload + any sibling shards), then manifest.
     let dir = layout.artifact_dir(&artifact_id);
     std::fs::create_dir_all(&dir).map_err(BawleyError::from)?;
+    let split_total = sibling_shards.len() + 1;
+    for (idx, shard_src) in sibling_shards.iter().enumerate() {
+        let shard_no = idx + 2;
+        let shard_dst = dir.join(format!("model.bin.shard-{shard_no:05}-of-{split_total:05}"));
+        std::fs::copy(shard_src, &shard_dst).map_err(BawleyError::from)?;
+    }
     let payload_path = layout.artifact_payload_path(&artifact_id);
     // rename within the same filesystem is atomic; both live under the store
     // root, and ensure() created tmp/ and artifacts/ under it.

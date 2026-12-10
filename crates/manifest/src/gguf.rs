@@ -448,6 +448,15 @@ fn resolve_split_shard_paths(
                 "multi-shard GGUF path has no valid UTF-8 filename",
             )
         })?;
+    let dir = first_path.parent().unwrap_or_else(|| Path::new("."));
+    let mut paths = Vec::with_capacity(split_count as usize);
+    paths.push(first_path.to_path_buf());
+    if fname == "model.bin" {
+        for s in 2..=split_count {
+            paths.push(dir.join(format!("model.bin.shard-{s:05}-of-{split_count:05}")));
+        }
+        return Ok(paths);
+    }
     let expected_suffix = format!("-00001-of-{split_count:05}.gguf");
     let prefix = fname.strip_suffix(&expected_suffix).ok_or_else(|| {
         BawleyError::new(
@@ -458,9 +467,6 @@ fn resolve_split_shard_paths(
         )
         .with_action("Pass the first shard (-00001-of-0000N.gguf) with all sibling shards in the same directory.")
     })?;
-    let dir = first_path.parent().unwrap_or_else(|| Path::new("."));
-    let mut paths = Vec::with_capacity(split_count as usize);
-    paths.push(first_path.to_path_buf());
     for s in 2..=split_count {
         paths.push(dir.join(format!("{prefix}-{s:05}-of-{split_count:05}.gguf")));
     }

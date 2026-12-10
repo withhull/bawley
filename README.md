@@ -74,7 +74,7 @@ Run `bawley pull --list` to see all 27 built-in catalog tags, or pull any Huggin
 | `qwen3.5:4b` | Qwen3.5 | `Q4_K_M` | ~2.7 GiB | `bawley pull qwen3.5:4b` |
 | `qwen3.5:9b` | Qwen3.5 | `Q4_K_M` | ~5.7 GiB | `bawley pull qwen3.5:9b` |
 | `qwen3.5:35b-a3b` | Qwen3.5 MoE | `Q4_K_M` | ~21 GiB | `bawley pull qwen3.5:35b-a3b` |
-| `qwen3.6:35b-a3b` | Qwen3.6 MoE | `Q4_K_M` | ~21 GiB | `bawley pull qwen3.6:35b-a3b` |
+| `qwen3.6:35b-a3b` | Qwen3.6 MoE | `UD-Q4_K_M` | ~21 GiB | `bawley pull qwen3.6:35b-a3b` |
 | `qwen3:4b-thinking` | Qwen3 Thinking | `Q4_K_M` | ~2.5 GiB | `bawley pull qwen3:4b-thinking` |
 | `qwen3-coder:30b` | Qwen3-Coder MoE | `Q4_K_M` | ~18.6 GiB | `bawley pull qwen3-coder:30b` |
 | `deepseek-r1:14b` | DeepSeek-R1 Thinking | `Q4_K_M` | ~9.0 GiB | `bawley pull deepseek-r1:14b` |
@@ -82,7 +82,7 @@ Run `bawley pull --list` to see all 27 built-in catalog tags, or pull any Huggin
 | `minimax-m2.5` | MiniMax-M2.5 MoE | `Q4_K_M` | sharded | `bawley pull minimax-m2.5` |
 
 Supported architectures: `gemma4`, `gpt-oss`, `deepseek4` (DeepSeek-V4 Sinkhorn mHC + CSA/LID + HCA), `deepseek41` (DeepSeek-V4.1-Flash lagged Sinkhorn mHC + shared compressed KV + off-GPU Engram PLE), `deepseek32` (DeepSeek-V3.2 DSA MLA), `deepseek2` (DeepSeek-V3/R1, GLM-4.7-Flash, Kimi-K2 MLA), `glm5-next` (GLM-5.3-Flash Sinkhorn mHC + KDA + K-Pool DSA MLA), `glm-dsa` (GLM-5 / 5.1 / 5.2 DSA MLA), `minimax-m2` (MiniMax-M2/M2.5/M2.7), `minimax-m3` (MiniMax-M3 MSA), `inkling2` & `inkling2_loop` (Inkling 2 / Looped Inkling 2 AttnRes ShortConv SiTU-MoE), `qwen4exp`, `qwen35`, `qwen35moe`, `qwen3`, `qwen3moe`, `qwen2`, `qwen2moe`, `deepseek`, `glm4`, `glm4moe`, `gemma3`, and `llama`.  
-Supported quantizations: `F32`, `F16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q4_K`, `Q5_K`, `Q6_K` on Metal (plus off-GPU `F8_E4M3` / host-streamed PLE/Engram tables for `gemma4`, `qwen4exp`, and `deepseek41`), single-file and multi-shard GGUF (`-00001-of-0000N.gguf`).
+Supported quantizations: `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, `Q6_K`, and `MXFP4` on Metal (plus off-GPU `F8_E4M3` / host-streamed PLE/Engram tables for `gemma4`, `qwen4exp`, and `deepseek41`), single-file and multi-shard GGUF (`-00001-of-0000N.gguf`).
 
 ## API
 

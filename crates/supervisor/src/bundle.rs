@@ -147,6 +147,8 @@ pub enum ChatTemplate {
     Gemma4,
     /// OpenAI GPT-OSS Harmony (`<|start|>system<|message|>...<|end|>`).
     Harmony,
+    /// MiniMax-M2 / M2.5 (`]~!b[]~b]system\n...[e~[\n]~b]user\n...[e~[\n]~b]ai\n<think>\n`).
+    MiniMax,
     /// Mistral Instruct (`[INST]` / `[/INST]`).
     Mistral,
 }
@@ -246,6 +248,13 @@ impl ChatTemplate {
         {
             return Some(ChatTemplate::Glm4);
         }
+        if declared.contains("]~b]system")
+            && declared.contains("]~b]user")
+            && declared.contains("]~b]ai")
+            && declared.contains("[e~[")
+        {
+            return Some(ChatTemplate::MiniMax);
+        }
         if declared.contains("[INST]") && declared.contains("[/INST]") {
             return Some(ChatTemplate::Mistral);
         }
@@ -263,6 +272,7 @@ impl ChatTemplate {
             ChatTemplate::Glm4 => "glm4",
             ChatTemplate::Gemma4 => "gemma4-turns",
             ChatTemplate::Harmony => "gpt-oss-harmony",
+            ChatTemplate::MiniMax => "minimax",
             ChatTemplate::Mistral => "mistral-inst",
         }
     }
@@ -292,6 +302,7 @@ impl ChatTemplate {
             ChatTemplate::Glm4 => Ok(render_glm4(messages, tools)),
             ChatTemplate::Gemma4 => Ok(render_gemma4(messages, tools)),
             ChatTemplate::Harmony => Ok(render_harmony(messages, tools)),
+            ChatTemplate::MiniMax => Ok(render_minimax(messages, tools)),
             ChatTemplate::Mistral => render_mistral(messages, tools),
         }
     }
@@ -308,6 +319,7 @@ impl ChatTemplate {
                 | ChatTemplate::Glm4
                 | ChatTemplate::Gemma4
                 | ChatTemplate::Harmony
+                | ChatTemplate::MiniMax
         )
     }
 }
@@ -1047,6 +1059,101 @@ fn render_harmony(messages: &[ChatMessageSpec], tools: &[ToolSpec]) -> String {
         }
     }
     out.push_str("<|start|>assistant");
+    out
+}
+
+/// MiniMax-M2 / M2.5 template (`]~!b[]~b]system\n...[e~[\n]~b]user\n...[e~[\n]~b]ai\n<think>\n`).
+fn render_minimax(messages: &[ChatMessageSpec], tools: &[ToolSpec]) -> String {
+    let mut out = String::from("]~!b[]~b]system\n");
+    let (sys_msg, conv) = match messages.first() {
+        Some(m) if m.role == ChatRole::System => (Some(m), &messages[1..]),
+        _ => (None, messages),
+    };
+    if let Some(sys) = sys_msg {
+        if !sys.content.is_empty() {
+            out.push_str(&sys.content);
+        } else {
+            out.push_str("You are a helpful assistant.");
+        }
+    } else {
+        out.push_str("You are a helpful assistant.");
+    }
+    if !tools.is_empty() {
+        out.push_str("\n\n# Tools\nYou may call one or more tools to assist with the user query.\nHere are the tools available in JSONSchema format:\n\n<tools>\n");
+        for tool in tools {
+            out.push_str("<tool>");
+            out.push_str(&tool.to_openai_json()["function"].to_string());
+            out.push_str("</tool>\n");
+        }
+        out.push_str("</tools>\n\nWhen making tool calls, use XML format to invoke tools and pass parameters:\n\n<minimax:tool_call>\n<invoke name=\"tool-name-1\">\n<parameter name=\"param-key-1\">param-value-1</parameter>\n</invoke>\n</minimax:tool_call>");
+    }
+    out.push_str("[e~[\n");
+
+    let last_user_idx = conv
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, m)| m.role == ChatRole::User)
+        .map(|(i, _)| i as isize)
+        .unwrap_or(-1);
+
+    for (idx, m) in conv.iter().enumerate() {
+        match m.role {
+            ChatRole::System => {}
+            ChatRole::User => {
+                out.push_str("]~b]user\n");
+                out.push_str(&m.content);
+                out.push_str("[e~[\n");
+            }
+            ChatRole::Assistant => {
+                out.push_str("]~b]ai\n");
+                let (reasoning, content) = split_reasoning(&m.content);
+                if !reasoning.is_empty() && (idx as isize) > last_user_idx {
+                    out.push_str("<think>\n");
+                    out.push_str(&reasoning);
+                    out.push_str("\n</think>\n\n");
+                }
+                if !content.is_empty() {
+                    out.push_str(&content);
+                }
+                if !m.tool_calls.is_empty() {
+                    out.push_str("\n<minimax:tool_call>\n");
+                    for tc in &m.tool_calls {
+                        out.push_str("<invoke name=\"");
+                        out.push_str(&tc.name);
+                        out.push_str("\">");
+                        if let Some(obj) = tc.arguments.as_object() {
+                            for (k, v) in obj {
+                                out.push_str("<parameter name=\"");
+                                out.push_str(k);
+                                out.push_str("\">");
+                                match v {
+                                    serde_json::Value::String(s) => out.push_str(s),
+                                    other => out.push_str(&other.to_string()),
+                                }
+                                out.push_str("</parameter>");
+                            }
+                        }
+                        out.push_str("</invoke>\n");
+                    }
+                    out.push_str("</minimax:tool_call>");
+                }
+                out.push_str("[e~[\n");
+            }
+            ChatRole::Tool => {
+                if idx == 0 || conv[idx - 1].role != ChatRole::Tool {
+                    out.push_str("]~b]tool");
+                }
+                out.push_str("\n<response>");
+                out.push_str(&m.content);
+                out.push_str("</response>");
+                if idx + 1 == conv.len() || conv[idx + 1].role != ChatRole::Tool {
+                    out.push_str("[e~[\n");
+                }
+            }
+        }
+    }
+    out.push_str("]~b]ai\n<think>\n");
     out
 }
 
@@ -2120,6 +2227,25 @@ mod tests {
         assert_eq!(
             p_l32.tool_calls[0].arguments,
             serde_json::json!({"city": "London"})
+        );
+    }
+
+    #[test]
+    fn minimax_template_recognized_and_rendered() {
+        let tpl = "{%- set x = 1 -%}]~!b[]~b]system\n]~b]user\n]~b]ai\n[e~[";
+        let recognized = ChatTemplate::recognize(tpl).expect("MiniMax recognized");
+        assert_eq!(recognized, ChatTemplate::MiniMax);
+        assert_eq!(recognized.id(), "minimax");
+        assert!(recognized.supports_tools());
+        let rendered = recognized
+            .render(&[
+                spec(ChatRole::System, "Be brief."),
+                spec(ChatRole::User, "hi"),
+            ])
+            .unwrap();
+        assert_eq!(
+            rendered,
+            "]~!b[]~b]system\nBe brief.[e~[\n]~b]user\nhi[e~[\n]~b]ai\n<think>\n"
         );
     }
 }

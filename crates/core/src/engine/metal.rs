@@ -422,11 +422,11 @@ impl Matrix {
                 format!("tensor {} is 1-D; vectors use the f32 path", t.index),
             ));
         }
-        if !matches!(type_id, 0 | 1 | 2 | 3 | 8 | 12 | 13 | 14) {
+        if !matches!(type_id, 0 | 1 | 2 | 3 | 6 | 7 | 8 | 12 | 13 | 14 | 30 | 39) {
             return Err(BawleyError::new(
                 ErrorCode::UnsupportedQuantization,
                 format!(
-                    "engine matrices must be F32, F16, Q8_0, Q4_0, Q4_1, Q4_K, Q5_K or Q6_K; tensor {} is type {type_id}",
+                    "engine matrices must be F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K or MXFP4; tensor {} is type {type_id}",
                     t.index
                 ),
             ));
@@ -599,6 +599,7 @@ impl Matrix {
             12 => ctx.q4_k_gemv(&self.buf, x, y, rows, cols),
             13 => ctx.q5_k_gemv(&self.buf, x, y, rows, cols),
             14 => ctx.q6_k_gemv(&self.buf, x, y, rows, cols),
+            6 | 7 | 30 | 39 => ctx.gemv_off(self.type_id, &self.buf, 0, x, 0, y, 0, rows, cols),
             other => Err(unsupported_type(other)),
         }
     }
@@ -673,6 +674,9 @@ impl Matrix {
                 12 => ctx.q4_k_gemm(&self.buf, x, y, rows, cols, n, x_off, y_off)?,
                 13 => ctx.q5_k_gemm(&self.buf, x, y, rows, cols, n, x_off, y_off)?,
                 14 => ctx.q6_k_gemm(&self.buf, x, y, rows, cols, n, x_off, y_off)?,
+                6 | 7 | 30 | 39 => {
+                    ctx.gemm_type(self.type_id, &self.buf, x, y, rows, cols, n, x_off, y_off)?
+                }
                 other => return Err(unsupported_type(other)),
             }
             t0 += n;
@@ -717,6 +721,14 @@ impl Matrix {
             12 => ctx.q4_k_row_f32(&self.buf, out, row, self.in_dim as u32, out_off),
             13 => ctx.q5_k_row_f32(&self.buf, out, row, self.in_dim as u32, out_off),
             14 => ctx.q6_k_row_f32(&self.buf, out, row, self.in_dim as u32, out_off),
+            6 | 7 | 30 | 39 => ctx.row_f32_type(
+                self.type_id,
+                &self.buf,
+                out,
+                row,
+                self.in_dim as u32,
+                out_off,
+            ),
             other => Err(unsupported_type(other)),
         }
     }
@@ -1241,7 +1253,7 @@ impl StackedMatrix {
                 ),
             ));
         }
-        if !matches!(type_id, 0 | 1 | 2 | 3 | 8 | 12 | 13 | 14) {
+        if !matches!(type_id, 0 | 1 | 2 | 3 | 6 | 7 | 8 | 12 | 13 | 14 | 30 | 39) {
             return Err(BawleyError::new(
                 ErrorCode::UnsupportedQuantization,
                 format!(
@@ -1316,7 +1328,7 @@ impl StackedMatrix {
                 ),
             ));
         };
-        if !matches!(type_id, 0 | 1 | 2 | 3 | 8 | 12 | 13 | 14) {
+        if !matches!(type_id, 0 | 1 | 2 | 3 | 6 | 7 | 8 | 12 | 13 | 14 | 30 | 39) {
             return Err(BawleyError::new(
                 ErrorCode::UnsupportedQuantization,
                 format!(
@@ -32449,5 +32461,204 @@ mod lookup_tests {
             hca_diff < 1e-4,
             "deepseek4 130-token HCA vs CPU oracle max_diff={hca_diff}"
         );
+    }
+
+    #[test]
+    fn metal_bf16_q5_mxfp4_kernels_match_cpu_dequant() {
+        use crate::tensor::dequant_into;
+        let gpu = Qwen35Gpu::open().expect("Metal device required");
+        let ctx = gpu.context();
+        let rows = 13u32;
+        let cols = 64u32;
+        let batch = 3u32;
+        let x_host: Vec<f32> = (0..(batch * cols) as usize)
+            .map(|i| (((i * 37 + 11) % 29) as f32 - 14.0) * 0.05)
+            .collect();
+        let x_buf = gpu.buffer(x_host.len() * 4).unwrap();
+        x_buf.upload(0, &f32_bytes(&x_host)).unwrap();
+
+        let make_f16_bits = |val: f32| -> [u8; 2] {
+            // Simple f32 -> f16 for exact power-of-2 / small scales
+            let bits = val.to_bits();
+            let sign = ((bits >> 31) & 1) as u16;
+            let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+            let mant = ((bits >> 13) & 0x3ff) as u16;
+            let h = if exp <= 0 {
+                sign << 15
+            } else {
+                (sign << 15) | ((exp as u16) << 10) | mant
+            };
+            h.to_le_bytes()
+        };
+
+        let cases: &[(u32, &str, Vec<u8>)] = &[
+            (
+                30,
+                "BF16",
+                (0..(rows * cols) as usize)
+                    .flat_map(|i| {
+                        let v = (((i * 19 + 5) % 41) as f32 - 20.0) * 0.125;
+                        ((v.to_bits() >> 16) as u16).to_le_bytes()
+                    })
+                    .collect(),
+            ),
+            (
+                6,
+                "Q5_0",
+                (0..(rows * (cols / 32)) as usize)
+                    .flat_map(|b| {
+                        let mut blk = [0u8; 22];
+                        let d = 0.0625 * (1.0 + (b % 5) as f32 * 0.25);
+                        blk[0..2].copy_from_slice(&make_f16_bits(d));
+                        let qh = (0xA5C3_1E79u32).wrapping_mul(b as u32 + 1);
+                        blk[2..6].copy_from_slice(&qh.to_le_bytes());
+                        for j in 0..16 {
+                            blk[6 + j] = ((b * 13 + j * 29 + 7) & 0xff) as u8;
+                        }
+                        blk
+                    })
+                    .collect(),
+            ),
+            (
+                7,
+                "Q5_1",
+                (0..(rows * (cols / 32)) as usize)
+                    .flat_map(|b| {
+                        let mut blk = [0u8; 24];
+                        let d = 0.03125 * (1.0 + (b % 4) as f32 * 0.5);
+                        let m = -0.25 + (b % 3) as f32 * 0.125;
+                        blk[0..2].copy_from_slice(&make_f16_bits(d));
+                        blk[2..4].copy_from_slice(&make_f16_bits(m));
+                        let qh = (0x5A3C_91E7u32).wrapping_mul(b as u32 + 3);
+                        blk[4..8].copy_from_slice(&qh.to_le_bytes());
+                        for j in 0..16 {
+                            blk[8 + j] = ((b * 17 + j * 31 + 3) & 0xff) as u8;
+                        }
+                        blk
+                    })
+                    .collect(),
+            ),
+            (
+                39,
+                "MXFP4",
+                (0..(rows * (cols / 32)) as usize)
+                    .flat_map(|b| {
+                        let mut blk = [0u8; 17];
+                        // E8M0 exponent near 123..127 (small powers of 2)
+                        blk[0] = (123 + (b % 5)) as u8;
+                        for j in 0..16 {
+                            blk[1 + j] = ((b * 23 + j * 11 + 5) & 0xff) as u8;
+                        }
+                        blk
+                    })
+                    .collect(),
+            ),
+        ];
+
+        for (type_id, name, raw) in cases {
+            let mut w_f32 = Vec::with_capacity((rows * cols) as usize);
+            dequant_into(*type_id, raw, &mut w_f32).unwrap();
+            assert_eq!(w_f32.len(), (rows * cols) as usize);
+
+            let w_buf = gpu.buffer(raw.len()).unwrap();
+            w_buf.upload(0, raw).unwrap();
+
+            // 1. gemv_off (at offset 0 and non-zero offset for row 2..)
+            let y_buf = gpu.buffer(rows as usize * 4).unwrap();
+            ctx.gemv_off(*type_id, &w_buf, 0, &x_buf, 0, &y_buf, 0, rows, cols)
+                .unwrap();
+            ctx.fence().unwrap();
+            let mut y_bytes = vec![0u8; rows as usize * 4];
+            y_buf.download(0, &mut y_bytes).unwrap();
+            let y_gpu: Vec<f32> = y_bytes
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            for r in 0..rows as usize {
+                let expected: f32 = (0..cols as usize)
+                    .map(|c| w_f32[r * cols as usize + c] * x_host[c])
+                    .sum();
+                let diff = (y_gpu[r] - expected).abs();
+                assert!(
+                    diff < 1e-4,
+                    "{name} gemv row {r}: gpu={} cpu={expected} diff={diff}",
+                    y_gpu[r]
+                );
+            }
+
+            // 2. gemm_type (batch = 3)
+            let ym_buf = gpu.buffer((batch * rows) as usize * 4).unwrap();
+            ctx.gemm_type(*type_id, &w_buf, &x_buf, &ym_buf, rows, cols, batch, 0, 0)
+                .unwrap();
+            ctx.fence().unwrap();
+            let mut ym_bytes = vec![0u8; (batch * rows) as usize * 4];
+            ym_buf.download(0, &mut ym_bytes).unwrap();
+            let ym_gpu: Vec<f32> = ym_bytes
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            for b in 0..batch as usize {
+                for r in 0..rows as usize {
+                    let expected: f32 = (0..cols as usize)
+                        .map(|c| w_f32[r * cols as usize + c] * x_host[b * cols as usize + c])
+                        .sum();
+                    let got = ym_gpu[b * rows as usize + r];
+                    let diff = (got - expected).abs();
+                    assert!(
+                        diff < 1e-4,
+                        "{name} gemm b={b} r={r}: gpu={got} cpu={expected} diff={diff}"
+                    );
+                }
+            }
+
+            // 3. row_f32_type
+            let row_idx = 5u32;
+            let row_buf = gpu.buffer(cols as usize * 4).unwrap();
+            ctx.row_f32_type(*type_id, &w_buf, &row_buf, row_idx, cols, 0)
+                .unwrap();
+            ctx.fence().unwrap();
+            let mut r_bytes = vec![0u8; cols as usize * 4];
+            row_buf.download(0, &mut r_bytes).unwrap();
+            let r_gpu: Vec<f32> = r_bytes
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            for c in 0..cols as usize {
+                let expected = w_f32[row_idx as usize * cols as usize + c];
+                assert!(
+                    (r_gpu[c] - expected).abs() < 1e-6,
+                    "{name} row_f32 c={c}: gpu={} cpu={expected}",
+                    r_gpu[c]
+                );
+            }
+
+            // 4. row_indirect_f32
+            let ids_buf = gpu.buffer(8).unwrap();
+            let ids = [9u32, 999u32];
+            ids_buf
+                .upload(
+                    0,
+                    &ids.iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect::<Vec<u8>>(),
+                )
+                .unwrap();
+            ctx.row_indirect_f32(&w_buf, *type_id, rows, cols, &ids_buf, 0, &row_buf)
+                .unwrap();
+            ctx.fence().unwrap();
+            row_buf.download(0, &mut r_bytes).unwrap();
+            let ri_gpu: Vec<f32> = r_bytes
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            for c in 0..cols as usize {
+                let expected = w_f32[9 * cols as usize + c];
+                assert!(
+                    (ri_gpu[c] - expected).abs() < 1e-6,
+                    "{name} row_indirect c={c}: gpu={} cpu={expected}",
+                    ri_gpu[c]
+                );
+            }
+        }
     }
 }

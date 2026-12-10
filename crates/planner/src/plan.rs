@@ -322,8 +322,8 @@ pub fn build_plan(
             policy,
         ));
         budgets.push((ExecutionMode::StreamedMoe, budget));
-    } else if adapter.traits.moe {
-        // MoE adapter but no expert tensors detected: adapter/artifact mismatch.
+    } else if adapter.traits.moe && !adapter.traits.dense {
+        // Pure MoE adapter but no expert tensors detected: adapter/artifact mismatch.
         plan.reason = format!(
             "adapter {} declares MoE routing but the artifact exposes no expert tensors",
             adapter.id
@@ -350,7 +350,7 @@ pub fn build_plan(
         let fits = budget.fits();
         let mut streamed_inputs = estimate_inputs;
         let reason = if fits {
-            let extra_resident = if !resident_fits && !adapter.traits.moe {
+            let extra_resident = if !resident_fits && split.moe_expert == 0 {
                 let headroom = request
                     .requested_budget
                     .bytes()
@@ -846,5 +846,24 @@ mod tests {
             .assumptions
             .iter()
             .any(|a| a.contains("synthetic output only")));
+    }
+
+    #[test]
+    fn dual_dense_and_moe_adapter_admits_dense_artifact_without_experts() {
+        let artifact = mock_artifact("gemma4", 800 * 1024 * 1024, 0, Some(mock_geometry(true)));
+        let adapter = registry().find("gemma4").unwrap().clone();
+        assert!(adapter.traits.dense && adapter.traits.moe);
+        let device = mock_device(8 * 1024 * 1024 * 1024);
+        let plan = build_plan(
+            &kernels(),
+            &artifact,
+            &adapter,
+            &device,
+            &request("4GiB", 2048, 256),
+            &CalibrationStore::default(),
+        )
+        .unwrap();
+        assert_eq!(plan.mode, ExecutionMode::Resident);
+        assert!(plan.rejection.is_none());
     }
 }

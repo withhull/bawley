@@ -6255,3 +6255,579 @@ kernel void ch_f32_gemm_mma_f16op(device const float *w [[buffer(0)]],
         }
     }
 }
+
+/* ---------- BF16 (type 30), Q5_0 (type 6), Q5_1 (type 7), MXFP4 (type 39) ---------- */
+
+static inline float ch_bf16_to_f32(ushort bits) {
+    return as_type<float>((uint)bits << 16u);
+}
+
+static inline float ch_e8m0_to_fp32_half(uchar x) {
+    uint bits = (x < 2u) ? (0x00200000u << x) : ((uint)(x - 1u) << 23u);
+    return as_type<float>(bits);
+}
+
+constant int8_t CH_KVALUES_MXFP4[16] = {
+    0, 1, 2, 3, 4, 6, 8, 12,
+    0, -1, -2, -3, -4, -6, -8, -12
+};
+
+kernel void ch_bf16_gemv(device const ushort *w [[buffer(0)]],
+                         device const float *x [[buffer(1)]],
+                         device float *y [[buffer(2)]],
+                         constant uint &rows [[buffer(3)]],
+                         constant uint &cols [[buffer(4)]],
+                         uint tg [[threadgroup_position_in_grid]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+    if (tg >= rows) {
+        return;
+    }
+    const device ushort *wrow = w + (size_t)tg * (size_t)cols;
+    float acc = 0.0f;
+    for (uint c = lane; c < cols; c += 32u) {
+        acc += ch_bf16_to_f32(wrow[c]) * x[c];
+    }
+    const float total = simd_sum(acc);
+    if (lane == 0u) {
+        y[tg] = total;
+    }
+}
+
+kernel void ch_bf16_gemm(device const ushort *w [[buffer(0)]],
+                         device const float *x [[buffer(1)]],
+                         device float *y [[buffer(2)]],
+                         constant uint &rows [[buffer(3)]],
+                         constant uint &cols [[buffer(4)]],
+                         constant uint &batch [[buffer(5)]],
+                         constant uint &x_off [[buffer(6)]],
+                         constant uint &y_off [[buffer(7)]],
+                         uint tg [[threadgroup_position_in_grid]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+    const uint row = tg / batch;
+    const uint b = tg % batch;
+    if (row >= rows || b >= batch) {
+        return;
+    }
+    const device ushort *wrow = w + (size_t)row * (size_t)cols;
+    const device float *xb = x + (size_t)x_off + (size_t)b * (size_t)cols;
+    float acc = 0.0f;
+    for (uint c = lane; c < cols; c += 32u) {
+        acc += ch_bf16_to_f32(wrow[c]) * xb[c];
+    }
+    const float total = simd_sum(acc);
+    if (lane == 0u) {
+        y[(size_t)y_off + (size_t)b * (size_t)rows + row] = total;
+    }
+}
+
+kernel void ch_bf16_row_f32(device const ushort *w [[buffer(0)]],
+                            device float *out [[buffer(1)]],
+                            constant uint &row [[buffer(2)]],
+                            constant uint &cols [[buffer(3)]],
+                            constant uint &out_off [[buffer(4)]],
+                            uint gid [[thread_position_in_grid]]) {
+    if (gid >= cols) {
+        return;
+    }
+    out[out_off + gid] = ch_bf16_to_f32(w[(size_t)row * (size_t)cols + gid]);
+}
+
+kernel void ch_bf16_row_indirect_f32(device const ushort *w [[buffer(0)]],
+                                     device float *out [[buffer(1)]],
+                                     device const uint *ids [[buffer(2)]],
+                                     constant uint &slot [[buffer(3)]],
+                                     constant uint &rows [[buffer(4)]],
+                                     constant uint &cols [[buffer(5)]],
+                                     uint gid [[thread_position_in_grid]]) {
+    if (gid >= cols) {
+        return;
+    }
+    const uint row = ids[slot];
+    if (row >= rows) {
+        out[gid] = 0.0f;
+        return;
+    }
+    out[gid] = ch_bf16_to_f32(w[(size_t)row * (size_t)cols + gid]);
+}
+
+/* Q5_0: [half d][uchar qh; 4][uchar qs; 16] = 22 bytes per 32 elements. */
+kernel void ch_q5_0_gemv(device const uchar *w [[buffer(0)]],
+                         device const float *x [[buffer(1)]],
+                         device float *y [[buffer(2)]],
+                         constant uint &rows [[buffer(3)]],
+                         constant uint &cols [[buffer(4)]],
+                         uint tg [[threadgroup_position_in_grid]],
+                         uint sg [[simdgroup_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+    const uint blocks = cols / 32u;
+    const size_t row_bytes = (size_t)blocks * 22u;
+    const uint first = (tg * CH_Q8_SG + sg) * CH_Q8_ROWS;
+    if (first >= rows) {
+        return;
+    }
+    const uint sub = lane % 4u;
+    const uint lane_blk = lane / 4u;
+    const uint j0 = (sub % 2u) * 8u;
+    const bool hi = sub >= 2u;
+
+    float acc[CH_Q8_ROWS] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint b = lane_blk; b < blocks; b += 8u) {
+        const device float *xb = x + (size_t)b * 32u + sub * 8u;
+        float xv[8];
+        for (uint k = 0; k < 8u; ++k) {
+            xv[k] = xb[k];
+        }
+        for (uint r = 0; r < CH_Q8_ROWS; ++r) {
+            const uint row = first + r;
+            if (row >= rows) {
+                break;
+            }
+            const device uchar *blk = w + (size_t)row * row_bytes + (size_t)b * 22u;
+            const float d = (float)(*(const device half *)blk);
+            const uint qh = (uint)blk[2] | ((uint)blk[3] << 8u) |
+                            ((uint)blk[4] << 16u) | ((uint)blk[5] << 24u);
+            const device uchar *qs = blk + 6u;
+            float s = 0.0f;
+            for (uint k = 0; k < 8u; ++k) {
+                const uint j = j0 + k;
+                uint q5;
+                if (!hi) {
+                    const uint xh = ((qh >> j) << 4u) & 0x10u;
+                    q5 = (qs[j] & 0x0fu) | xh;
+                } else {
+                    const uint xh = (qh >> (j + 12u)) & 0x10u;
+                    q5 = (qs[j] >> 4u) | xh;
+                }
+                s += ((float)((int)q5 - 16) * d) * xv[k];
+            }
+            acc[r] += s;
+        }
+    }
+    for (uint r = 0; r < CH_Q8_ROWS; ++r) {
+        const float total = simd_sum(acc[r]);
+        const uint row = first + r;
+        if (lane == 0u && row < rows) {
+            y[row] = total;
+        }
+    }
+}
+
+kernel void ch_q5_0_gemm(device const uchar *w [[buffer(0)]],
+                         device const float *x [[buffer(1)]],
+                         device float *y [[buffer(2)]],
+                         constant uint &rows [[buffer(3)]],
+                         constant uint &cols [[buffer(4)]],
+                         constant uint &batch [[buffer(5)]],
+                         constant uint &x_off [[buffer(6)]],
+                         constant uint &y_off [[buffer(7)]],
+                         uint tg [[threadgroup_position_in_grid]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+    const uint row = tg / batch;
+    const uint b_tok = tg % batch;
+    if (row >= rows || b_tok >= batch) {
+        return;
+    }
+    const uint blocks = cols / 32u;
+    const size_t row_bytes = (size_t)blocks * 22u;
+    const device uchar *wrow = w + (size_t)row * row_bytes;
+    const device float *xt = x + (size_t)x_off + (size_t)b_tok * (size_t)cols;
+    const uint sub = lane % 4u;
+    const uint lane_blk = lane / 4u;
+    const uint j0 = (sub % 2u) * 8u;
+    const bool hi = sub >= 2u;
+    float acc = 0.0f;
+    for (uint b = lane_blk; b < blocks; b += 8u) {
+        const device float *xb = xt + (size_t)b * 32u + sub * 8u;
+        const device uchar *blk = wrow + (size_t)b * 22u;
+        const float d = (float)(*(const device half *)blk);
+        const uint qh = (uint)blk[2] | ((uint)blk[3] << 8u) |
+                        ((uint)blk[4] << 16u) | ((uint)blk[5] << 24u);
+        const device uchar *qs = blk + 6u;
+        for (uint k = 0; k < 8u; ++k) {
+            const uint j = j0 + k;
+            uint q5;
+            if (!hi) {
+                const uint xh = ((qh >> j) << 4u) & 0x10u;
+                q5 = (qs[j] & 0x0fu) | xh;
+            } else {
+                const uint xh = (qh >> (j + 12u)) & 0x10u;
+                q5 = (qs[j] >> 4u) | xh;
+            }
+            acc += ((float)((int)q5 - 16) * d) * xb[k];
+        }
+    }
+    const float total = simd_sum(acc);
+    if (lane == 0u) {
+        y[(size_t)y_off + (size_t)b_tok * (size_t)rows + row] = total;
+    }
+}
+
+kernel void ch_q5_0_row_f32(device const uchar *w [[buffer(0)]],
+                            device float *out [[buffer(1)]],
+                            constant uint &row [[buffer(2)]],
+                            constant uint &cols [[buffer(3)]],
+                            constant uint &out_off [[buffer(4)]],
+                            uint gid [[thread_position_in_grid]]) {
+    if (gid >= cols) {
+        return;
+    }
+    const uint blocks = cols / 32u;
+    const device uchar *blk = w + ((size_t)row * (size_t)blocks + gid / 32u) * 22u;
+    const float d = (float)(*(const device half *)blk);
+    const uint qh = (uint)blk[2] | ((uint)blk[3] << 8u) |
+                    ((uint)blk[4] << 16u) | ((uint)blk[5] << 24u);
+    const uint elem = gid % 32u;
+    uint q5;
+    if (elem < 16u) {
+        const uint xh = ((qh >> elem) << 4u) & 0x10u;
+        q5 = (blk[6u + elem] & 0x0fu) | xh;
+    } else {
+        const uint j = elem - 16u;
+        const uint xh = (qh >> (j + 12u)) & 0x10u;
+        q5 = (blk[6u + j] >> 4u) | xh;
+    }
+    out[out_off + gid] = (float)((int)q5 - 16) * d;
+}
+
+kernel void ch_q5_0_row_indirect_f32(device const uchar *w [[buffer(0)]],
+                                     device float *out [[buffer(1)]],
+                                     device const uint *ids [[buffer(2)]],
+                                     constant uint &slot [[buffer(3)]],
+                                     constant uint &rows [[buffer(4)]],
+                                     constant uint &cols [[buffer(5)]],
+                                     uint gid [[thread_position_in_grid]]) {
+    if (gid >= cols) {
+        return;
+    }
+    const uint row = ids[slot];
+    if (row >= rows) {
+        out[gid] = 0.0f;
+        return;
+    }
+    const uint blocks = cols / 32u;
+    const device uchar *blk = w + ((size_t)row * (size_t)blocks + gid / 32u) * 22u;
+    const float d = (float)(*(const device half *)blk);
+    const uint qh = (uint)blk[2] | ((uint)blk[3] << 8u) |
+                    ((uint)blk[4] << 16u) | ((uint)blk[5] << 24u);
+    const uint elem = gid % 32u;
+    uint q5;
+    if (elem < 16u) {
+        const uint xh = ((qh >> elem) << 4u) & 0x10u;
+        q5 = (blk[6u + elem] & 0x0fu) | xh;
+    } else {
+        const uint j = elem - 16u;
+        const uint xh = (qh >> (j + 12u)) & 0x10u;
+        q5 = (blk[6u + j] >> 4u) | xh;
+    }
+    out[gid] = (float)((int)q5 - 16) * d;
+}
+
+/* Q5_1: [half d][half m][uchar qh; 4][uchar qs; 16] = 24 bytes per 32 elements. */
+kernel void ch_q5_1_gemv(device const uchar *w [[buffer(0)]],
+                         device const float *x [[buffer(1)]],
+                         device float *y [[buffer(2)]],
+                         constant uint &rows [[buffer(3)]],
+                         constant uint &cols [[buffer(4)]],
+                         uint tg [[threadgroup_position_in_grid]],
+                         uint sg [[simdgroup_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+    const uint blocks = cols / 32u;
+    const size_t row_bytes = (size_t)blocks * 24u;
+    const uint first = (tg * CH_Q8_SG + sg) * CH_Q8_ROWS;
+    if (first >= rows) {
+        return;
+    }
+    const uint sub = lane % 4u;
+    const uint lane_blk = lane / 4u;
+    const uint j0 = (sub % 2u) * 8u;
+    const bool hi = sub >= 2u;
+
+    float acc[CH_Q8_ROWS] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint b = lane_blk; b < blocks; b += 8u) {
+        const device float *xb = x + (size_t)b * 32u + sub * 8u;
+        float xv[8];
+        for (uint k = 0; k < 8u; ++k) {
+            xv[k] = xb[k];
+        }
+        for (uint r = 0; r < CH_Q8_ROWS; ++r) {
+            const uint row = first + r;
+            if (row >= rows) {
+                break;
+            }
+            const device uchar *blk = w + (size_t)row * row_bytes + (size_t)b * 24u;
+            const float d = (float)(*(const device half *)blk);
+            const float m = (float)(*(const device half *)(blk + 2u));
+            const uint qh = (uint)blk[4] | ((uint)blk[5] << 8u) |
+                            ((uint)blk[6] << 16u) | ((uint)blk[7] << 24u);
+            const device uchar *qs = blk + 8u;
+            float s = 0.0f;
+            for (uint k = 0; k < 8u; ++k) {
+                const uint j = j0 + k;
+                uint q5;
+                if (!hi) {
+                    const uint xh = ((qh >> j) << 4u) & 0x10u;
+                    q5 = (qs[j] & 0x0fu) | xh;
+                } else {
+                    const uint xh = (qh >> (j + 12u)) & 0x10u;
+                    q5 = (qs[j] >> 4u) | xh;
+                }
+                s += ((float)q5 * d + m) * xv[k];
+            }
+            acc[r] += s;
+        }
+    }
+    for (uint r = 0; r < CH_Q8_ROWS; ++r) {
+        const float total = simd_sum(acc[r]);
+        const uint row = first + r;
+        if (lane == 0u && row < rows) {
+            y[row] = total;
+        }
+    }
+}
+
+kernel void ch_q5_1_gemm(device const uchar *w [[buffer(0)]],
+                         device const float *x [[buffer(1)]],
+                         device float *y [[buffer(2)]],
+                         constant uint &rows [[buffer(3)]],
+                         constant uint &cols [[buffer(4)]],
+                         constant uint &batch [[buffer(5)]],
+                         constant uint &x_off [[buffer(6)]],
+                         constant uint &y_off [[buffer(7)]],
+                         uint tg [[threadgroup_position_in_grid]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+    const uint row = tg / batch;
+    const uint b_tok = tg % batch;
+    if (row >= rows || b_tok >= batch) {
+        return;
+    }
+    const uint blocks = cols / 32u;
+    const size_t row_bytes = (size_t)blocks * 24u;
+    const device uchar *wrow = w + (size_t)row * row_bytes;
+    const device float *xt = x + (size_t)x_off + (size_t)b_tok * (size_t)cols;
+    const uint sub = lane % 4u;
+    const uint lane_blk = lane / 4u;
+    const uint j0 = (sub % 2u) * 8u;
+    const bool hi = sub >= 2u;
+    float acc = 0.0f;
+    for (uint b = lane_blk; b < blocks; b += 8u) {
+        const device float *xb = xt + (size_t)b * 32u + sub * 8u;
+        const device uchar *blk = wrow + (size_t)b * 24u;
+        const float d = (float)(*(const device half *)blk);
+        const float m = (float)(*(const device half *)(blk + 2u));
+        const uint qh = (uint)blk[4] | ((uint)blk[5] << 8u) |
+                        ((uint)blk[6] << 16u) | ((uint)blk[7] << 24u);
+        const device uchar *qs = blk + 8u;
+        for (uint k = 0; k < 8u; ++k) {
+            const uint j = j0 + k;
+            uint q5;
+            if (!hi) {
+                const uint xh = ((qh >> j) << 4u) & 0x10u;
+                q5 = (qs[j] & 0x0fu) | xh;
+            } else {
+                const uint xh = (qh >> (j + 12u)) & 0x10u;
+                q5 = (qs[j] >> 4u) | xh;
+            }
+            acc += ((float)q5 * d + m) * xb[k];
+        }
+    }
+    const float total = simd_sum(acc);
+    if (lane == 0u) {
+        y[(size_t)y_off + (size_t)b_tok * (size_t)rows + row] = total;
+    }
+}
+
+kernel void ch_q5_1_row_f32(device const uchar *w [[buffer(0)]],
+                            device float *out [[buffer(1)]],
+                            constant uint &row [[buffer(2)]],
+                            constant uint &cols [[buffer(3)]],
+                            constant uint &out_off [[buffer(4)]],
+                            uint gid [[thread_position_in_grid]]) {
+    if (gid >= cols) {
+        return;
+    }
+    const uint blocks = cols / 32u;
+    const device uchar *blk = w + ((size_t)row * (size_t)blocks + gid / 32u) * 24u;
+    const float d = (float)(*(const device half *)blk);
+    const float m = (float)(*(const device half *)(blk + 2u));
+    const uint qh = (uint)blk[4] | ((uint)blk[5] << 8u) |
+                    ((uint)blk[6] << 16u) | ((uint)blk[7] << 24u);
+    const uint elem = gid % 32u;
+    uint q5;
+    if (elem < 16u) {
+        const uint xh = ((qh >> elem) << 4u) & 0x10u;
+        q5 = (blk[8u + elem] & 0x0fu) | xh;
+    } else {
+        const uint j = elem - 16u;
+        const uint xh = (qh >> (j + 12u)) & 0x10u;
+        q5 = (blk[8u + j] >> 4u) | xh;
+    }
+    out[out_off + gid] = (float)q5 * d + m;
+}
+
+kernel void ch_q5_1_row_indirect_f32(device const uchar *w [[buffer(0)]],
+                                     device float *out [[buffer(1)]],
+                                     device const uint *ids [[buffer(2)]],
+                                     constant uint &slot [[buffer(3)]],
+                                     constant uint &rows [[buffer(4)]],
+                                     constant uint &cols [[buffer(5)]],
+                                     uint gid [[thread_position_in_grid]]) {
+    if (gid >= cols) {
+        return;
+    }
+    const uint row = ids[slot];
+    if (row >= rows) {
+        out[gid] = 0.0f;
+        return;
+    }
+    const uint blocks = cols / 32u;
+    const device uchar *blk = w + ((size_t)row * (size_t)blocks + gid / 32u) * 24u;
+    const float d = (float)(*(const device half *)blk);
+    const float m = (float)(*(const device half *)(blk + 2u));
+    const uint qh = (uint)blk[4] | ((uint)blk[5] << 8u) |
+                    ((uint)blk[6] << 16u) | ((uint)blk[7] << 24u);
+    const uint elem = gid % 32u;
+    uint q5;
+    if (elem < 16u) {
+        const uint xh = ((qh >> elem) << 4u) & 0x10u;
+        q5 = (blk[8u + elem] & 0x0fu) | xh;
+    } else {
+        const uint j = elem - 16u;
+        const uint xh = (qh >> (j + 12u)) & 0x10u;
+        q5 = (blk[8u + j] >> 4u) | xh;
+    }
+    out[gid] = (float)q5 * d + m;
+}
+
+/* MXFP4: [uchar e][uchar qs; 16] = 17 bytes per 32 elements. */
+kernel void ch_mxfp4_gemv(device const uchar *w [[buffer(0)]],
+                          device const float *x [[buffer(1)]],
+                          device float *y [[buffer(2)]],
+                          constant uint &rows [[buffer(3)]],
+                          constant uint &cols [[buffer(4)]],
+                          uint tg [[threadgroup_position_in_grid]],
+                          uint sg [[simdgroup_index_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]]) {
+    const uint blocks = cols / 32u;
+    const size_t row_bytes = (size_t)blocks * 17u;
+    const uint first = (tg * CH_Q8_SG + sg) * CH_Q8_ROWS;
+    if (first >= rows) {
+        return;
+    }
+    const uint sub = lane % 4u;
+    const uint lane_blk = lane / 4u;
+    const uint j0 = (sub % 2u) * 8u;
+    const bool hi = sub >= 2u;
+
+    float acc[CH_Q8_ROWS] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint b = lane_blk; b < blocks; b += 8u) {
+        const device float *xb = x + (size_t)b * 32u + sub * 8u;
+        float xv[8];
+        for (uint k = 0; k < 8u; ++k) {
+            xv[k] = xb[k];
+        }
+        for (uint r = 0; r < CH_Q8_ROWS; ++r) {
+            const uint row = first + r;
+            if (row >= rows) {
+                break;
+            }
+            const device uchar *blk = w + (size_t)row * row_bytes + (size_t)b * 17u;
+            const float d = ch_e8m0_to_fp32_half(blk[0]);
+            const device uchar *qs = blk + 1u;
+            float s = 0.0f;
+            for (uint k = 0; k < 8u; ++k) {
+                const uint j = j0 + k;
+                const uint nib = hi ? (qs[j] >> 4u) : (qs[j] & 0x0fu);
+                s += ((float)CH_KVALUES_MXFP4[nib] * d) * xv[k];
+            }
+            acc[r] += s;
+        }
+    }
+    for (uint r = 0; r < CH_Q8_ROWS; ++r) {
+        const float total = simd_sum(acc[r]);
+        const uint row = first + r;
+        if (lane == 0u && row < rows) {
+            y[row] = total;
+        }
+    }
+}
+
+kernel void ch_mxfp4_gemm(device const uchar *w [[buffer(0)]],
+                          device const float *x [[buffer(1)]],
+                          device float *y [[buffer(2)]],
+                          constant uint &rows [[buffer(3)]],
+                          constant uint &cols [[buffer(4)]],
+                          constant uint &batch [[buffer(5)]],
+                          constant uint &x_off [[buffer(6)]],
+                          constant uint &y_off [[buffer(7)]],
+                          uint tg [[threadgroup_position_in_grid]],
+                          uint lane [[thread_index_in_simdgroup]]) {
+    const uint row = tg / batch;
+    const uint b_tok = tg % batch;
+    if (row >= rows || b_tok >= batch) {
+        return;
+    }
+    const uint blocks = cols / 32u;
+    const size_t row_bytes = (size_t)blocks * 17u;
+    const device uchar *wrow = w + (size_t)row * row_bytes;
+    const device float *xt = x + (size_t)x_off + (size_t)b_tok * (size_t)cols;
+    const uint sub = lane % 4u;
+    const uint lane_blk = lane / 4u;
+    const uint j0 = (sub % 2u) * 8u;
+    const bool hi = sub >= 2u;
+    float acc = 0.0f;
+    for (uint b = lane_blk; b < blocks; b += 8u) {
+        const device float *xb = xt + (size_t)b * 32u + sub * 8u;
+        const device uchar *blk = wrow + (size_t)b * 17u;
+        const float d = ch_e8m0_to_fp32_half(blk[0]);
+        const device uchar *qs = blk + 1u;
+        for (uint k = 0; k < 8u; ++k) {
+            const uint j = j0 + k;
+            const uint nib = hi ? (qs[j] >> 4u) : (qs[j] & 0x0fu);
+            acc += ((float)CH_KVALUES_MXFP4[nib] * d) * xb[k];
+        }
+    }
+    const float total = simd_sum(acc);
+    if (lane == 0u) {
+        y[(size_t)y_off + (size_t)b_tok * (size_t)rows + row] = total;
+    }
+}
+
+kernel void ch_mxfp4_row_f32(device const uchar *w [[buffer(0)]],
+                             device float *out [[buffer(1)]],
+                             constant uint &row [[buffer(2)]],
+                             constant uint &cols [[buffer(3)]],
+                             constant uint &out_off [[buffer(4)]],
+                             uint gid [[thread_position_in_grid]]) {
+    if (gid >= cols) {
+        return;
+    }
+    const uint blocks = cols / 32u;
+    const device uchar *blk = w + ((size_t)row * (size_t)blocks + gid / 32u) * 17u;
+    const float d = ch_e8m0_to_fp32_half(blk[0]);
+    const uint elem = gid % 32u;
+    const uint nib = elem < 16u ? (blk[1u + elem] & 0x0fu) : (blk[1u + elem - 16u] >> 4u);
+    out[out_off + gid] = (float)CH_KVALUES_MXFP4[nib] * d;
+}
+
+kernel void ch_mxfp4_row_indirect_f32(device const uchar *w [[buffer(0)]],
+                                      device float *out [[buffer(1)]],
+                                      device const uint *ids [[buffer(2)]],
+                                      constant uint &slot [[buffer(3)]],
+                                      constant uint &rows [[buffer(4)]],
+                                      constant uint &cols [[buffer(5)]],
+                                      uint gid [[thread_position_in_grid]]) {
+    if (gid >= cols) {
+        return;
+    }
+    const uint row = ids[slot];
+    if (row >= rows) {
+        out[gid] = 0.0f;
+        return;
+    }
+    const uint blocks = cols / 32u;
+    const device uchar *blk = w + ((size_t)row * (size_t)blocks + gid / 32u) * 17u;
+    const float d = ch_e8m0_to_fp32_half(blk[0]);
+    const uint elem = gid % 32u;
+    const uint nib = elem < 16u ? (blk[1u + elem] & 0x0fu) : (blk[1u + elem - 16u] >> 4u);
+    out[gid] = (float)CH_KVALUES_MXFP4[nib] * d;
+}

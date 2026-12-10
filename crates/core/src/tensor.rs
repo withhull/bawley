@@ -56,13 +56,28 @@ fn read_u16(bytes: &[u8], offset: usize) -> u16 {
     u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
 }
 
-/// Types Stage 0 executes (plus F8_E4M3 for host-streamed lookup tables).
+/// Convert OCP MXFP4 E8M0 exponent byte to `0.5 * 2^(x - 127)` (`GGML_E8M0_TO_FP32_HALF`).
+pub fn e8m0_to_fp32_half(x: u8) -> f32 {
+    let bits: u32 = if x < 2 {
+        0x0020_0000u32 << x
+    } else {
+        ((x - 1) as u32) << 23
+    };
+    f32::from_bits(bits)
+}
+
+const KVALUES_MXFP4: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+
+/// Types Bawley executes (plus F8_E4M3 for host-streamed lookup tables).
 pub fn is_supported(type_id: u32) -> bool {
-    matches!(type_id, 0 | 1 | 2 | 3 | 8 | 12 | 13 | 14 | 30 | 43)
+    matches!(
+        type_id,
+        0 | 1 | 2 | 3 | 6 | 7 | 8 | 12 | 13 | 14 | 30 | 39 | 43
+    )
 }
 
 pub fn supported_type_names() -> &'static str {
-    "F32, F16, BF16, F8_E4M3, Q8_0, Q4_0, Q4_1, Q4_K, Q5_K, Q6_K"
+    "F32, F16, BF16, F8_E4M3, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K, MXFP4"
 }
 
 /// Decode one 6-bit (scale, min) pair from a Q4_K/Q5_K scale block
@@ -154,6 +169,62 @@ pub fn dequant_into(type_id: u32, bytes: &[u8], out: &mut Vec<f32>) -> Result<us
                 }
                 for &b in qs {
                     out.push(d * ((b >> 4) as i32 - 8) as f32);
+                }
+            }
+        }
+        6 => {
+            // Q5_0: [f16 d][u8 qh; 4][u8 qs; 16] (22 bytes per 32 elements).
+            let (chunks, rest) = bytes.as_chunks::<22>();
+            debug_assert!(rest.is_empty(), "block-aligned above");
+            for block in chunks {
+                let d = f16_to_f32(read_u16(block, 0));
+                let qh = u32::from_le_bytes([block[2], block[3], block[4], block[5]]);
+                let qs = &block[6..22];
+                for (j, &b) in qs.iter().enumerate() {
+                    let xh = ((qh >> j) << 4) & 0x10;
+                    let x0 = (((b & 0x0f) as u32 | xh) as i32) - 16;
+                    out.push(d * x0 as f32);
+                }
+                for (j, &b) in qs.iter().enumerate() {
+                    let xh = (qh >> (j + 12)) & 0x10;
+                    let x1 = (((b >> 4) as u32 | xh) as i32) - 16;
+                    out.push(d * x1 as f32);
+                }
+            }
+        }
+        7 => {
+            // Q5_1: [f16 d][f16 m][u8 qh; 4][u8 qs; 16] (24 bytes per 32 elements).
+            let (chunks, rest) = bytes.as_chunks::<24>();
+            debug_assert!(rest.is_empty(), "block-aligned above");
+            for block in chunks {
+                let d = f16_to_f32(read_u16(block, 0));
+                let m = f16_to_f32(read_u16(block, 2));
+                let qh = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
+                let qs = &block[8..24];
+                for (j, &b) in qs.iter().enumerate() {
+                    let xh = ((qh >> j) << 4) & 0x10;
+                    let x0 = (b & 0x0f) as u32 | xh;
+                    out.push(d * x0 as f32 + m);
+                }
+                for (j, &b) in qs.iter().enumerate() {
+                    let xh = (qh >> (j + 12)) & 0x10;
+                    let x1 = (b >> 4) as u32 | xh;
+                    out.push(d * x1 as f32 + m);
+                }
+            }
+        }
+        39 => {
+            // MXFP4: [u8 e][u8 qs; 16] (17 bytes per 32 elements).
+            let (chunks, rest) = bytes.as_chunks::<17>();
+            debug_assert!(rest.is_empty(), "block-aligned above");
+            for block in chunks {
+                let d = e8m0_to_fp32_half(block[0]);
+                let qs = &block[1..17];
+                for &b in qs {
+                    out.push(d * (KVALUES_MXFP4[(b & 0x0f) as usize] as f32));
+                }
+                for &b in qs {
+                    out.push(d * (KVALUES_MXFP4[(b >> 4) as usize] as f32));
                 }
             }
         }

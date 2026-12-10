@@ -53,6 +53,9 @@ impl ArtifactEncoder {
                 bawley_core::tokenizer::TokenizerModel::SentencePiece => {
                     "bawley native SentencePiece BPE (validated against llama.cpp goldens)"
                 }
+                bawley_core::tokenizer::TokenizerModel::Gemma4Bpe => {
+                    "bawley native Gemma 4 BPE (validated against llama.cpp goldens)"
+                }
             },
         }
     }

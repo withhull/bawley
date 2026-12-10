@@ -531,7 +531,7 @@ impl InferenceBackend for BawleyCore {
             false
         };
         let post_len = artifact_file.metadata().map_err(BawleyError::from)?.len();
-        if post_len != artifact.file_bytes {
+        if post_len != expected_primary_len {
             return Err(BawleyError::new(
                 ErrorCode::IntegrityFailure,
                 format!(

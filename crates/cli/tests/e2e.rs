@@ -1993,6 +1993,7 @@ fn pull_with_sha256_verification_and_direct_gguf_default_metal_run() {
                 .lines()
                 .next()
                 .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|p| p.split('?').next())
                 .unwrap_or("");
             if path == "/api/models/testorg/good-repo/tree/main" {
                 let body = serde_json::json!([{

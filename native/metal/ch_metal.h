@@ -637,12 +637,26 @@ int ch_metal_qwen35_attention_off(ch_metal_ctx *ctx, ch_metal_buffer *q, uint32_
                                   char *err, size_t err_cap);
 
 /* Offset-aware GEMV over any supported GGML weight type_id (0=F32, 1=F16,
- * 2=Q4_0, 3=Q4_1, 8=Q8_0, 12=Q4_K, 13=Q5_K, 14=Q6_K) for MoE stacked expert
- * slices and streamed-layer staging buffers. */
+ * 2=Q4_0, 3=Q4_1, 6=Q5_0, 7=Q5_1, 8=Q8_0, 12=Q4_K, 13=Q5_K, 14=Q6_K,
+ * 30=BF16, 39=MXFP4) for MoE stacked expert slices and streamed-layer
+ * staging buffers. */
 int ch_metal_gemv_off(ch_metal_ctx *ctx, uint32_t type_id, ch_metal_buffer *w, uint64_t w_off_bytes,
                       ch_metal_buffer *x, uint64_t x_off_bytes, ch_metal_buffer *y,
                       uint64_t y_off_bytes, uint32_t rows, uint32_t cols, char *err,
                       size_t err_cap);
+
+/* Dequantize row `row` of a matrix of GGML `type_id` (6=Q5_0, 7=Q5_1,
+ * 30=BF16, 39=MXFP4) into `out[out_off..out_off+cols]`. */
+int ch_metal_row_f32_type(ch_metal_ctx *ctx, uint32_t type_id, ch_metal_buffer *w,
+                          ch_metal_buffer *out, uint32_t row, uint32_t cols, uint32_t out_off,
+                          char *err, size_t err_cap);
+
+/* Batched matmul Y[b, :] = W . X[b, :] for GGML `type_id` (6=Q5_0, 7=Q5_1,
+ * 30=BF16, 39=MXFP4), for any batch >= 1. */
+int ch_metal_gemm_type(ch_metal_ctx *ctx, uint32_t type_id, ch_metal_buffer *w,
+                       ch_metal_buffer *x, ch_metal_buffer *y, uint32_t rows, uint32_t cols,
+                       uint32_t batch, uint32_t x_off, uint32_t y_off, char *err,
+                       size_t err_cap);
 
 /* Offset-aware f32 AXPY: y[y_off..] += alpha * a[a_off..] over n f32 elems. */
 int ch_metal_f32_axpy_off(ch_metal_ctx *ctx, ch_metal_buffer *a, uint64_t a_off_bytes,

@@ -576,6 +576,33 @@ mod imp {
             err_cap: usize,
         ) -> c_int;
         #[allow(clippy::too_many_arguments)]
+        pub fn ch_metal_row_f32_type(
+            ctx: *mut TmMetalCtx,
+            type_id: u32,
+            w: *mut TmMetalBuffer,
+            out: *mut TmMetalBuffer,
+            row: u32,
+            cols: u32,
+            out_off: u32,
+            err: *mut c_char,
+            err_cap: usize,
+        ) -> c_int;
+        #[allow(clippy::too_many_arguments)]
+        pub fn ch_metal_gemm_type(
+            ctx: *mut TmMetalCtx,
+            type_id: u32,
+            w: *mut TmMetalBuffer,
+            x: *mut TmMetalBuffer,
+            y: *mut TmMetalBuffer,
+            rows: u32,
+            cols: u32,
+            batch: u32,
+            x_off: u32,
+            y_off: u32,
+            err: *mut c_char,
+            err_cap: usize,
+        ) -> c_int;
+        #[allow(clippy::too_many_arguments)]
         pub fn ch_metal_f32_axpy_off(
             ctx: *mut TmMetalCtx,
             a: *mut TmMetalBuffer,
@@ -3070,8 +3097,9 @@ impl MetalContext {
     }
 
     /// Offset-aware GEMV over any supported GGML weight `type_id` (`0=F32`,
-    /// `1=F16`, `2=Q4_0`, `3=Q4_1`, `8=Q8_0`, `12=Q4_K`, `13=Q5_K`, `14=Q6_K`),
-    /// binding `w`, `x`, and `y` at explicit byte offsets.
+    /// `1=F16`, `2=Q4_0`, `3=Q4_1`, `6=Q5_0`, `7=Q5_1`, `8=Q8_0`, `12=Q4_K`,
+    /// `13=Q5_K`, `14=Q6_K`, `30=BF16`, `39=MXFP4`), binding `w`, `x`, and `y`
+    /// at explicit byte offsets.
     #[allow(clippy::too_many_arguments)]
     pub fn gemv_off(
         &self,
@@ -3104,6 +3132,81 @@ impl MetalContext {
                     y_off_bytes,
                     rows,
                     cols,
+                    err.as_mut_ptr(),
+                    ERR_CAP,
+                )
+            };
+            (code, err)
+        })
+    }
+
+    /// Dequantize row `row` of a packed matrix of GGML `type_id` (`6=Q5_0`,
+    /// `7=Q5_1`, `30=BF16`, `39=MXFP4`) into `out[out_off..out_off+cols]`.
+    pub fn row_f32_type(
+        &self,
+        type_id: u32,
+        w: &MetalBuffer,
+        out: &MetalBuffer,
+        row: u32,
+        cols: u32,
+        out_off: u32,
+    ) -> Result<()> {
+        self.check_pair(w, out)?;
+        let (wc, oc) = (w.raw, out.raw);
+        self.operate("row_f32_type", move |ctx| {
+            let mut err = [0 as c_char; ERR_CAP];
+            // SAFETY: raw handles were validated against this context.
+            let code = unsafe {
+                imp::ch_metal_row_f32_type(
+                    ctx,
+                    type_id,
+                    wc,
+                    oc,
+                    row,
+                    cols,
+                    out_off,
+                    err.as_mut_ptr(),
+                    ERR_CAP,
+                )
+            };
+            (code, err)
+        })
+    }
+
+    /// Batched GEMM `Y[b, :] = W . X[b, :]` for GGML `type_id` (`6=Q5_0`,
+    /// `7=Q5_1`, `30=BF16`, `39=MXFP4`) for any `batch >= 1`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_type(
+        &self,
+        type_id: u32,
+        w: &MetalBuffer,
+        x: &MetalBuffer,
+        y: &MetalBuffer,
+        rows: u32,
+        cols: u32,
+        batch: u32,
+        x_off: u32,
+        y_off: u32,
+    ) -> Result<()> {
+        for b in [w, x, y] {
+            self.check_buffer(b)?;
+        }
+        let (wc, xc, yc) = (w.raw, x.raw, y.raw);
+        self.operate("gemm_type", move |ctx| {
+            let mut err = [0 as c_char; ERR_CAP];
+            // SAFETY: raw handles were validated against this context.
+            let code = unsafe {
+                imp::ch_metal_gemm_type(
+                    ctx,
+                    type_id,
+                    wc,
+                    xc,
+                    yc,
+                    rows,
+                    cols,
+                    batch,
+                    x_off,
+                    y_off,
                     err.as_mut_ptr(),
                     ERR_CAP,
                 )

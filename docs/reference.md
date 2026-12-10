@@ -93,13 +93,13 @@ By default, `bawley serve` binds loopback (`127.0.0.1:8378`), creates `<data-dir
 | `gemma3` | Gemma 3 text (sliding-window + global) | Resident + `StreamedDense` | SentencePiece BPE (`llama`) |
 | `llama` | Llama 3.1 / 3.2, Mistral, DeepSeek-R1-Distill-Llama | Resident + `StreamedDense` | Byte-level BPE (`llama-bpe`/`llama3`) |
 
-Built-in chat templates: `gemma4-turns` (tools), `gpt-oss-harmony` (tools), `qwen3-chatml` (tools), `qwen35-chatml` (tools), `chatml` (tools), `deepseek-r1` (tools), `glm4` (tools), `llama32-instruct` (tools), `gemma3-turns`, and `mistral-inst`. Unrecognized or malformed chat templates are refused explicitly.
+Built-in chat templates: `gemma4-turns` (tools), `gpt-oss-harmony` (tools), `qwen3-chatml` (tools), `qwen35-chatml` (tools), `chatml` (tools), `deepseek-r1` (tools), `glm4` (tools), `minimax` (tools), `llama32-instruct` (tools), `gemma3-turns`, and `mistral-inst`. Unrecognized or malformed chat templates are refused explicitly.
 
 ### Quantization Formats
 
-- **Metal**: `F32`, `F16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q4_K`, `Q5_K`, `Q6_K`.
+- **Metal**: `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, `Q6_K`, `MXFP4`.
 - **Host-streamed off-GPU tables**: `F8_E4M3` (plus all supported dequant types, e.g., `qwen4exp`, `gemma4`, and `deepseek41` `per_layer_token_embd.weight` — zero GPU VRAM).
-- **CPU (scalar oracle + aarch64 NEON)**: `F32`, `F16`, `BF16`, `F8_E4M3`, `Q8_0`, `Q4_0`, `Q4_1`, `Q4_K`, `Q5_K`, `Q6_K`.
+- **CPU (scalar oracle + aarch64 NEON)**: `F32`, `F16`, `BF16`, `F8_E4M3`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, `Q6_K`, `MXFP4`.
 - **Container**: single-file and multi-shard split GGUF (`-00001-of-0000N.gguf`).
 - **Unsupported (typed error)**: `Q2_K`, `Q3_K`, `Q8_K`, and `IQ*`.
 

@@ -40,10 +40,15 @@ pub struct SpecialTokens {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenizerModel {
     /// Byte-level BPE (`tokenizer.ggml.model = "gpt2"`): GPT-2, Qwen3 (`qwen2`),
-    /// Qwen3.5 (`qwen35`).
+    /// Qwen3.5/3.6 (`qwen35`), Qwen4 (`qwen4`), DeepSeek-R1 (`deepseek-r1-qwen`),
+    /// GLM-4/5 (`glm4`, `glm5`), GPT-OSS / MiniMax-M2 (`gpt-4o`, `minimax-m2`).
     Gpt2,
     /// SentencePiece BPE (`tokenizer.ggml.model = "llama"`): Gemma 3, Llama 2.
     SentencePiece,
+    /// Gemma 4 BPE (`tokenizer.ggml.model = "gemma4"`): raw UTF-8 BPE with
+    /// `▁` space escaping, newline-only pre-splitting, merge ranks, and
+    /// `<0xHH>` byte fallback (`llama.cpp` `LLAMA_VOCAB_PRE_TYPE_GEMMA4`).
+    Gemma4Bpe,
 }
 
 impl TokenizerModel {
@@ -51,6 +56,7 @@ impl TokenizerModel {
         match self {
             TokenizerModel::Gpt2 => "gpt2",
             TokenizerModel::SentencePiece => "llama",
+            TokenizerModel::Gemma4Bpe => "gemma4",
         }
     }
 }
@@ -68,8 +74,11 @@ pub struct Tokenizer {
     scores: Vec<f32>,
     /// SentencePiece `<0xHH>` byte-fallback token ids (`SentencePiece`).
     byte_tokens: [Option<u32>; 256],
-    /// Whether SentencePiece prepends `▁` to plain input (`tokenizer.ggml.add_space_prefix`).
+    /// Whether SentencePiece/Gemma4 prepends `▁` to plain input (`tokenizer.ggml.add_space_prefix`).
     add_space_prefix: bool,
+    /// Whether exact whole-segment vocabulary hits bypass BPE merges
+    /// (`llama3`, `glm4`, `glm5`, `qwen4`, `inkling2` per `llama-vocab.cpp`).
+    ignore_merges: bool,
     /// Declared `tokenizer.ggml.add_bos_token` (defaults to `true` when absent
     /// so fixtures without the key preserve existing behavior; Qwen3/Qwen3.5
     /// declare `false`, Gemma 3 declares `true`).
@@ -108,11 +117,12 @@ impl Tokenizer {
         let model = match model_str.as_str() {
             "gpt2" => TokenizerModel::Gpt2,
             "llama" => TokenizerModel::SentencePiece,
+            "gemma4" => TokenizerModel::Gemma4Bpe,
             _ => {
                 return Err(BawleyError::new(
                     ErrorCode::UnsupportedArchitecture,
                     format!(
-                        "tokenizer model {model_str:?} is not supported in this build (\"gpt2\" byte-level BPE and \"llama\" SentencePiece BPE only); no text was tokenized"
+                        "tokenizer model {model_str:?} is not supported in this build (\"gpt2\" byte-level BPE, \"llama\" SentencePiece BPE, and \"gemma4\" BPE only); no text was tokenized"
                     ),
                 )
                 .with_action("Use an artifact with a supported tokenizer, or configure BAWLEY_LLAMA_LIB."));
@@ -230,7 +240,11 @@ impl Tokenizer {
             piece_ids.reserve(tokens.len());
             for (i, t) in tokens.iter().enumerate() {
                 let ty = token_types[i];
-                if model == TokenizerModel::SentencePiece && ty == TOKEN_TYPE_BYTE {
+                if matches!(
+                    model,
+                    TokenizerModel::SentencePiece | TokenizerModel::Gemma4Bpe
+                ) && ty == TOKEN_TYPE_BYTE
+                {
                     if let Some(b) = parse_spm_byte_token(t) {
                         byte_tokens[b as usize] = Some(i as u32);
                     }
@@ -264,7 +278,7 @@ impl Tokenizer {
                     })
                 }
             }
-            TokenizerModel::SentencePiece => {
+            TokenizerModel::SentencePiece | TokenizerModel::Gemma4Bpe => {
                 if with_merges {
                     byte_tokens.iter().all(Option::is_some)
                 } else {
@@ -287,13 +301,29 @@ impl Tokenizer {
             pad: meta_u32(inspection, "tokenizer.ggml.padding_token_id"),
             unk: meta_u32(inspection, "tokenizer.ggml.unknown_token_id"),
         };
-        let add_bos_default = meta_bool(inspection, "tokenizer.ggml.add_bos_token").unwrap_or(true);
-        let add_space_prefix =
-            meta_bool(inspection, "tokenizer.ggml.add_space_prefix").unwrap_or(true);
         let pretokenizer = inspection
             .get_str("tokenizer.ggml.pre")
-            .unwrap_or("gpt2")
+            .unwrap_or(match model {
+                TokenizerModel::Gemma4Bpe => "gemma4",
+                _ => "gpt2",
+            })
             .to_string();
+        let add_bos_default = match model {
+            // llama.cpp PR #21500: override add_bos_token=false to true for Gemma 4.
+            TokenizerModel::Gemma4Bpe => true,
+            _ => meta_bool(inspection, "tokenizer.ggml.add_bos_token").unwrap_or(true),
+        };
+        let add_space_prefix = match model {
+            TokenizerModel::Gemma4Bpe => {
+                meta_bool(inspection, "tokenizer.ggml.add_space_prefix").unwrap_or(false)
+            }
+            _ => meta_bool(inspection, "tokenizer.ggml.add_space_prefix").unwrap_or(true),
+        };
+        let ignore_merges = model == TokenizerModel::Gpt2
+            && matches!(
+                pretokenizer.as_str(),
+                "llama3" | "llama-v3" | "llama-bpe" | "qwen4" | "glm4" | "glm5" | "inkling2"
+            );
 
         let mut specials: Vec<(String, u32)> = tokens
             .iter()
@@ -320,6 +350,7 @@ impl Tokenizer {
             scores,
             byte_tokens,
             add_space_prefix,
+            ignore_merges,
             add_bos_default,
             byte_to_char,
             char_to_byte,
@@ -343,17 +374,31 @@ impl Tokenizer {
     }
 
     /// True when this tokenizer's own encoding is exact for the artifact's
-    /// declared model and pre-tokenizer (`gpt2`, `qwen2`, `qwen35`, or
-    /// SentencePiece `llama` with scores + byte coverage).
+    /// declared model and pre-tokenizer.
     pub fn encode_is_exact(&self) -> bool {
         match self.model {
             TokenizerModel::Gpt2 => {
                 matches!(
                     self.pretokenizer.as_str(),
-                    "gpt2" | "gpt-2" | "qwen2" | "qwen35" | "llama-bpe" | "llama3"
+                    "gpt2"
+                        | "gpt-2"
+                        | "qwen2"
+                        | "qwen35"
+                        | "qwen4"
+                        | "deepseek-r1-qwen"
+                        | "llama-bpe"
+                        | "llama3"
+                        | "llama-v3"
+                        | "glm4"
+                        | "glm5"
+                        | "chatglm-bpe"
+                        | "gpt-4o"
+                        | "minimax-m2"
+                        | "inkling2"
+                        | "llama4"
                 )
             }
-            TokenizerModel::SentencePiece => self.byte_coverage,
+            TokenizerModel::SentencePiece | TokenizerModel::Gemma4Bpe => self.byte_coverage,
         }
     }
 
@@ -398,7 +443,14 @@ impl Tokenizer {
         let mut ids = Vec::new();
         if add_bos && self.add_bos_default {
             if let Some(bos) = self.special.bos {
-                ids.push(bos);
+                let already_starts_with_bos = self.model == TokenizerModel::Gemma4Bpe
+                    && self
+                        .tokens
+                        .get(bos as usize)
+                        .is_some_and(|s| !s.is_empty() && text.starts_with(s.as_str()));
+                if !already_starts_with_bos {
+                    ids.push(bos);
+                }
             }
         }
         // Special-token recognition: exact spellings map to their ids; the
@@ -430,8 +482,11 @@ impl Tokenizer {
         match self.model {
             TokenizerModel::Gpt2 => {
                 let segments = match self.pretokenizer.as_str() {
-                    "qwen2" | "qwen35" => pretokenize_qwen2(span),
-                    "llama-bpe" | "llama3" => pretokenize_llama3(span),
+                    "qwen2" | "qwen35" | "qwen4" | "deepseek-r1-qwen" => pretokenize_qwen2(span),
+                    "llama-bpe" | "llama3" | "llama-v3" | "glm4" | "glm5" | "chatglm-bpe" => {
+                        pretokenize_llama3(span)
+                    }
+                    "gpt-4o" | "minimax-m2" | "inkling2" | "llama4" => pretokenize_gpt4o(span),
                     _ => pretokenize(span),
                 };
                 for segment in segments {
@@ -439,7 +494,13 @@ impl Tokenizer {
                         .bytes()
                         .map(|b| self.byte_to_char[b as usize])
                         .collect();
-                    for piece in self.bpe(mapped) {
+                    if self.ignore_merges {
+                        if let Some(&id) = self.piece_ids.get(mapped.as_str()) {
+                            ids.push(id);
+                            continue;
+                        }
+                    }
+                    for piece in self.bpe(&mapped) {
                         let id = self.piece_ids.get(piece.as_str()).ok_or_else(|| {
                             BawleyError::new(
                                 ErrorCode::IntegrityFailure,
@@ -454,7 +515,66 @@ impl Tokenizer {
                 Ok(())
             }
             TokenizerModel::SentencePiece => self.encode_spm_span(span, first_span, ids),
+            TokenizerModel::Gemma4Bpe => self.encode_gemma4_span(span, first_span, ids),
         }
+    }
+
+    /// Gemma 4 BPE (`llama.cpp` `LLAMA_VOCAB_PRE_TYPE_GEMMA4`): replaces `' '`
+    /// with `'▁'` (`U+2581`), splits only on newline runs (`[^\n]+|[\n]+`),
+    /// emits whole newline-run tokens directly when present (PR #21343), runs
+    /// merge-rank BPE on raw UTF-8 chars, and falls back to `<0xHH>` byte
+    /// tokens for any unmerged unknown characters.
+    fn encode_gemma4_span(&self, span: &str, first_span: bool, ids: &mut Vec<u32>) -> Result<()> {
+        if span.is_empty() {
+            return Ok(());
+        }
+        let mut escaped = String::with_capacity(span.len() + 8);
+        if self.add_space_prefix && first_span {
+            escaped.push('\u{2581}');
+        }
+        for c in span.chars() {
+            if c == ' ' {
+                escaped.push('\u{2581}');
+            } else {
+                escaped.push(c);
+            }
+        }
+        let bytes = escaped.as_bytes();
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            let is_nl = bytes[pos] == b'\n';
+            let mut end = pos + 1;
+            while end < bytes.len() && (bytes[end] == b'\n') == is_nl {
+                end += 1;
+            }
+            let seg = &escaped[pos..end];
+            pos = end;
+            if is_nl {
+                if let Some(&id) = self.piece_ids.get(seg) {
+                    ids.push(id);
+                    continue;
+                }
+            }
+            for piece in self.bpe(seg) {
+                if let Some(&id) = self.piece_ids.get(piece.as_str()) {
+                    ids.push(id);
+                } else {
+                    for byte in piece.as_bytes() {
+                        if let Some(bid) = self.byte_tokens[*byte as usize] {
+                            ids.push(bid);
+                        } else if let Some(unk) = self.special.unk {
+                            ids.push(unk);
+                        } else {
+                            return Err(BawleyError::new(
+                                ErrorCode::IntegrityFailure,
+                                format!("Gemma4 BPE missing byte fallback for 0x{byte:02X}"),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// SentencePiece BPE (`llama.cpp` `llm_tokenizer_spm_session`): replaces
@@ -603,33 +723,114 @@ impl Tokenizer {
             .map(|(_, id)| *id)
     }
 
-    /// Greedy merge-rank BPE over one pre-tokenized segment (standard
-    /// algorithm: repeatedly merge the lowest-rank adjacent pair).
-    fn bpe(&self, piece: String) -> Vec<String> {
+    /// Greedy merge-rank BPE over one pre-tokenized segment (`llama.cpp`
+    /// `llm_bigram_bpe`): repeatedly merges the lowest-rank adjacent pair
+    /// (leftmost tie-break) in O(N log N) time using a min-heap over a linked
+    /// symbol array so long newline-delimited Gemma 4 spans stay fast.
+    fn bpe(&self, piece: &str) -> Vec<String> {
         if self.merges.is_empty() {
             return piece.chars().map(|c| c.to_string()).collect();
         }
-        // Represent as a list of owned symbols; naive rescan is fine for
-        // pre-tokenizer-scale segments.
-        let mut symbols: Vec<String> = piece.chars().map(|c| c.to_string()).collect();
-        loop {
-            let mut best: Option<(usize, u32)> = None;
-            for i in 0..symbols.len().saturating_sub(1) {
-                if let Some(rank) = self
-                    .merges
-                    .get(&(symbols[i].clone(), symbols[i + 1].clone()))
-                {
-                    match best {
-                        Some((_, r)) if *rank >= r => {}
-                        _ => best = Some((i, *rank)),
-                    }
-                }
-            }
-            let Some((i, _)) = best else { break };
-            let merged = format!("{}{}", symbols[i], symbols[i + 1]);
-            symbols.splice(i..i + 2, [merged]);
+        #[derive(Clone, Copy)]
+        struct Sym {
+            start: usize,
+            end: usize,
+            prev: isize,
+            next: isize,
         }
-        symbols
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        struct Bigram {
+            rank: u32,
+            left: usize,
+            right: usize,
+            size: usize,
+        }
+        impl PartialOrd for Bigram {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl Ord for Bigram {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                // BinaryHeap is a max-heap; reverse rank then left so lowest
+                // rank (and leftmost position on ties) pops first.
+                other
+                    .rank
+                    .cmp(&self.rank)
+                    .then_with(|| other.left.cmp(&self.left))
+            }
+        }
+
+        let mut syms: Vec<Sym> = Vec::new();
+        for (byte_idx, c) in piece.char_indices() {
+            let idx = syms.len() as isize;
+            syms.push(Sym {
+                start: byte_idx,
+                end: byte_idx + c.len_utf8(),
+                prev: idx - 1,
+                next: idx + 1,
+            });
+        }
+        if syms.is_empty() {
+            return Vec::new();
+        }
+        if let Some(last) = syms.last_mut() {
+            last.next = -1;
+        }
+
+        let mut heap: BinaryHeap<Bigram> = BinaryHeap::new();
+        let try_add = |left: isize, right: isize, syms: &[Sym], heap: &mut BinaryHeap<Bigram>| {
+            if left < 0 || right < 0 {
+                return;
+            }
+            let (l, r) = (left as usize, right as usize);
+            let ls = &piece[syms[l].start..syms[l].end];
+            let rs = &piece[syms[r].start..syms[r].end];
+            if let Some(&rank) = self.merges.get(&(ls.to_string(), rs.to_string())) {
+                heap.push(Bigram {
+                    rank,
+                    left: l,
+                    right: r,
+                    size: (syms[l].end - syms[l].start) + (syms[r].end - syms[r].start),
+                });
+            }
+        };
+
+        for i in 0..syms.len().saturating_sub(1) {
+            try_add(i as isize, (i + 1) as isize, &syms, &mut heap);
+        }
+
+        while let Some(b) = heap.pop() {
+            let (l, r) = (b.left, b.right);
+            if syms[l].start == syms[l].end
+                || syms[r].start == syms[r].end
+                || syms[l].next != r as isize
+                || (syms[r].end - syms[l].start) != b.size
+            {
+                continue;
+            }
+            syms[l].end = syms[r].end;
+            syms[l].next = syms[r].next;
+            syms[r].start = 0;
+            syms[r].end = 0;
+            let next = syms[l].next;
+            if next >= 0 {
+                syms[next as usize].prev = l as isize;
+            }
+            try_add(syms[l].prev, l as isize, &syms, &mut heap);
+            try_add(l as isize, syms[l].next, &syms, &mut heap);
+        }
+
+        let mut out = Vec::new();
+        let mut cur = 0isize;
+        while cur >= 0 {
+            let sym = syms[cur as usize];
+            if sym.end > sym.start {
+                out.push(piece[sym.start..sym.end].to_string());
+            }
+            cur = sym.next;
+        }
+        out
     }
 
     /// Decode committed tokens to text. Control tokens are skipped; bytes are
@@ -657,7 +858,10 @@ impl Tokenizer {
         if self.is_control(id) {
             return bytes;
         }
-        if self.model == TokenizerModel::SentencePiece {
+        if matches!(
+            self.model,
+            TokenizerModel::SentencePiece | TokenizerModel::Gemma4Bpe
+        ) {
             match self.token_type(id).unwrap_or(TOKEN_TYPE_NORMAL) {
                 TOKEN_TYPE_UNKNOWN => bytes.extend_from_slice("\u{2585}".as_bytes()),
                 TOKEN_TYPE_BYTE => {
@@ -702,7 +906,10 @@ impl DecodeVocab {
     /// Build straight from the artifact without the encoder's merge table
     /// (the same refusals as [`Tokenizer::from_gguf`]).
     pub fn from_gguf(inspection: &GgufInspection) -> Result<Self> {
-        if inspection.get_str("tokenizer.ggml.model") == Some("llama") {
+        if matches!(
+            inspection.get_str("tokenizer.ggml.model"),
+            Some("llama" | "gemma4")
+        ) {
             return Self::from_sentencepiece(inspection);
         }
         Self::from_tokenizer(&Tokenizer::from_gguf_with(inspection, false)?)
@@ -863,6 +1070,141 @@ pub fn pretokenize_qwen2(text: &str) -> Vec<String> {
 /// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
 pub fn pretokenize_llama3(text: &str) -> Vec<String> {
     pretokenize_cl100k(text, 3)
+}
+
+/// GPT-4o / o200k / MiniMax-M2 / Inkling2 (`tokenizer.ggml.pre = "gpt-4o" |
+/// "minimax-m2" | "inkling2" | "llama4"`) pre-tokenization. Implements the
+/// exact o200k pattern pinned in `llama.cpp b13122`:
+/// `[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+pub fn pretokenize_gpt4o(text: &str) -> Vec<String> {
+    const CONTRACTIONS: [&str; 7] = ["'re", "'ve", "'ll", "'s", "'t", "'m", "'d"];
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let is_letter = |c: char| c.is_alphabetic() && !c.is_numeric();
+    let is_number = |c: char| c.is_numeric();
+    let is_newline = |c: char| c == '\r' || c == '\n';
+    let is_other = |c: char| !c.is_whitespace() && !is_letter(c) && !is_number(c);
+    // Upper/title/modifier/other letters (`not_lower`) vs lower/modifier/other (`not_upper`).
+    let is_not_lower = |c: char| is_letter(c) && !c.is_lowercase();
+    let is_not_upper = |c: char| is_letter(c) && !c.is_uppercase();
+
+    let match_contraction = |pos: usize| -> usize {
+        if pos < n && chars[pos] == '\'' {
+            let rest: String = chars[pos..]
+                .iter()
+                .take(3)
+                .collect::<String>()
+                .to_lowercase();
+            for cont in CONTRACTIONS {
+                if rest.starts_with(cont) {
+                    return cont.len();
+                }
+            }
+        }
+        0
+    };
+
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        let c = chars[i];
+        // Alt 1 & 2: [^\r\n\p{L}\p{N}]? + word + optional contraction
+        let word_start = if is_letter(c) {
+            Some(i)
+        } else if !is_newline(c) && !is_number(c) && i + 1 < n && is_letter(chars[i + 1]) {
+            Some(i + 1)
+        } else {
+            None
+        };
+        if let Some(ws) = word_start {
+            // Try Alt 1: not_lower* not_upper+
+            let mut u_end = ws;
+            while u_end < n && is_not_lower(chars[u_end]) {
+                u_end += 1;
+            }
+            let alt1_end = if u_end < n && is_not_upper(chars[u_end]) {
+                let mut l_end = u_end + 1;
+                while l_end < n && is_not_upper(chars[l_end]) {
+                    l_end += 1;
+                }
+                Some(l_end)
+            } else if u_end > ws && is_not_upper(chars[u_end - 1]) {
+                // Backtrack one char that belongs to both sets (e.g. CJK Lo)
+                Some(u_end)
+            } else {
+                None
+            };
+            let end = if let Some(e) = alt1_end {
+                e
+            } else {
+                // Alt 2: not_lower+ not_upper*
+                let mut e = u_end;
+                while e < n && is_not_upper(chars[e]) {
+                    e += 1;
+                }
+                e
+            };
+            if end > ws {
+                let end = end + match_contraction(end);
+                out.push(chars[i..end].iter().collect());
+                i = end;
+                continue;
+            }
+        }
+        // Alt 3: \p{N}{1,3}
+        if is_number(c) {
+            let mut end = i + 1;
+            while end < n && end - i < 3 && is_number(chars[end]) {
+                end += 1;
+            }
+            out.push(chars[i..end].iter().collect());
+            i = end;
+            continue;
+        }
+        // Alt 4:  ?[^\s\p{L}\p{N}]+[\r\n/]*
+        if is_other(c) || (c == ' ' && i + 1 < n && is_other(chars[i + 1])) {
+            let mut end = if c == ' ' { i + 2 } else { i + 1 };
+            while end < n && is_other(chars[end]) {
+                end += 1;
+            }
+            while end < n && (is_newline(chars[end]) || chars[end] == '/') {
+                end += 1;
+            }
+            out.push(chars[i..end].iter().collect());
+            i = end;
+            continue;
+        }
+        // Alt 5-7: \s*[\r\n]+ | \s+(?!\S) | \s+
+        if c.is_whitespace() {
+            let mut ws_end = i;
+            let mut last_nl = None;
+            while ws_end < n && chars[ws_end].is_whitespace() {
+                if is_newline(chars[ws_end]) {
+                    last_nl = Some(ws_end);
+                }
+                ws_end += 1;
+            }
+            if let Some(nl) = last_nl {
+                let end = nl + 1;
+                out.push(chars[i..end].iter().collect());
+                i = end;
+            } else if ws_end == n {
+                out.push(chars[i..ws_end].iter().collect());
+                i = ws_end;
+            } else if ws_end - i >= 2 {
+                let end = ws_end - 1;
+                out.push(chars[i..end].iter().collect());
+                i = end;
+            } else {
+                out.push(chars[i..ws_end].iter().collect());
+                i = ws_end;
+            }
+            continue;
+        }
+        out.push(c.to_string());
+        i += 1;
+    }
+    out
 }
 
 fn pretokenize_cl100k(text: &str, max_digits: usize) -> Vec<String> {
@@ -1487,5 +1829,171 @@ mod tests {
         assert!(tok.pretokenizer_note().is_some());
         let err = tok.encode("hello", false).unwrap_err();
         assert_eq!(err.code(), ErrorCode::UnsupportedArchitecture);
+    }
+
+    #[test]
+    fn gpt4o_pretokenizer_rules() {
+        assert_eq!(
+            pretokenize_gpt4o("HelloWorld HTTPServer 12345"),
+            vec!["Hello", "World", " HTTPServer", " ", "123", "45"]
+        );
+        assert_eq!(
+            pretokenize_gpt4o("don't stop\n\nfoo/bar///\nbaz"),
+            vec!["don't", " stop", "\n\n", "foo", "/bar", "///\n", "baz"]
+        );
+        assert_eq!(pretokenize_gpt4o("你好世界"), vec!["你好世界"]);
+    }
+
+    #[test]
+    fn gemma4_bpe_encode_decode_merges_newlines_and_byte_fallback() {
+        let mut tokens: Vec<String> = vec![
+            "<bos>".into(),      // 0
+            "<eos>".into(),      // 1
+            "<unk>".into(),      // 2
+            "<|turn>".into(),    // 3
+            "\u{2581}".into(),   // 4
+            "h".into(),          // 5
+            "i".into(),          // 6
+            "\u{2581}h".into(),  // 7
+            "\u{2581}hi".into(), // 8
+            "\n".into(),         // 9
+            "\n\n".into(),       // 10
+        ];
+        let mut types: Vec<u32> = vec![
+            TOKEN_TYPE_CONTROL as u32,
+            TOKEN_TYPE_CONTROL as u32,
+            TOKEN_TYPE_UNKNOWN as u32,
+            TOKEN_TYPE_CONTROL as u32,
+            TOKEN_TYPE_NORMAL as u32,
+            TOKEN_TYPE_NORMAL as u32,
+            TOKEN_TYPE_NORMAL as u32,
+            TOKEN_TYPE_NORMAL as u32,
+            TOKEN_TYPE_NORMAL as u32,
+            TOKEN_TYPE_NORMAL as u32,
+            TOKEN_TYPE_NORMAL as u32,
+        ];
+        for b in 0u8..=255 {
+            tokens.push(format!("<0x{b:02X}>"));
+            types.push(TOKEN_TYPE_BYTE as u32);
+        }
+        let merges: Vec<String> = vec!["\u{2581} h".into(), "\u{2581}h i".into()];
+
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"GGUF");
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&8u64.to_le_bytes());
+        let push_key = |buf: &mut Vec<u8>, k: &str| {
+            buf.extend_from_slice(&(k.len() as u64).to_le_bytes());
+            buf.extend_from_slice(k.as_bytes());
+        };
+        let push_str = |buf: &mut Vec<u8>, k: &str, v: &str| {
+            push_key(buf, k);
+            buf.extend_from_slice(&8u32.to_le_bytes());
+            buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            buf.extend_from_slice(v.as_bytes());
+        };
+        let push_u32 = |buf: &mut Vec<u8>, k: &str, v: u32| {
+            push_key(buf, k);
+            buf.extend_from_slice(&4u32.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        };
+        let push_bool = |buf: &mut Vec<u8>, k: &str, v: bool| {
+            push_key(buf, k);
+            buf.extend_from_slice(&7u32.to_le_bytes());
+            buf.push(u8::from(v));
+        };
+        push_str(&mut bytes, "tokenizer.ggml.model", "gemma4");
+        push_u32(&mut bytes, "tokenizer.ggml.bos_token_id", 0);
+        push_u32(&mut bytes, "tokenizer.ggml.eos_token_id", 1);
+        push_u32(&mut bytes, "tokenizer.ggml.unknown_token_id", 2);
+        // Intentionally false to test PR #21500 Gemma 4 BOS override
+        push_bool(&mut bytes, "tokenizer.ggml.add_bos_token", false);
+        push_key(&mut bytes, "tokenizer.ggml.tokens");
+        bytes.extend_from_slice(&9u32.to_le_bytes());
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        bytes.extend_from_slice(&(tokens.len() as u64).to_le_bytes());
+        for t in &tokens {
+            bytes.extend_from_slice(&(t.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(t.as_bytes());
+        }
+        push_key(&mut bytes, "tokenizer.ggml.token_type");
+        bytes.extend_from_slice(&9u32.to_le_bytes());
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+        bytes.extend_from_slice(&(types.len() as u64).to_le_bytes());
+        for ty in &types {
+            bytes.extend_from_slice(&ty.to_le_bytes());
+        }
+        push_key(&mut bytes, "tokenizer.ggml.merges");
+        bytes.extend_from_slice(&9u32.to_le_bytes());
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        bytes.extend_from_slice(&(merges.len() as u64).to_le_bytes());
+        for m in &merges {
+            bytes.extend_from_slice(&(m.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(m.as_bytes());
+        }
+        while bytes.len() % 32 != 0 {
+            bytes.push(0);
+        }
+        let len = bytes.len() as u64;
+        let mut cursor = std::io::Cursor::new(bytes);
+        let insp = bawley_manifest::gguf::inspect_reader(
+            &mut cursor,
+            len,
+            &bawley_manifest::gguf::Limits::default(),
+            None,
+        )
+        .unwrap();
+
+        let tok = Tokenizer::from_gguf(&insp).unwrap();
+        assert_eq!(tok.model, TokenizerModel::Gemma4Bpe);
+        assert!(tok.encode_is_exact());
+        assert!(tok.pretokenizer_note().is_none());
+
+        // BOS prepended via PR #21500 override; ` hi\n\n` -> [0, 8, 10]
+        let ids = tok.encode(" hi\n\n", true).unwrap();
+        assert_eq!(ids, vec![0, 8, 10]);
+        assert_eq!(tok.decode(&ids), " hi\n\n");
+
+        // Leading `<bos>` does not double-prepend BOS
+        let ids2 = tok.encode("<bos><|turn> hi", true).unwrap();
+        assert_eq!(ids2, vec![0, 3, 8]);
+
+        // Unseen UTF-8 (`🚀`) falls back to `<0xHH>` and roundtrips
+        let rocket = tok.encode(" hi 🚀", false).unwrap();
+        assert_eq!(tok.decode(&rocket), " hi 🚀");
+
+        // DecodeVocab::from_gguf matches Tokenizer::token_bytes for every ID
+        let vocab = DecodeVocab::from_gguf(&insp).unwrap();
+        for id in 0..tok.vocab_len() as u32 {
+            assert_eq!(
+                vocab.token_bytes(id),
+                tok.token_bytes(id).as_slice(),
+                "id {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn glm4_and_deepseek_r1_qwen_pretokenizers_are_exact() {
+        for pre in [
+            "glm4",
+            "glm5",
+            "deepseek-r1-qwen",
+            "gpt-4o",
+            "minimax-m2",
+            "qwen4",
+        ] {
+            let mut insp = fixture_inspection();
+            insp.metadata.retain(|kv| kv.key != "tokenizer.ggml.pre");
+            insp.metadata.push(bawley_manifest::gguf::GgufKv {
+                key: "tokenizer.ggml.pre".to_string(),
+                value: GgufValue::String(pre.to_string()),
+            });
+            let tok = Tokenizer::from_gguf(&insp).unwrap();
+            assert!(tok.encode_is_exact(), "pre={pre} should be exact");
+            let ids = tok.encode("Hello, world! 123", false).unwrap();
+            assert_eq!(tok.decode(&ids), "Hello, world! 123", "pre={pre} roundtrip");
+        }
     }
 }

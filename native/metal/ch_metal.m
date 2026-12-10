@@ -170,6 +170,22 @@ struct ch_metal_ctx {
     id<MTLComputePipelineState> pso_q6kgemm_mma;
     id<MTLComputePipelineState> pso_q6kgemm_mma_f16op;
     id<MTLComputePipelineState> pso_f16gemm;
+    id<MTLComputePipelineState> pso_bf16gemv;
+    id<MTLComputePipelineState> pso_bf16gemm;
+    id<MTLComputePipelineState> pso_bf16row;
+    id<MTLComputePipelineState> pso_bf16row_indirect;
+    id<MTLComputePipelineState> pso_q50gemv;
+    id<MTLComputePipelineState> pso_q50gemm;
+    id<MTLComputePipelineState> pso_q50row;
+    id<MTLComputePipelineState> pso_q50row_indirect;
+    id<MTLComputePipelineState> pso_q51gemv;
+    id<MTLComputePipelineState> pso_q51gemm;
+    id<MTLComputePipelineState> pso_q51row;
+    id<MTLComputePipelineState> pso_q51row_indirect;
+    id<MTLComputePipelineState> pso_mxfp4gemv;
+    id<MTLComputePipelineState> pso_mxfp4gemm;
+    id<MTLComputePipelineState> pso_mxfp4row;
+    id<MTLComputePipelineState> pso_mxfp4row_indirect;
     id<MTLComputePipelineState> pso_q35_conv;
     id<MTLComputePipelineState> pso_q35_conv_shift;
     id<MTLComputePipelineState> pso_q35_l2norm;
@@ -669,6 +685,22 @@ ch_metal_ctx *ch_metal_create(const char *msl_source, char *err, size_t err_cap)
         ctx->pso_q6kgemm_mma = ch_pipeline(ctx, @"ch_q6_k_gemm_mma", &error);
         ctx->pso_q6kgemm_mma_f16op = ch_pipeline(ctx, @"ch_q6_k_gemm_mma_f16op", &error);
         ctx->pso_f16gemm = ch_pipeline(ctx, @"ch_f16_gemm", &error);
+        ctx->pso_bf16gemv = ch_pipeline(ctx, @"ch_bf16_gemv", &error);
+        ctx->pso_bf16gemm = ch_pipeline(ctx, @"ch_bf16_gemm", &error);
+        ctx->pso_bf16row = ch_pipeline(ctx, @"ch_bf16_row_f32", &error);
+        ctx->pso_bf16row_indirect = ch_pipeline(ctx, @"ch_bf16_row_indirect_f32", &error);
+        ctx->pso_q50gemv = ch_pipeline(ctx, @"ch_q5_0_gemv", &error);
+        ctx->pso_q50gemm = ch_pipeline(ctx, @"ch_q5_0_gemm", &error);
+        ctx->pso_q50row = ch_pipeline(ctx, @"ch_q5_0_row_f32", &error);
+        ctx->pso_q50row_indirect = ch_pipeline(ctx, @"ch_q5_0_row_indirect_f32", &error);
+        ctx->pso_q51gemv = ch_pipeline(ctx, @"ch_q5_1_gemv", &error);
+        ctx->pso_q51gemm = ch_pipeline(ctx, @"ch_q5_1_gemm", &error);
+        ctx->pso_q51row = ch_pipeline(ctx, @"ch_q5_1_row_f32", &error);
+        ctx->pso_q51row_indirect = ch_pipeline(ctx, @"ch_q5_1_row_indirect_f32", &error);
+        ctx->pso_mxfp4gemv = ch_pipeline(ctx, @"ch_mxfp4_gemv", &error);
+        ctx->pso_mxfp4gemm = ch_pipeline(ctx, @"ch_mxfp4_gemm", &error);
+        ctx->pso_mxfp4row = ch_pipeline(ctx, @"ch_mxfp4_row_f32", &error);
+        ctx->pso_mxfp4row_indirect = ch_pipeline(ctx, @"ch_mxfp4_row_indirect_f32", &error);
         ctx->pso_q35_conv = ch_pipeline(ctx, @"ch_qwen35_conv_step", &error);
         ctx->pso_q35_conv_shift = ch_pipeline(ctx, @"ch_qwen35_conv_shift", &error);
         ctx->pso_q35_l2norm = ch_pipeline(ctx, @"ch_qwen35_l2norm_heads", &error);
@@ -739,7 +771,15 @@ ch_metal_ctx *ch_metal_create(const char *msl_source, char *err, size_t err_cap)
             ctx->pso_q35_qg_split == nil || ctx->pso_q35_rope_partial == nil ||
             ctx->pso_q35_kv_store_f16 == nil || ctx->pso_q35_attention_f16 == nil ||
             ctx->pso_q35_attn_gate == nil || ctx->pso_q35_silu == nil ||
-            ctx->pso_q35_split_qkv == nil) {
+            ctx->pso_q35_split_qkv == nil ||
+            ctx->pso_bf16gemv == nil || ctx->pso_bf16gemm == nil ||
+            ctx->pso_bf16row == nil || ctx->pso_bf16row_indirect == nil ||
+            ctx->pso_q50gemv == nil || ctx->pso_q50gemm == nil ||
+            ctx->pso_q50row == nil || ctx->pso_q50row_indirect == nil ||
+            ctx->pso_q51gemv == nil || ctx->pso_q51gemm == nil ||
+            ctx->pso_q51row == nil || ctx->pso_q51row_indirect == nil ||
+            ctx->pso_mxfp4gemv == nil || ctx->pso_mxfp4gemm == nil ||
+            ctx->pso_mxfp4row == nil || ctx->pso_mxfp4row_indirect == nil) {
             ch_set_err(err, err_cap,
                        [NSString stringWithFormat:@"pipeline creation failed: %@",
                                                   error != nil ? [error localizedDescription] : @"unknown"]);
@@ -787,6 +827,22 @@ void ch_metal_destroy(ch_metal_ctx *ctx) {
         }
         [ctx->counter_buf release];
         [ctx->pso_f16gemm release];
+        [ctx->pso_bf16gemv release];
+        [ctx->pso_bf16gemm release];
+        [ctx->pso_bf16row release];
+        [ctx->pso_bf16row_indirect release];
+        [ctx->pso_q50gemv release];
+        [ctx->pso_q50gemm release];
+        [ctx->pso_q50row release];
+        [ctx->pso_q50row_indirect release];
+        [ctx->pso_q51gemv release];
+        [ctx->pso_q51gemm release];
+        [ctx->pso_q51row release];
+        [ctx->pso_q51row_indirect release];
+        [ctx->pso_mxfp4gemv release];
+        [ctx->pso_mxfp4gemm release];
+        [ctx->pso_mxfp4row release];
+        [ctx->pso_mxfp4row_indirect release];
         [ctx->pso_q8gemm release];
         [ctx->pso_q4gemm release];
         [ctx->pso_q41gemm release];
@@ -1536,6 +1592,18 @@ int ch_metal_row_indirect_f32(ch_metal_ctx *ctx, ch_metal_buffer *w, uint32_t ty
     } else if (type_id == 1u && cols > 0) {
         pso = ctx->pso_f16row_indirect;
         w_need = (size_t)rows * (size_t)cols * 2u;
+    } else if (type_id == 30u && cols > 0) {
+        pso = ctx->pso_bf16row_indirect;
+        w_need = (size_t)rows * (size_t)cols * 2u;
+    } else if (type_id == 6u && cols > 0 && (cols % 32u) == 0u) {
+        pso = ctx->pso_q50row_indirect;
+        w_need = (size_t)rows * ((size_t)cols / 32u) * 22u;
+    } else if (type_id == 7u && cols > 0 && (cols % 32u) == 0u) {
+        pso = ctx->pso_q51row_indirect;
+        w_need = (size_t)rows * ((size_t)cols / 32u) * 24u;
+    } else if (type_id == 39u && cols > 0 && (cols % 32u) == 0u) {
+        pso = ctx->pso_mxfp4row_indirect;
+        w_need = (size_t)rows * ((size_t)cols / 32u) * 17u;
     } else {
         return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED,
                        [NSString stringWithFormat:@"row_indirect: type %u with cols %u is unsupported",
@@ -4723,6 +4791,50 @@ int ch_metal_gemv_off(ch_metal_ctx *ctx, uint32_t type_id, ch_metal_buffer *w, u
             groups = ((NSUInteger)rows + 3u) / 4u;
             label = "q6_k_gemv_off";
             break;
+        case 6: /* Q5_0 */
+            if ((w_off_bytes % 2u) != 0u) {
+                return ch_fail(err, err_cap, CH_METAL_ERR_BOUNDS, @"gemv_off(q5_0): unaligned w_off");
+            }
+            if ((cols % 32u) != 0u) {
+                return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED, @"gemv_off(q5_0): cols % 32 != 0");
+            }
+            w_need = (size_t)rows * ((size_t)cols / 32u) * 22u;
+            pso = ctx->pso_q50gemv;
+            groups = ((NSUInteger)rows + 7u) / 8u;
+            label = "q5_0_gemv_off";
+            break;
+        case 7: /* Q5_1 */
+            if ((w_off_bytes % 2u) != 0u) {
+                return ch_fail(err, err_cap, CH_METAL_ERR_BOUNDS, @"gemv_off(q5_1): unaligned w_off");
+            }
+            if ((cols % 32u) != 0u) {
+                return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED, @"gemv_off(q5_1): cols % 32 != 0");
+            }
+            w_need = (size_t)rows * ((size_t)cols / 32u) * 24u;
+            pso = ctx->pso_q51gemv;
+            groups = ((NSUInteger)rows + 7u) / 8u;
+            label = "q5_1_gemv_off";
+            break;
+        case 30: /* BF16 */
+            if ((w_off_bytes % 2u) != 0u) {
+                return ch_fail(err, err_cap, CH_METAL_ERR_BOUNDS, @"gemv_off(bf16): unaligned w_off");
+            }
+            w_need = (size_t)rows * (size_t)cols * 2u;
+            pso = ctx->pso_bf16gemv;
+            groups = (NSUInteger)rows;
+            tg_threads = 32;
+            need_simd32 = 0;
+            label = "bf16_gemv_off";
+            break;
+        case 39: /* MXFP4 */
+            if ((cols % 32u) != 0u) {
+                return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED, @"gemv_off(mxfp4): cols % 32 != 0");
+            }
+            w_need = (size_t)rows * ((size_t)cols / 32u) * 17u;
+            pso = ctx->pso_mxfp4gemv;
+            groups = ((NSUInteger)rows + 7u) / 8u;
+            label = "mxfp4_gemv_off";
+            break;
         default:
             return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED,
                            [NSString stringWithFormat:@"gemv_off: unsupported GGML type %u", type_id]);
@@ -4755,6 +4867,161 @@ int ch_metal_gemv_off(ch_metal_ctx *ctx, uint32_t type_id, ch_metal_buffer *w, u
         [enc setBytes:&cols length:sizeof(cols) atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(tg_threads, 1, 1)];
+        return ch_frame_commit(ctx, &f, err, err_cap, label);
+    }
+}
+
+int ch_metal_row_f32_type(ch_metal_ctx *ctx, uint32_t type_id, ch_metal_buffer *w,
+                          ch_metal_buffer *out, uint32_t row, uint32_t cols, uint32_t out_off,
+                          char *err, size_t err_cap) {
+    if (ch_check_ctx(ctx, err, err_cap, "row_f32_type") != CH_METAL_OK) {
+        return CH_METAL_ERR_UNSUPPORTED;
+    }
+    if (cols == 0) {
+        return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED, @"row_f32_type: cols == 0");
+    }
+    id<MTLComputePipelineState> pso = nil;
+    size_t w_need = 0;
+    const char *label = "row_f32_type";
+    switch (type_id) {
+        case 6:
+            if ((cols % 32u) != 0u) {
+                return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED, @"row_f32_type(q5_0): cols % 32 != 0");
+            }
+            pso = ctx->pso_q50row;
+            w_need = ((size_t)row + 1u) * ((size_t)cols / 32u) * 22u;
+            label = "q5_0_row";
+            break;
+        case 7:
+            if ((cols % 32u) != 0u) {
+                return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED, @"row_f32_type(q5_1): cols % 32 != 0");
+            }
+            pso = ctx->pso_q51row;
+            w_need = ((size_t)row + 1u) * ((size_t)cols / 32u) * 24u;
+            label = "q5_1_row";
+            break;
+        case 30:
+            pso = ctx->pso_bf16row;
+            w_need = ((size_t)row + 1u) * (size_t)cols * 2u;
+            label = "bf16_row";
+            break;
+        case 39:
+            if ((cols % 32u) != 0u) {
+                return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED, @"row_f32_type(mxfp4): cols % 32 != 0");
+            }
+            pso = ctx->pso_mxfp4row;
+            w_need = ((size_t)row + 1u) * ((size_t)cols / 32u) * 17u;
+            label = "mxfp4_row";
+            break;
+        default:
+            return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED,
+                           [NSString stringWithFormat:@"row_f32_type: unsupported GGML type %u", type_id]);
+    }
+    if (ch_check_buffer(ctx, w, w_need, err, err_cap, "row_f32_type.weights") != CH_METAL_OK ||
+        ch_check_buffer(ctx, out, ((size_t)out_off + cols) * 4u, err, err_cap, "row_f32_type.out") != CH_METAL_OK) {
+        return CH_METAL_ERR_BOUNDS;
+    }
+    @autoreleasepool {
+        ch_frame f;
+        id<MTLComputeCommandEncoder> enc = ch_frame_open(ctx, &f);
+        if (enc == nil) {
+            return ch_fail(err, err_cap, CH_METAL_ERR_INTERNAL, @"row_f32_type: no encoder");
+        }
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:w->buffer offset:0 atIndex:0];
+        [enc setBuffer:out->buffer offset:0 atIndex:1];
+        [f.keep addObject:w->buffer];
+        [f.keep addObject:out->buffer];
+        [enc setBytes:&row length:sizeof(row) atIndex:2];
+        [enc setBytes:&cols length:sizeof(cols) atIndex:3];
+        [enc setBytes:&out_off length:sizeof(out_off) atIndex:4];
+        NSUInteger tg = 256;
+        NSUInteger width = pso.threadExecutionWidth;
+        if (width > 0 && width < tg) { tg = width * 8; }
+        [enc dispatchThreads:MTLSizeMake((NSUInteger)cols, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+        return ch_frame_commit(ctx, &f, err, err_cap, label);
+    }
+}
+
+int ch_metal_gemm_type(ch_metal_ctx *ctx, uint32_t type_id, ch_metal_buffer *w,
+                       ch_metal_buffer *x, ch_metal_buffer *y, uint32_t rows, uint32_t cols,
+                       uint32_t batch, uint32_t x_off, uint32_t y_off, char *err,
+                       size_t err_cap) {
+    if (ch_check_ctx(ctx, err, err_cap, "gemm_type") != CH_METAL_OK) {
+        return CH_METAL_ERR_UNSUPPORTED;
+    }
+    if (rows == 0 || cols == 0 || batch == 0) {
+        return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED, @"gemm_type: invalid zero shape");
+    }
+    id<MTLComputePipelineState> pso = nil;
+    size_t w_need = 0;
+    const char *label = "gemm_type";
+    switch (type_id) {
+        case 6:
+            if ((cols % 32u) != 0u) {
+                return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED, @"gemm_type(q5_0): cols % 32 != 0");
+            }
+            pso = ctx->pso_q50gemm;
+            w_need = (size_t)rows * ((size_t)cols / 32u) * 22u;
+            label = "q5_0_gemm";
+            break;
+        case 7:
+            if ((cols % 32u) != 0u) {
+                return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED, @"gemm_type(q5_1): cols % 32 != 0");
+            }
+            pso = ctx->pso_q51gemm;
+            w_need = (size_t)rows * ((size_t)cols / 32u) * 24u;
+            label = "q5_1_gemm";
+            break;
+        case 30:
+            pso = ctx->pso_bf16gemm;
+            w_need = (size_t)rows * (size_t)cols * 2u;
+            label = "bf16_gemm";
+            break;
+        case 39:
+            if ((cols % 32u) != 0u) {
+                return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED, @"gemm_type(mxfp4): cols % 32 != 0");
+            }
+            pso = ctx->pso_mxfp4gemm;
+            w_need = (size_t)rows * ((size_t)cols / 32u) * 17u;
+            label = "mxfp4_gemm";
+            break;
+        default:
+            return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED,
+                           [NSString stringWithFormat:@"gemm_type: unsupported GGML type %u", type_id]);
+    }
+    size_t x_need = ((size_t)x_off + (size_t)batch * (size_t)cols) * 4u;
+    size_t y_need = ((size_t)y_off + (size_t)batch * (size_t)rows) * 4u;
+    if (ch_check_buffer(ctx, w, w_need, err, err_cap, "gemm_type.weights") != CH_METAL_OK ||
+        ch_check_buffer(ctx, x, x_need, err, err_cap, "gemm_type.x") != CH_METAL_OK ||
+        ch_check_buffer(ctx, y, y_need, err, err_cap, "gemm_type.y") != CH_METAL_OK) {
+        return CH_METAL_ERR_BOUNDS;
+    }
+    if (pso.threadExecutionWidth != 32) {
+        return ch_fail(err, err_cap, CH_METAL_ERR_INTERNAL, @"gemm_type: device simd width != 32");
+    }
+    @autoreleasepool {
+        ch_frame f;
+        id<MTLComputeCommandEncoder> enc = ch_frame_open(ctx, &f);
+        if (enc == nil) {
+            return ch_fail(err, err_cap, CH_METAL_ERR_INTERNAL, @"gemm_type: no encoder");
+        }
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:w->buffer offset:0 atIndex:0];
+        [enc setBuffer:x->buffer offset:0 atIndex:1];
+        [enc setBuffer:y->buffer offset:0 atIndex:2];
+        [f.keep addObject:w->buffer];
+        [f.keep addObject:x->buffer];
+        [f.keep addObject:y->buffer];
+        [enc setBytes:&rows length:sizeof(rows) atIndex:3];
+        [enc setBytes:&cols length:sizeof(cols) atIndex:4];
+        [enc setBytes:&batch length:sizeof(batch) atIndex:5];
+        [enc setBytes:&x_off length:sizeof(x_off) atIndex:6];
+        [enc setBytes:&y_off length:sizeof(y_off) atIndex:7];
+        NSUInteger groups = (NSUInteger)rows * (NSUInteger)batch;
+        [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         return ch_frame_commit(ctx, &f, err, err_cap, label);
     }
 }
