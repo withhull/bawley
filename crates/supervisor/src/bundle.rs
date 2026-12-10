@@ -104,7 +104,7 @@ pub enum ChatRole {
 impl ChatRole {
     pub fn parse(role: &str) -> Option<Self> {
         match role {
-            "system" => Some(ChatRole::System),
+            "system" | "developer" => Some(ChatRole::System),
             "user" => Some(ChatRole::User),
             "assistant" => Some(ChatRole::Assistant),
             "tool" => Some(ChatRole::Tool),
@@ -122,41 +122,133 @@ impl ChatRole {
     }
 }
 
-/// Recognized chat templates. Recognition is byte-exact against the pinned
-/// template revision; an unknown template is refused, never approximated.
+/// Recognized chat templates across supported open-model families.
+/// Pinned revisions match byte-for-byte first; additional valid Jinja templates
+/// for supported families (Qwen2/2.5/3/3.5/3.6/4, DeepSeek-R1, GLM-4/Z1/4.5,
+/// Llama 3.x, Gemma 2/3, Mistral) are recognized by their declared special-token
+/// markers after verifying balanced Jinja delimiters. Malformed or unknown
+/// templates fail closed cleanly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatTemplate {
     Qwen3,
-    /// Qwen3.5 (both pinned revisions: 0.8B and 2B).
+    /// Qwen3.5 / Qwen3.6 / Qwen4 hybrid ChatML.
     Qwen35,
-    /// Gemma 3 turns (both pinned artifacts carry identical bytes).
+    /// Standard ChatML (`<|im_start|>` / `<|im_end|>`, e.g. Qwen2 / Qwen2.5).
+    ChatMl,
+    /// Gemma 2 / Gemma 3 turns (`<start_of_turn>` / `<end_of_turn>`).
     Gemma3,
-    /// Llama 3.2 Instruct (pinned `Llama-3.2-1B-Instruct-Q4_K_M` revision).
+    /// Llama 3 / 3.1 / 3.2 / 3.3 Instruct (`<|start_header_id|>` / `<|eot_id|>`).
     Llama32,
+    /// DeepSeek-R1 / DeepSeek-V3 (`<｜User｜>` / `<｜Assistant｜>`).
+    DeepSeekR1,
+    /// GLM-4 / GLM-Z1 / GLM-4.5 (`[gMASK]<sop>` + `<|user|>` / `<|assistant|>`).
+    Glm4,
+    /// Mistral Instruct (`[INST]` / `[/INST]`).
+    Mistral,
+}
+
+fn has_balanced_jinja_tags(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut open_stmt = 0usize;
+    let mut open_expr = 0usize;
+    let mut saw_tag = false;
+    while i + 1 < bytes.len() {
+        match (bytes[i], bytes[i + 1]) {
+            (b'{', b'%') => {
+                open_stmt += 1;
+                saw_tag = true;
+                i += 2;
+            }
+            (b'%', b'}') => {
+                if open_stmt == 0 {
+                    return false;
+                }
+                open_stmt -= 1;
+                i += 2;
+            }
+            (b'{', b'{') => {
+                open_expr += 1;
+                saw_tag = true;
+                i += 2;
+            }
+            (b'}', b'}') => {
+                if open_expr == 0 {
+                    return false;
+                }
+                open_expr -= 1;
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    saw_tag && open_stmt == 0 && open_expr == 0
 }
 
 impl ChatTemplate {
     /// Recognize a declared `tokenizer.chat_template` value.
     pub fn recognize(declared: &str) -> Option<Self> {
         if declared == QWEN3_CHAT_TEMPLATE {
-            Some(ChatTemplate::Qwen3)
-        } else if declared == QWEN35_CHAT_TEMPLATE_0_8B || declared == QWEN35_CHAT_TEMPLATE_2B {
-            Some(ChatTemplate::Qwen35)
-        } else if declared == GEMMA3_CHAT_TEMPLATE {
-            Some(ChatTemplate::Gemma3)
-        } else if declared == LLAMA32_CHAT_TEMPLATE {
-            Some(ChatTemplate::Llama32)
-        } else {
-            None
+            return Some(ChatTemplate::Qwen3);
         }
+        if declared == QWEN35_CHAT_TEMPLATE_0_8B || declared == QWEN35_CHAT_TEMPLATE_2B {
+            return Some(ChatTemplate::Qwen35);
+        }
+        if declared == GEMMA3_CHAT_TEMPLATE {
+            return Some(ChatTemplate::Gemma3);
+        }
+        if declared == LLAMA32_CHAT_TEMPLATE {
+            return Some(ChatTemplate::Llama32);
+        }
+        if !has_balanced_jinja_tags(declared) {
+            return None;
+        }
+        if declared.contains("<|im_start|>") && declared.contains("<|im_end|>") {
+            if declared.contains("<think>")
+                && (declared.contains("<function=") || declared.contains("<|vision_start|>"))
+            {
+                return Some(ChatTemplate::Qwen35);
+            }
+            if declared.contains("<think>") || declared.contains("<tool_call>") {
+                return Some(ChatTemplate::Qwen3);
+            }
+            return Some(ChatTemplate::ChatMl);
+        }
+        if declared.contains("<|start_header_id|>")
+            && declared.contains("<|end_header_id|>")
+            && declared.contains("<|eot_id|>")
+        {
+            return Some(ChatTemplate::Llama32);
+        }
+        if declared.contains("<start_of_turn>") && declared.contains("<end_of_turn>") {
+            return Some(ChatTemplate::Gemma3);
+        }
+        if declared.contains("<｜User｜>") && declared.contains("<｜Assistant｜>") {
+            return Some(ChatTemplate::DeepSeekR1);
+        }
+        if declared.contains("[gMASK]")
+            && declared.contains("<sop>")
+            && declared.contains("<|user|>")
+            && declared.contains("<|assistant|>")
+        {
+            return Some(ChatTemplate::Glm4);
+        }
+        if declared.contains("[INST]") && declared.contains("[/INST]") {
+            return Some(ChatTemplate::Mistral);
+        }
+        None
     }
 
     pub fn id(&self) -> &'static str {
         match self {
             ChatTemplate::Qwen3 => "qwen3-chatml",
             ChatTemplate::Qwen35 => "qwen35-chatml",
+            ChatTemplate::ChatMl => "chatml",
             ChatTemplate::Gemma3 => "gemma3-turns",
             ChatTemplate::Llama32 => "llama32-instruct",
+            ChatTemplate::DeepSeekR1 => "deepseek-r1",
+            ChatTemplate::Glm4 => "glm4",
+            ChatTemplate::Mistral => "mistral-inst",
         }
     }
 
@@ -178,16 +270,25 @@ impl ChatTemplate {
         match self {
             ChatTemplate::Qwen3 => Ok(render_qwen3(messages, tools)),
             ChatTemplate::Qwen35 => render_qwen35(messages, tools),
+            ChatTemplate::ChatMl => Ok(render_chatml(messages, tools)),
             ChatTemplate::Gemma3 => render_gemma3(messages, tools),
             ChatTemplate::Llama32 => render_llama32(messages, tools),
+            ChatTemplate::DeepSeekR1 => Ok(render_deepseek_r1(messages, tools)),
+            ChatTemplate::Glm4 => Ok(render_glm4(messages, tools)),
+            ChatTemplate::Mistral => render_mistral(messages, tools),
         }
     }
 
-    /// True when the pinned template declares native tool-calling syntax.
+    /// True when the template declares native tool-calling syntax.
     pub fn supports_tools(&self) -> bool {
         matches!(
             self,
-            ChatTemplate::Qwen3 | ChatTemplate::Qwen35 | ChatTemplate::Llama32
+            ChatTemplate::Qwen3
+                | ChatTemplate::Qwen35
+                | ChatTemplate::ChatMl
+                | ChatTemplate::Llama32
+                | ChatTemplate::DeepSeekR1
+                | ChatTemplate::Glm4
         )
     }
 }
@@ -635,6 +736,217 @@ fn render_llama32(messages: &[ChatMessageSpec], tools: &[ToolSpec]) -> Result<St
     out.push_str("assistant");
     out.push_str(LLAMA32_END_HEADER);
     out.push_str("\n\n");
+    Ok(out)
+}
+
+fn append_tool_block(out: &mut String, tools: &[ToolSpec]) {
+    out.push_str("# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>");
+    for tool in tools {
+        out.push('\n');
+        out.push_str(&tool.to_openai_json().to_string());
+    }
+    out.push_str("\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>");
+}
+
+/// Standard ChatML renderer (`<|im_start|>` / `<|im_end|>`) used by Qwen2,
+/// Qwen2.5, Qwen2.5-Coder, and compatible models.
+fn render_chatml(messages: &[ChatMessageSpec], tools: &[ToolSpec]) -> String {
+    let mut out = String::new();
+    let has_leading_sys = matches!(messages.first(), Some(m) if m.role == ChatRole::System);
+    if !tools.is_empty() {
+        out.push_str(QWEN3_IM_START);
+        out.push_str("system\n");
+        if has_leading_sys {
+            out.push_str(&messages[0].content);
+            out.push_str("\n\n");
+        }
+        append_tool_block(&mut out, tools);
+        out.push_str(QWEN3_IM_END);
+        out.push('\n');
+    } else if has_leading_sys {
+        out.push_str(QWEN3_IM_START);
+        out.push_str("system\n");
+        out.push_str(&messages[0].content);
+        out.push_str(QWEN3_IM_END);
+        out.push('\n');
+    }
+    for (idx, m) in messages.iter().enumerate() {
+        if idx == 0 && has_leading_sys {
+            continue;
+        }
+        match m.role {
+            ChatRole::System | ChatRole::User => {
+                out.push_str(QWEN3_IM_START);
+                out.push_str(m.role.as_str());
+                out.push('\n');
+                out.push_str(&m.content);
+                out.push_str(QWEN3_IM_END);
+                out.push('\n');
+            }
+            ChatRole::Assistant => {
+                out.push_str(QWEN3_IM_START);
+                out.push_str("assistant\n");
+                out.push_str(&m.content);
+                for (i, tc) in m.tool_calls.iter().enumerate() {
+                    if (i == 0 && !m.content.is_empty()) || i > 0 {
+                        out.push('\n');
+                    }
+                    out.push_str("<tool_call>\n{\"name\": \"");
+                    out.push_str(&tc.name);
+                    out.push_str("\", \"arguments\": ");
+                    out.push_str(&tc.arguments.to_string());
+                    out.push_str("}\n</tool_call>");
+                }
+                out.push_str(QWEN3_IM_END);
+                out.push('\n');
+            }
+            ChatRole::Tool => {
+                out.push_str(QWEN3_IM_START);
+                out.push_str("user\n<tool_response>\n");
+                out.push_str(&m.content);
+                out.push_str("\n</tool_response>");
+                out.push_str(QWEN3_IM_END);
+                out.push('\n');
+            }
+        }
+    }
+    out.push_str(QWEN3_IM_START);
+    out.push_str("assistant\n");
+    out
+}
+
+/// DeepSeek-R1 / DeepSeek-R1-Distill template (`<｜begin▁of▁sentence｜>`,
+/// `<｜User｜>`, `<｜Assistant｜>`, `<｜end▁of▁sentence｜>`).
+fn render_deepseek_r1(messages: &[ChatMessageSpec], tools: &[ToolSpec]) -> String {
+    let mut out = String::from("<｜begin▁of▁sentence｜>");
+    let mut system_parts = Vec::new();
+    for m in messages {
+        if m.role == ChatRole::System && !m.content.is_empty() {
+            system_parts.push(m.content.as_str());
+        }
+    }
+    if !system_parts.is_empty() {
+        out.push_str(&system_parts.join("\n"));
+    }
+    if !tools.is_empty() {
+        if !system_parts.is_empty() {
+            out.push_str("\n\n");
+        }
+        append_tool_block(&mut out, tools);
+    }
+    for m in messages {
+        match m.role {
+            ChatRole::System => {}
+            ChatRole::User => {
+                out.push_str("<｜User｜>");
+                out.push_str(&m.content);
+            }
+            ChatRole::Tool => {
+                out.push_str("<｜User｜><tool_response>\n");
+                out.push_str(&m.content);
+                out.push_str("\n</tool_response>");
+            }
+            ChatRole::Assistant => {
+                out.push_str("<｜Assistant｜>");
+                let (_, content) = split_reasoning(&m.content);
+                out.push_str(content.trim_start_matches('\n'));
+                for tc in &m.tool_calls {
+                    out.push_str("\n<tool_call>\n{\"name\": \"");
+                    out.push_str(&tc.name);
+                    out.push_str("\", \"arguments\": ");
+                    out.push_str(&tc.arguments.to_string());
+                    out.push_str("}\n</tool_call>");
+                }
+                out.push_str("<｜end▁of▁sentence｜>");
+            }
+        }
+    }
+    out.push_str("<｜Assistant｜><think>\n");
+    out
+}
+
+/// GLM-4 / GLM-Z1 / GLM-4.5 template (`[gMASK]<sop><|system|>/<|user|>/<|assistant|>`).
+fn render_glm4(messages: &[ChatMessageSpec], tools: &[ToolSpec]) -> String {
+    let mut out = String::from("[gMASK]<sop>");
+    let has_leading_sys = matches!(messages.first(), Some(m) if m.role == ChatRole::System);
+    if !tools.is_empty() {
+        out.push_str("<|system|>\n");
+        if has_leading_sys {
+            out.push_str(&messages[0].content);
+            out.push_str("\n\n");
+        }
+        append_tool_block(&mut out, tools);
+    } else if has_leading_sys {
+        out.push_str("<|system|>\n");
+        out.push_str(&messages[0].content);
+    }
+    for (idx, m) in messages.iter().enumerate() {
+        if idx == 0 && has_leading_sys {
+            continue;
+        }
+        match m.role {
+            ChatRole::System => {
+                out.push_str("<|system|>\n");
+                out.push_str(&m.content);
+            }
+            ChatRole::User => {
+                out.push_str("<|user|>\n");
+                out.push_str(&m.content);
+            }
+            ChatRole::Tool => {
+                out.push_str("<|observation|>\n");
+                out.push_str(&m.content);
+            }
+            ChatRole::Assistant => {
+                out.push_str("<|assistant|>\n");
+                out.push_str(&m.content);
+                for tc in &m.tool_calls {
+                    out.push_str("\n<tool_call>\n{\"name\": \"");
+                    out.push_str(&tc.name);
+                    out.push_str("\", \"arguments\": ");
+                    out.push_str(&tc.arguments.to_string());
+                    out.push_str("}\n</tool_call>");
+                }
+            }
+        }
+    }
+    out.push_str("<|assistant|>\n");
+    out
+}
+
+/// Mistral Instruct template (`<s>[INST] ... [/INST]...</s>`).
+fn render_mistral(messages: &[ChatMessageSpec], tools: &[ToolSpec]) -> Result<String> {
+    if !tools.is_empty() {
+        return Err(template_refusal(
+            "the Mistral [INST] chat template does not support tool definitions",
+        ));
+    }
+    let mut out = String::from("<s>");
+    let mut sys_prefix = String::new();
+    for m in messages {
+        match m.role {
+            ChatRole::System => {
+                if !sys_prefix.is_empty() {
+                    sys_prefix.push_str("\n\n");
+                }
+                sys_prefix.push_str(&m.content);
+            }
+            ChatRole::User | ChatRole::Tool => {
+                out.push_str("[INST] ");
+                if !sys_prefix.is_empty() {
+                    out.push_str(&sys_prefix);
+                    out.push_str("\n\n");
+                    sys_prefix.clear();
+                }
+                out.push_str(m.content.trim());
+                out.push_str(" [/INST]");
+            }
+            ChatRole::Assistant => {
+                out.push_str(m.content.trim());
+                out.push_str("</s>");
+            }
+        }
+    }
     Ok(out)
 }
 

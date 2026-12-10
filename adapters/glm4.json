@@ -1,0 +1,43 @@
+{
+  "schema_version": 2,
+  "id": "glm4",
+  "display_name": "GLM-4 / GLM-Z1 dense (GGUF)",
+  "family": "glm4",
+  "architecture": "glm4",
+  "traits": {
+    "dense": true,
+    "moe": false,
+    "hybrid_linear_attention": false,
+    "ternary_quantized": false
+  },
+  "status": "implemented",
+  "certification": {
+    "state": "unmeasured",
+    "notes": [
+      "GLM-4-9B / 32B and GLM-Z1-9B / 32B: GQA with optional QKV biases, interleaved partial RoPE, sandwich post-norms, and merged SwiGLU."
+    ]
+  },
+  "required_kernels": ["K01", "K02", "K03", "K08"],
+  "required_transforms": [],
+  "metadata_requirements": [
+    { "key": "general.architecture", "kind": "string", "required": true },
+    { "key": "glm4.block_count", "kind": "u32", "required": true },
+    { "key": "glm4.context_length", "kind": "u32", "required": true },
+    { "key": "glm4.embedding_length", "kind": "u32", "required": true },
+    { "key": "glm4.attention.head_count", "kind": "u32", "required": true },
+    { "key": "glm4.attention.head_count_kv", "kind": "u32", "required": true },
+    { "key": "glm4.feed_forward_length", "kind": "u32", "required": true },
+    { "key": "tokenizer.ggml.tokens", "kind": "array", "required": true }
+  ],
+  "kv": {
+    "layers_key": "glm4.block_count",
+    "head_count_key": "glm4.attention.head_count",
+    "kv_head_count_key": "glm4.attention.head_count_kv",
+    "embedding_key": "glm4.embedding_length",
+    "key_length_key": "glm4.attention.key_length",
+    "value_length_key": "glm4.attention.value_length"
+  },
+  "notes": [
+    "Merged ffn_up [hidden, 2 * n_ff] splits cleanly into gate and up halves at load for full Metal MMA GEMM acceleration."
+  ]
+}

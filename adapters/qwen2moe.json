@@ -1,0 +1,48 @@
+{
+  "schema_version": 2,
+  "id": "qwen2moe",
+  "display_name": "Qwen2 MoE (GGUF)",
+  "family": "qwen2",
+  "architecture": "qwen2moe",
+  "traits": {
+    "dense": false,
+    "moe": true,
+    "hybrid_linear_attention": false,
+    "ternary_quantized": false
+  },
+  "status": "implemented",
+  "certification": {
+    "state": "unmeasured",
+    "notes": [
+      "Qwen1.5-MoE-A2.7B and Qwen2-57B-A14B sparse MoE with sigmoid-gated shared expert on the unified Metal engine."
+    ]
+  },
+  "required_kernels": ["K01", "K02", "K03", "K08"],
+  "required_transforms": [],
+  "metadata_requirements": [
+    { "key": "general.architecture", "kind": "string", "required": true },
+    { "key": "qwen2moe.block_count", "kind": "u32", "required": true },
+    { "key": "qwen2moe.context_length", "kind": "u32", "required": true },
+    { "key": "qwen2moe.embedding_length", "kind": "u32", "required": true },
+    { "key": "qwen2moe.attention.head_count", "kind": "u32", "required": true },
+    { "key": "qwen2moe.attention.head_count_kv", "kind": "u32", "required": true },
+    { "key": "qwen2moe.expert_count", "kind": "u32", "required": true },
+    { "key": "qwen2moe.expert_used_count", "kind": "u32", "required": true },
+    { "key": "tokenizer.ggml.tokens", "kind": "array", "required": true }
+  ],
+  "kv": {
+    "layers_key": "qwen2moe.block_count",
+    "head_count_key": "qwen2moe.attention.head_count",
+    "kv_head_count_key": "qwen2moe.attention.head_count_kv",
+    "embedding_key": "qwen2moe.embedding_length",
+    "key_length_key": "qwen2moe.attention.key_length",
+    "value_length_key": "qwen2moe.attention.value_length"
+  },
+  "expert_meta": {
+    "count_key": "qwen2moe.expert_count",
+    "used_key": "qwen2moe.expert_used_count"
+  },
+  "notes": [
+    "Exact top-K softmax routing with zero dropped experts and sigmoid-gated shared expert."
+  ]
+}

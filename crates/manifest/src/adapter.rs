@@ -538,13 +538,17 @@ pub struct AdapterRegistry {
 impl AdapterRegistry {
     /// Adapters embedded from the repository `adapters/` directory.
     pub fn builtin() -> Result<Self> {
-        let sources: [&str; 9] = [
+        let sources: [&str; 13] = [
             include_str!("../../../adapters/qwen2.json"),
+            include_str!("../../../adapters/qwen2moe.json"),
             include_str!("../../../adapters/qwen3.json"),
             include_str!("../../../adapters/qwen3moe.json"),
             include_str!("../../../adapters/qwen3.5-hybrid.json"),
             include_str!("../../../adapters/qwen35moe.json"),
             include_str!("../../../adapters/qwen4exp.json"),
+            include_str!("../../../adapters/deepseek.json"),
+            include_str!("../../../adapters/glm4.json"),
+            include_str!("../../../adapters/glm4moe.json"),
             include_str!("../../../adapters/bonsai2-hybrid.json"),
             include_str!("../../../adapters/gemma3.json"),
             include_str!("../../../adapters/llama.json"),
@@ -650,7 +654,7 @@ mod tests {
     #[test]
     fn builtin_adapters_load_and_validate() {
         let r = registry();
-        assert_eq!(r.all().len(), 9);
+        assert_eq!(r.all().len(), 13);
         for a in r.all() {
             assert_eq!(a.schema_version, ADAPTER_SCHEMA_VERSION);
             assert!(!a.required_kernels.is_empty(), "{} has no kernels", a.id);
@@ -662,11 +666,15 @@ mod tests {
     fn finds_by_architecture() {
         let r = registry();
         assert!(r.find("qwen2").is_some());
+        assert!(r.find("qwen2moe").is_some());
         assert!(r.find("qwen3").is_some());
         assert!(r.find("QWEN3MOE").is_some());
         assert!(r.find("qwen35moe").is_some());
         assert!(r.find("qwen4exp").is_some());
         assert!(r.find("qwen35").is_some());
+        assert!(r.find("deepseek").is_some());
+        assert!(r.find("glm4").is_some());
+        assert!(r.find("glm4moe").is_some());
         assert!(r.find("nope").is_none());
     }
 

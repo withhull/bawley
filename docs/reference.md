@@ -24,6 +24,7 @@ All commands accept `--json` for machine-readable stdout (diagnostics go to stde
 | `bawley chat <model>` | — | Interactive multi-turn chat REPL (`--message` for one-shot, `--system`, `--temperature`, `--top-p`). |
 | `bawley embed <model>` | — | Compute L2-normalized (or `--raw`) embedding vectors from model weights (`--input` or stdin). |
 | `bawley serve` | — | Run the local HTTP server (`--port`, `--no-auth`, `--decode-slots`, `--keep-alive`, `--max-loaded-models`, `--memory-budget`). |
+| `bawley launch [tool]` | — | Configure and launch `claude`, `codex`, `hull`, or `opencode` against Bawley (auto-starts server with 32K context + `q8_0` KV; `--config` writes config only). |
 | `bawley ps` | — | List resident models, memory charge, idle time, and expiry on a running local server. |
 | `bawley unload [model]` | `stop` | Unload one model or all idle models from a running local server via `POST /control/unload`. |
 | `bawley verify <model>` | — | Verify resident vs. streamed execution, or `--reference` teacher-forced logits against pinned `llama.cpp`. |
@@ -40,10 +41,12 @@ By default, `bawley serve` binds loopback (`127.0.0.1:8378`), creates `<data-dir
 | Compatibility | Method & Route | Notes |
 | --- | --- | --- |
 | OpenAI | `GET /v1/models` | Lists installed artifacts with Bawley metadata. |
+| OpenAI | `POST /v1/responses` | OpenAI Responses API (JSON + SSE `response.created`, `response.output_text.delta`, `response.function_call_arguments.*`, `response.completed`) for Codex CLI (`wire_api = "responses"`). |
 | OpenAI | `POST /v1/chat/completions` | JSON + SSE streaming, `tools` / `tool_choice`, `response_format` (`json_object` and logit-masked `json_schema`), `keep_alive` / `ttl`. |
 | OpenAI | `POST /v1/completions` | Raw text completions (JSON + SSE). |
 | OpenAI | `POST /v1/embeddings` | Single string or batch array, `encoding_format` (`float` or IEEE-754 `base64`), strict `dimensions` check (refuses silent truncation). |
-| Anthropic | `POST /v1/messages` | JSON + SSE (`message_start`, `content_block_delta`, `tool_use`, `tool_result`, `message_stop`), `x-api-key` auth. |
+| Anthropic | `POST /v1/messages` | JSON + SSE (`message_start`, `content_block_delta`, `tool_use`, `tool_result`, `message_stop`), `x-api-key` auth, Claude Code schema compatibility. |
+| Anthropic | `POST /v1/messages/count_tokens` | Exact prompt token counting for Claude Code and Anthropic SDKs. |
 | Ollama | `GET /` | Plain-text liveness probe (`"Bawley is running"`). |
 | Ollama | `GET /api/version` | Returns Bawley version JSON. |
 | Ollama | `GET /api/tags` | Installed model list in Ollama tag format. |
@@ -65,14 +68,18 @@ By default, `bawley serve` binds loopback (`127.0.0.1:8378`), creates `<data-dir
 
 | Architecture (`arch_id`) | Examples | Execution | Native Tokenizer |
 | --- | --- | --- | --- |
-| `qwen3` | Qwen3 0.6B–32B | Resident + `StreamedDense` | Byte-level BPE (`qwen2`) |
+| `qwen2` | Qwen2 / Qwen2.5 / Qwen2.5-Coder / DeepSeek-R1-Distill-Qwen | Resident + `StreamedDense` | Byte-level BPE (`qwen2`) |
+| `qwen2moe` | Qwen1.5-MoE-A2.7B, Qwen2-57B-A14B (softmax MoE + gated shared expert) | Resident + `StreamedMoe` | Byte-level BPE (`qwen2`) |
+| `qwen3` | Qwen3 0.6B–32B (Instruct & Thinking) | Resident + `StreamedDense` | Byte-level BPE (`qwen2`) |
+| `qwen3moe` | Qwen3-MoE, Qwen3-Coder-30B-A3B, Qwen3-30B-A3B-Thinking | Resident + `StreamedMoe` + `StreamedDense` | Byte-level BPE (`qwen2`) |
 | `qwen35` | Qwen3.5 0.8B–27B, Qwen3.6 27B (hybrid GDN + Attention) | Resident + `StreamedDense` | Byte-level BPE (`qwen35`) |
 | `qwen35moe` | Qwen3.5 / Qwen3.6 MoE (35B-A3B, 122B-A10B, 397B-A17B) | Resident + `StreamedMoe` | Byte-level BPE (`qwen35`) |
 | `qwen4exp` | Qwen3.8 / Qwen4 (Hyper-Connections, grouped GDN, QSA sparse attention, off-GPU `F8_E4M3` PLE, MoE) | Resident + `StreamedMoe` | Byte-level BPE (`qwen35`) |
+| `deepseek` | DeepSeek-MoE 16B / 20B (leading dense + softmax MoE + shared expert) | Resident + `StreamedMoe` | Byte-level BPE |
+| `glm4` | GLM-4-9B / 32B, GLM-Z1-9B / 32B Thinking (merged SwiGLU, sandwich norms, partial interleaved RoPE) | Resident + `StreamedDense` | Byte-level BPE |
+| `glm4moe` | GLM-4.5-Air (106B-A12B), GLM-4.5 / 4.6 / 4.7 MoE (sigmoid MoE + `exp_probs_b` bias + shared expert) | Resident + `StreamedMoe` | Byte-level BPE |
 | `gemma3` | Gemma 3 text (sliding-window + global) | Resident + `StreamedDense` | SentencePiece BPE (`llama`) |
-| `llama` | Llama 3.2, Mistral, DeepSeek-Llama | Resident + `StreamedDense` | Byte-level BPE (`llama-bpe`/`llama3`) |
-| `qwen2` | Qwen2 / Qwen2.5 / Qwen2.5-Coder / DeepSeek-R1-Distill-Qwen | Resident + `StreamedDense` | Byte-level BPE (`qwen2`) |
-| `qwen3moe` | Qwen3-MoE (sparse top-K + optional shared expert) | Resident + `StreamedMoe` + `StreamedDense` | Byte-level BPE (`qwen2`) |
+| `llama` | Llama 3.1 / 3.2, Mistral, DeepSeek-R1-Distill-Llama | Resident + `StreamedDense` | Byte-level BPE (`llama-bpe`/`llama3`) |
 
 Built-in chat templates: `qwen3-chatml` (tools), `qwen35-chatml` (tools), `llama32-instruct` (tools), and `gemma3-turns`. Unrecognized chat templates are refused explicitly.
 

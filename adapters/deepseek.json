@@ -1,0 +1,48 @@
+{
+  "schema_version": 2,
+  "id": "deepseek",
+  "display_name": "DeepSeek MoE (GGUF)",
+  "family": "deepseek",
+  "architecture": "deepseek",
+  "traits": {
+    "dense": false,
+    "moe": true,
+    "hybrid_linear_attention": false,
+    "ternary_quantized": false
+  },
+  "status": "implemented",
+  "certification": {
+    "state": "unmeasured",
+    "notes": [
+      "DeepSeek-MoE (16B/20B) with leading dense layers, softmax MoE routing, and shared expert on the unified Metal engine."
+    ]
+  },
+  "required_kernels": ["K01", "K02", "K03", "K08"],
+  "required_transforms": [],
+  "metadata_requirements": [
+    { "key": "general.architecture", "kind": "string", "required": true },
+    { "key": "deepseek.block_count", "kind": "u32", "required": true },
+    { "key": "deepseek.context_length", "kind": "u32", "required": true },
+    { "key": "deepseek.embedding_length", "kind": "u32", "required": true },
+    { "key": "deepseek.attention.head_count", "kind": "u32", "required": true },
+    { "key": "deepseek.attention.head_count_kv", "kind": "u32", "required": true },
+    { "key": "deepseek.expert_count", "kind": "u32", "required": true },
+    { "key": "deepseek.expert_used_count", "kind": "u32", "required": true },
+    { "key": "tokenizer.ggml.tokens", "kind": "array", "required": true }
+  ],
+  "kv": {
+    "layers_key": "deepseek.block_count",
+    "head_count_key": "deepseek.attention.head_count",
+    "kv_head_count_key": "deepseek.attention.head_count_kv",
+    "embedding_key": "deepseek.embedding_length",
+    "key_length_key": "deepseek.attention.key_length",
+    "value_length_key": "deepseek.attention.value_length"
+  },
+  "expert_meta": {
+    "count_key": "deepseek.expert_count",
+    "used_key": "deepseek.expert_used_count"
+  },
+  "notes": [
+    "DeepSeek-R1-Distill-Qwen and DeepSeek-R1-Distill-Llama run on the qwen2 and llama adapters respectively."
+  ]
+}

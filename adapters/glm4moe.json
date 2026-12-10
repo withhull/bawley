@@ -1,0 +1,48 @@
+{
+  "schema_version": 2,
+  "id": "glm4moe",
+  "display_name": "GLM-4.5 / 4.6 / 4.7 MoE (GGUF)",
+  "family": "glm4",
+  "architecture": "glm4moe",
+  "traits": {
+    "dense": false,
+    "moe": true,
+    "hybrid_linear_attention": false,
+    "ternary_quantized": false
+  },
+  "status": "implemented",
+  "certification": {
+    "state": "unmeasured",
+    "notes": [
+      "GLM-4.5-Air (106B-A12B) and GLM-4.5 / 4.6 / 4.7: leading dense layers, optional QK norm, partial NeoX RoPE, sigmoid MoE routing with selection bias, and shared expert."
+    ]
+  },
+  "required_kernels": ["K01", "K02", "K03", "K08"],
+  "required_transforms": [],
+  "metadata_requirements": [
+    { "key": "general.architecture", "kind": "string", "required": true },
+    { "key": "glm4moe.block_count", "kind": "u32", "required": true },
+    { "key": "glm4moe.context_length", "kind": "u32", "required": true },
+    { "key": "glm4moe.embedding_length", "kind": "u32", "required": true },
+    { "key": "glm4moe.attention.head_count", "kind": "u32", "required": true },
+    { "key": "glm4moe.attention.head_count_kv", "kind": "u32", "required": true },
+    { "key": "glm4moe.expert_count", "kind": "u32", "required": true },
+    { "key": "glm4moe.expert_used_count", "kind": "u32", "required": true },
+    { "key": "tokenizer.ggml.tokens", "kind": "array", "required": true }
+  ],
+  "kv": {
+    "layers_key": "glm4moe.block_count",
+    "head_count_key": "glm4moe.attention.head_count",
+    "kv_head_count_key": "glm4moe.attention.head_count_kv",
+    "embedding_key": "glm4moe.embedding_length",
+    "key_length_key": "glm4moe.attention.key_length",
+    "value_length_key": "glm4moe.attention.value_length"
+  },
+  "expert_meta": {
+    "count_key": "glm4moe.expert_count",
+    "used_key": "glm4moe.expert_used_count"
+  },
+  "notes": [
+    "Exact top-K sigmoid routing with exp_probs_b selection bias and zero dropped experts."
+  ]
+}

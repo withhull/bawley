@@ -28,7 +28,7 @@ use crate::runtime::{RunEvent, Runtime};
 
 pub const DEFAULT_PORT: u16 = 8378;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
-const MAX_BODY_BYTES: usize = 1024 * 1024;
+const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CONNECTIONS: usize = 16;
 
 // ---- request schemas (strict: unknown fields are rejected explicitly) ----
@@ -134,7 +134,7 @@ pub struct ChatMessage {
     pub name: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChatCompletionRequest {
     pub model: String,
@@ -169,6 +169,31 @@ pub struct ChatCompletionRequest {
     /// LM Studio-style idle TTL in seconds (an alias of `keep_alive`).
     #[serde(default)]
     pub ttl: Option<serde_json::Value>,
+    // Standard OpenAI / Vercel AI SDK metadata fields sent by Hull, OpenCode, and SDKs.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub user: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub parallel_tool_calls: Option<bool>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub store: Option<bool>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub metadata: Option<serde_json::Value>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub service_tier: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub prompt_cache_key: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub safety_identifier: Option<String>,
 }
 
 // ---- Anthropic /v1/messages request schemas (Claude Code / Anthropic SDK) ----
@@ -181,14 +206,11 @@ enum AnthropicSystem {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct AnthropicTextBlock {
-    #[serde(rename = "type")]
+    #[serde(rename = "type", default)]
     kind: String,
-    text: String,
     #[serde(default)]
-    #[allow(dead_code)]
-    cache_control: Option<serde_json::Value>,
+    text: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -202,37 +224,27 @@ enum AnthropicMessageContent {
 #[serde(tag = "type", rename_all = "snake_case")]
 enum AnthropicContentBlock {
     Text {
-        text: String,
         #[serde(default)]
-        #[allow(dead_code)]
-        cache_control: Option<serde_json::Value>,
+        text: String,
     },
     ToolUse {
         id: String,
         name: String,
-        input: serde_json::Value,
         #[serde(default)]
-        #[allow(dead_code)]
-        cache_control: Option<serde_json::Value>,
+        input: serde_json::Value,
     },
     ToolResult {
         tool_use_id: String,
         #[serde(default)]
         content: Option<AnthropicToolResultContent>,
-        #[serde(default)]
-        #[allow(dead_code)]
-        is_error: Option<bool>,
-        #[serde(default)]
-        #[allow(dead_code)]
-        cache_control: Option<serde_json::Value>,
     },
     Thinking {
-        #[allow(dead_code)]
-        thinking: String,
         #[serde(default)]
         #[allow(dead_code)]
-        signature: Option<String>,
+        thinking: String,
     },
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Debug, Deserialize)]
@@ -243,29 +255,27 @@ enum AnthropicToolResultContent {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct AnthropicMessage {
     role: String,
     content: AnthropicMessageContent,
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct AnthropicTool {
+    #[serde(default)]
     name: String,
     #[serde(default)]
     description: Option<String>,
-    input_schema: serde_json::Value,
     #[serde(default)]
-    #[allow(dead_code)]
-    cache_control: Option<serde_json::Value>,
+    input_schema: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AnthropicMessagesRequest {
     model: String,
-    max_tokens: u64,
+    #[serde(default)]
+    max_tokens: Option<u64>,
     messages: Vec<AnthropicMessage>,
     #[serde(default)]
     system: Option<AnthropicSystem>,
@@ -280,10 +290,72 @@ struct AnthropicMessagesRequest {
     #[serde(default)]
     top_p: Option<f64>,
     #[serde(default)]
+    #[allow(dead_code)]
+    top_k: Option<u32>,
+    #[serde(default)]
     stream: bool,
     #[serde(default)]
     #[allow(dead_code)]
     metadata: Option<serde_json::Value>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    thinking: Option<serde_json::Value>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    betas: Option<serde_json::Value>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    output_config: Option<serde_json::Value>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    context_management: Option<serde_json::Value>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    service_tier: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    container: Option<serde_json::Value>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    speed: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    cache_control: Option<serde_json::Value>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    mcp_servers: Option<serde_json::Value>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    inference_geo: Option<String>,
+    #[serde(default)]
+    keep_alive: Option<serde_json::Value>,
+    #[serde(default)]
+    ttl: Option<serde_json::Value>,
+}
+
+// ---- OpenAI Responses API (/v1/responses, Codex CLI & OpenAI Responses SDK) ----
+
+#[derive(Debug, Deserialize)]
+struct OpenAiResponsesRequest {
+    model: String,
+    #[serde(default)]
+    instructions: Option<String>,
+    #[serde(default)]
+    input: Option<serde_json::Value>,
+    #[serde(default)]
+    tools: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    tool_choice: Option<serde_json::Value>,
+    #[serde(default)]
+    max_output_tokens: Option<u64>,
+    #[serde(default)]
+    temperature: Option<f64>,
+    #[serde(default)]
+    top_p: Option<f64>,
+    #[serde(default)]
+    stream: bool,
+    #[serde(default)]
+    text: Option<serde_json::Value>,
     #[serde(default)]
     keep_alive: Option<serde_json::Value>,
     #[serde(default)]
@@ -972,8 +1044,16 @@ fn handle_connection(
             handle_chat_completions(runtime, stream, &request.body);
             Ok(())
         }
+        ("POST", "/v1/responses") => {
+            handle_openai_responses(runtime, stream, &request.body);
+            Ok(())
+        }
         ("POST", "/v1/messages") => {
             handle_anthropic_messages(runtime, stream, &request.body);
+            Ok(())
+        }
+        ("POST", "/v1/messages/count_tokens") => {
+            handle_anthropic_count_tokens(runtime, stream, &request.body);
             Ok(())
         }
         ("GET", "/api/version") => {
@@ -1851,13 +1931,24 @@ fn respond_anthropic_error(stream: &mut TcpStream, err: &BawleyError) {
 
 fn parse_anthropic_messages(
     req: &AnthropicMessagesRequest,
-) -> Result<(Vec<ChatMessageSpec>, Vec<ToolSpec>), BawleyError> {
-    if req.max_tokens == 0 {
-        return Err(BawleyError::new(
-            ErrorCode::InvalidRequest,
-            "max_tokens must be positive",
-        ));
-    }
+    require_max_tokens: bool,
+) -> Result<(Vec<ChatMessageSpec>, Vec<ToolSpec>, u64), BawleyError> {
+    let max_tokens = match req.max_tokens {
+        Some(0) => {
+            return Err(BawleyError::new(
+                ErrorCode::InvalidRequest,
+                "max_tokens must be positive",
+            ));
+        }
+        Some(n) => n,
+        None if require_max_tokens => {
+            return Err(BawleyError::new(
+                ErrorCode::InvalidRequest,
+                "max_tokens is required",
+            ));
+        }
+        None => 1,
+    };
     if req.messages.is_empty() {
         return Err(BawleyError::new(
             ErrorCode::InvalidRequest,
@@ -1902,14 +1993,8 @@ fn parse_anthropic_messages(
             AnthropicSystem::Blocks(blocks) => {
                 let mut joined = String::new();
                 for b in blocks {
-                    if b.kind != "text" {
-                        return Err(BawleyError::new(
-                            ErrorCode::InvalidRequest,
-                            format!(
-                                "system block type {:?} is not supported; only \"text\" is accepted",
-                                b.kind
-                            ),
-                        ));
+                    if !b.kind.is_empty() && b.kind != "text" {
+                        continue;
                     }
                     if !joined.is_empty() && !b.text.is_empty() {
                         joined.push('\n');
@@ -1948,8 +2033,8 @@ fn parse_anthropic_messages(
                         AnthropicContentBlock::Text { text, .. } => {
                             text_parts.push(text.clone());
                         }
-                        AnthropicContentBlock::Thinking { .. } => {
-                            // Accepted cleanly when echoed back by Anthropic clients.
+                        AnthropicContentBlock::Thinking { .. } | AnthropicContentBlock::Other => {
+                            // Accepted cleanly when sent/echoed by Claude Code or Anthropic SDKs.
                         }
                         AnthropicContentBlock::ToolUse {
                             id, name, input, ..
@@ -2009,21 +2094,16 @@ fn parse_anthropic_messages(
         .as_deref()
         .unwrap_or(&[])
         .iter()
-        .map(|t| {
-            if t.name.trim().is_empty() {
-                Err(BawleyError::new(
-                    ErrorCode::InvalidRequest,
-                    "Anthropic tool name must be non-empty",
-                ))
-            } else {
-                Ok(ToolSpec {
-                    name: t.name.clone(),
-                    description: t.description.clone(),
-                    parameters: t.input_schema.clone(),
-                })
-            }
+        .filter(|t| !t.name.trim().is_empty())
+        .map(|t| ToolSpec {
+            name: t.name.clone(),
+            description: t.description.clone(),
+            parameters: t
+                .input_schema
+                .clone()
+                .unwrap_or_else(|| serde_json::json!({"type": "object", "properties": {}})),
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect();
 
     if let Some(tc) = &req.tool_choice {
         let kind = tc.get("type").and_then(|v| v.as_str());
@@ -2056,7 +2136,65 @@ fn parse_anthropic_messages(
         }
     }
 
-    Ok((messages, tools))
+    Ok((messages, tools, max_tokens))
+}
+
+fn handle_anthropic_count_tokens(runtime: Arc<Runtime>, mut stream: TcpStream, body: &[u8]) {
+    let request: AnthropicMessagesRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => {
+            let err = BawleyError::new(
+                ErrorCode::InvalidRequest,
+                format!("invalid /v1/messages/count_tokens request: {e}"),
+            );
+            respond_anthropic_error(&mut stream, &err);
+            return;
+        }
+    };
+    let (messages, tools, _) = match parse_anthropic_messages(&request, false) {
+        Ok(v) => v,
+        Err(e) => {
+            respond_anthropic_error(&mut stream, &e);
+            return;
+        }
+    };
+    let (artifact, _) = match runtime.resolve_artifact(&request.model) {
+        Ok(v) => v,
+        Err(e) => {
+            respond_anthropic_error(&mut stream, &e);
+            return;
+        }
+    };
+    let bundle = match runtime.open_bundle(&artifact) {
+        Ok(b) => b,
+        Err(e) => {
+            respond_anthropic_error(&mut stream, &e);
+            return;
+        }
+    };
+    let count = {
+        let bundle_guard = bundle.lock().expect("bundle lock");
+        let rendered = match bundle_guard.render_chat_with_tools(&messages, &tools) {
+            Ok(s) => s,
+            Err(e) => {
+                respond_anthropic_error(&mut stream, &e);
+                return;
+            }
+        };
+        match bundle_guard.encode(&rendered, false) {
+            Ok(ids) => ids.len() as u64,
+            Err(e) => {
+                respond_anthropic_error(&mut stream, &e);
+                return;
+            }
+        }
+    };
+    let _ = respond_json(
+        &mut stream,
+        200,
+        "OK",
+        &serde_json::json!({ "input_tokens": count }),
+    );
 }
 
 fn handle_anthropic_messages(runtime: Arc<Runtime>, mut stream: TcpStream, body: &[u8]) {
@@ -2074,7 +2212,7 @@ fn handle_anthropic_messages(runtime: Arc<Runtime>, mut stream: TcpStream, body:
             return;
         }
     };
-    let (messages, tools) = match parse_anthropic_messages(&request) {
+    let (messages, tools, max_tokens) = match parse_anthropic_messages(&request, true) {
         Ok(v) => v,
         Err(e) => {
             respond_anthropic_error(&mut stream, &e);
@@ -2109,21 +2247,43 @@ fn handle_anthropic_messages(runtime: Arc<Runtime>, mut stream: TcpStream, body:
     };
     let stop = request.stop_sequences.clone().unwrap_or_default();
     let seed = now_unix_ms();
-    let spec = {
+    let (spec, effective_max_tokens) = {
         let bundle_guard = bundle.lock().expect("bundle lock");
+        let rendered = match bundle_guard.render_chat_with_tools(&messages, &tools) {
+            Ok(s) => s,
+            Err(e) => {
+                respond_anthropic_error(&mut stream, &e);
+                return;
+            }
+        };
+        let prompt_len = match bundle_guard.encode(&rendered, false) {
+            Ok(ids) => ids.len() as u64,
+            Err(e) => {
+                respond_anthropic_error(&mut stream, &e);
+                return;
+            }
+        };
+        // Claude Code routinely sends a fixed max_tokens ceiling (e.g. 32000);
+        // clamp to remaining context room when the prompt itself fits, while
+        // still failing closed if the prompt exceeds the admitted context.
+        let effective = if prompt_len < runtime.default_context {
+            max_tokens.min((runtime.default_context - prompt_len).max(1))
+        } else {
+            max_tokens
+        };
         match RequestSpec::chat_with_options(
             &bundle_guard,
             messages,
             &tools,
             None,
-            request.max_tokens,
+            effective,
             stop,
             seed,
             sampling,
             request.stream,
             runtime.default_context,
         ) {
-            Ok(s) => s,
+            Ok(s) => (s, effective),
             Err(e) => {
                 respond_anthropic_error(&mut stream, &e);
                 return;
@@ -2136,7 +2296,7 @@ fn handle_anthropic_messages(runtime: Arc<Runtime>, mut stream: TcpStream, body:
         &adapter,
         runtime.default_budget,
         runtime.default_context,
-        request.max_tokens,
+        effective_max_tokens,
     ) {
         Ok(p) => p,
         Err(e) => {
@@ -2518,6 +2678,946 @@ fn stream_anthropic_sse(
                     }
                 });
                 let _ = write_named_sse(stream, "error", &err.to_string());
+                return;
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+// ---- OpenAI /v1/responses handler (Codex CLI & OpenAI Responses SDK) ----
+
+fn extract_responses_content_text(val: Option<&serde_json::Value>) -> String {
+    let Some(v) = val else {
+        return String::new();
+    };
+    match v {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(parts) => {
+            let mut out = String::new();
+            for part in parts {
+                if let Some(s) = part.as_str() {
+                    if !out.is_empty() && !s.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(s);
+                } else if let Some(obj) = part.as_object() {
+                    let text = obj
+                        .get("text")
+                        .and_then(|t| t.as_str())
+                        .or_else(|| obj.get("content").and_then(|t| t.as_str()));
+                    if let Some(s) = text {
+                        if !out.is_empty() && !s.is_empty() {
+                            out.push('\n');
+                        }
+                        out.push_str(s);
+                    }
+                }
+            }
+            out
+        }
+        other => other.to_string(),
+    }
+}
+
+type ParsedResponsesInput = (Vec<ChatMessageSpec>, Vec<ToolSpec>, Option<ResponseFormat>);
+
+fn parse_openai_responses(
+    req: &OpenAiResponsesRequest,
+) -> Result<ParsedResponsesInput, BawleyError> {
+    if let Some(t) = req.temperature {
+        if !(0.0..=2.0).contains(&t) {
+            return Err(BawleyError::new(
+                ErrorCode::InvalidRequest,
+                "temperature must be within 0.0..=2.0",
+            ));
+        }
+    }
+    if let Some(p) = req.top_p {
+        if !(0.0..=1.0).contains(&p) {
+            return Err(BawleyError::new(
+                ErrorCode::InvalidRequest,
+                "top_p must be within 0.0..=1.0",
+            ));
+        }
+    }
+    if let Some(0) = req.max_output_tokens {
+        return Err(BawleyError::new(
+            ErrorCode::InvalidRequest,
+            "max_output_tokens must be positive",
+        ));
+    }
+
+    let mut messages = Vec::new();
+    if let Some(inst) = req.instructions.as_deref() {
+        if !inst.is_empty() {
+            messages.push(ChatMessageSpec::text(ChatRole::System, inst.to_string()));
+        }
+    }
+
+    match req.input.as_ref() {
+        None => {}
+        Some(serde_json::Value::String(s)) => {
+            messages.push(ChatMessageSpec::text(ChatRole::User, s.clone()));
+        }
+        Some(serde_json::Value::Array(items)) => {
+            for item in items {
+                let Some(obj) = item.as_object() else {
+                    if let Some(s) = item.as_str() {
+                        messages.push(ChatMessageSpec::text(ChatRole::User, s.to_string()));
+                    }
+                    continue;
+                };
+                let kind = obj
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("message");
+                match kind {
+                    "message" => {
+                        let role_str = obj.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+                        let role = ChatRole::parse(role_str).ok_or_else(|| {
+                            BawleyError::new(
+                                ErrorCode::InvalidRequest,
+                                format!("unsupported /v1/responses message role {role_str:?}"),
+                            )
+                        })?;
+                        let content = extract_responses_content_text(obj.get("content"));
+                        if role == ChatRole::System {
+                            if !content.is_empty() {
+                                if let Some(first) =
+                                    messages.first_mut().filter(|m| m.role == ChatRole::System)
+                                {
+                                    if !first.content.is_empty() {
+                                        first.content.push_str("\n\n");
+                                    }
+                                    first.content.push_str(&content);
+                                } else {
+                                    messages.insert(
+                                        0,
+                                        ChatMessageSpec::text(ChatRole::System, content),
+                                    );
+                                }
+                            }
+                        } else {
+                            messages.push(ChatMessageSpec::text(role, content));
+                        }
+                    }
+                    "function_call" => {
+                        let call_id = obj
+                            .get("call_id")
+                            .or_else(|| obj.get("id"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("call_0")
+                            .to_string();
+                        let name = obj
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let args = match obj.get("arguments") {
+                            Some(serde_json::Value::String(s)) => serde_json::from_str(s)
+                                .unwrap_or_else(|_| serde_json::Value::String(s.clone())),
+                            Some(other) => other.clone(),
+                            None => serde_json::json!({}),
+                        };
+                        let tc = ToolCallSpec {
+                            id: call_id,
+                            name,
+                            arguments: args,
+                        };
+                        if let Some(last) = messages.last_mut() {
+                            if last.role == ChatRole::Assistant {
+                                last.tool_calls.push(tc);
+                                continue;
+                            }
+                        }
+                        messages.push(ChatMessageSpec {
+                            role: ChatRole::Assistant,
+                            content: String::new(),
+                            tool_calls: vec![tc],
+                            tool_call_id: None,
+                            name: None,
+                        });
+                    }
+                    "function_call_output" => {
+                        let call_id = obj
+                            .get("call_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("call_0")
+                            .to_string();
+                        let output = extract_responses_content_text(obj.get("output"));
+                        messages.push(ChatMessageSpec {
+                            role: ChatRole::Tool,
+                            content: output,
+                            tool_calls: Vec::new(),
+                            tool_call_id: Some(call_id),
+                            name: None,
+                        });
+                    }
+                    // Reasoning / item_reference / built-in metadata items are accepted cleanly.
+                    _ => {}
+                }
+            }
+        }
+        Some(other) => {
+            messages.push(ChatMessageSpec::text(ChatRole::User, other.to_string()));
+        }
+    }
+
+    if messages.is_empty() {
+        return Err(BawleyError::new(
+            ErrorCode::InvalidRequest,
+            "/v1/responses requires a non-empty input",
+        ));
+    }
+
+    let mut tools = Vec::new();
+    if let Some(raw_tools) = req.tools.as_deref() {
+        for t in raw_tools {
+            let Some(obj) = t.as_object() else { continue };
+            let kind = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if kind == "function" {
+                // Support both Responses flat format (`name`, `description`, `parameters`)
+                // and Chat Completions nested format (`function: { name, ... }`).
+                let src = obj
+                    .get("function")
+                    .and_then(|v| v.as_object())
+                    .unwrap_or(obj);
+                if let Some(name) = src
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    tools.push(ToolSpec {
+                        name: name.to_string(),
+                        description: src
+                            .get("description")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string()),
+                        parameters: src.get("parameters").cloned().unwrap_or_else(
+                            || serde_json::json!({"type": "object", "properties": {}}),
+                        ),
+                    });
+                }
+            } else if kind == "custom" {
+                if let Some(name) = obj
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    tools.push(ToolSpec {
+                        name: name.to_string(),
+                        description: obj
+                            .get("description")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string()),
+                        parameters: serde_json::json!({
+                            "type": "object",
+                            "properties": { "input": { "type": "string" } },
+                            "required": ["input"]
+                        }),
+                    });
+                }
+            }
+        }
+    }
+
+    if let Some(tc) = req.tool_choice.as_ref() {
+        match tc {
+            serde_json::Value::String(s) if s == "none" => tools.clear(),
+            serde_json::Value::Object(obj)
+                if obj.get("type").and_then(|v| v.as_str()) == Some("function") =>
+            {
+                if let Some(wanted) = obj.get("name").and_then(|v| v.as_str()) {
+                    if tools.iter().any(|t| t.name == wanted) {
+                        tools.retain(|t| t.name == wanted);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let response_format = if let Some(fmt) = req
+        .text
+        .as_ref()
+        .and_then(|t| t.get("format"))
+        .and_then(|f| f.as_object())
+    {
+        match fmt.get("type").and_then(|v| v.as_str()) {
+            Some("json_object") => {
+                let rf = ResponseFormat::JsonObject;
+                rf.validate()?;
+                Some(rf)
+            }
+            Some("json_schema") => {
+                let name = fmt
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("response")
+                    .to_string();
+                let schema = fmt.get("schema").cloned().ok_or_else(|| {
+                    BawleyError::new(
+                        ErrorCode::InvalidRequest,
+                        "text.format type \"json_schema\" requires a schema object",
+                    )
+                })?;
+                let strict = fmt.get("strict").and_then(|v| v.as_bool()).unwrap_or(true);
+                let rf = ResponseFormat::JsonSchema {
+                    name,
+                    schema,
+                    strict,
+                };
+                rf.validate()?;
+                Some(rf)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    Ok((messages, tools, response_format))
+}
+
+fn handle_openai_responses(runtime: Arc<Runtime>, mut stream: TcpStream, body: &[u8]) {
+    let request: OpenAiResponsesRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => {
+            let err = BawleyError::new(
+                ErrorCode::InvalidRequest,
+                format!("invalid /v1/responses request: {e}"),
+            );
+            respond_error(&mut stream, &err);
+            return;
+        }
+    };
+    let (messages, tools, response_format) = match parse_openai_responses(&request) {
+        Ok(v) => v,
+        Err(e) => {
+            respond_error(&mut stream, &e);
+            return;
+        }
+    };
+    let keep_alive = match request_keep_alive(request.keep_alive.as_ref(), request.ttl.as_ref()) {
+        Ok(k) => k,
+        Err(e) => {
+            respond_error(&mut stream, &e);
+            return;
+        }
+    };
+    let (artifact, adapter) = match runtime.resolve_artifact(&request.model) {
+        Ok(v) => v,
+        Err(e) => {
+            respond_error(&mut stream, &e);
+            return;
+        }
+    };
+    let bundle = match runtime.open_bundle(&artifact) {
+        Ok(b) => b,
+        Err(e) => {
+            respond_error(&mut stream, &e);
+            return;
+        }
+    };
+    let max_tokens = request
+        .max_output_tokens
+        .unwrap_or(runtime.default_max_output);
+    let sampling = bawley_backend::SamplingPolicy {
+        temperature: request.temperature.unwrap_or(0.0) as f32,
+        top_p: request.top_p.map(|p| p as f32),
+    };
+    let seed = now_unix_ms();
+    let (spec, effective_max_tokens) = {
+        let bundle_guard = bundle.lock().expect("bundle lock");
+        let rendered = match bundle_guard.render_chat_with_tools(&messages, &tools) {
+            Ok(s) => s,
+            Err(e) => {
+                respond_error(&mut stream, &e);
+                return;
+            }
+        };
+        let prompt_len = match bundle_guard.encode(&rendered, false) {
+            Ok(ids) => ids.len() as u64,
+            Err(e) => {
+                respond_error(&mut stream, &e);
+                return;
+            }
+        };
+        let effective = if prompt_len < runtime.default_context {
+            max_tokens.min((runtime.default_context - prompt_len).max(1))
+        } else {
+            max_tokens
+        };
+        match RequestSpec::chat_with_options(
+            &bundle_guard,
+            messages,
+            &tools,
+            response_format.clone(),
+            effective,
+            Vec::new(),
+            seed,
+            sampling,
+            request.stream,
+            runtime.default_context,
+        ) {
+            Ok(s) => (s, effective),
+            Err(e) => {
+                respond_error(&mut stream, &e);
+                return;
+            }
+        }
+    };
+    let plan = match runtime.plan_for(
+        &artifact,
+        &adapter,
+        runtime.default_budget,
+        runtime.default_context,
+        effective_max_tokens,
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            respond_error(&mut stream, &e);
+            return;
+        }
+    };
+    if let Err(e) = runtime.plan_admitted(&plan) {
+        respond_error(&mut stream, &e);
+        return;
+    }
+    if let Err(e) = runtime.admit_engine(&plan) {
+        respond_error(&mut stream, &e);
+        return;
+    }
+    let ticket = match runtime.submit() {
+        Ok(t) => t,
+        Err(e) => {
+            respond_error(&mut stream, &e);
+            return;
+        }
+    };
+    let artifact_ref = bawley_backend::ArtifactRef::from_record(
+        &artifact,
+        &runtime.layout.artifact_payload_path(&artifact.artifact_id),
+    );
+    let run = match runtime.start_run(
+        &ticket,
+        plan.clone(),
+        artifact_ref,
+        crate::runtime::RunRequest {
+            prompt_tokens: spec.prompt_tokens.clone(),
+            max_output_tokens: spec.max_output_tokens,
+            stop: spec.stop.clone(),
+            seed: spec.seed,
+            sampling: spec.sampling,
+            ignore_eos: false,
+            keep_alive,
+            response_format,
+        },
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            respond_error(&mut stream, &e);
+            return;
+        }
+    };
+
+    let meta = CompletionMeta {
+        completion_id: format!("resp_{}", &run.request_id[4..]),
+        created: now_unix_ms() / 1000,
+        model: request.model.clone(),
+        plan: plan.clone(),
+        spec,
+    };
+
+    if meta.spec.stream {
+        stream_responses_sse(&mut stream, &runtime, &run, &meta);
+    } else {
+        collect_responses_json(&mut stream, &runtime, &run, &meta);
+    }
+}
+
+fn build_responses_object(
+    meta: &CompletionMeta,
+    status: &str,
+    output: Vec<serde_json::Value>,
+    output_text: &str,
+    input_tokens: u64,
+    output_tokens: u64,
+) -> serde_json::Value {
+    serde_json::json!({
+        "id": meta.completion_id,
+        "object": "response",
+        "created_at": meta.created,
+        "status": status,
+        "error": serde_json::Value::Null,
+        "incomplete_details": if status == "incomplete" {
+            serde_json::json!({"reason": "max_output_tokens"})
+        } else {
+            serde_json::Value::Null
+        },
+        "model": meta.model,
+        "output": output,
+        "output_text": output_text,
+        "usage": {
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "total_tokens": input_tokens + output_tokens,
+            "input_tokens_details": { "cached_tokens": 0 },
+            "output_tokens_details": { "reasoning_tokens": 0 }
+        }
+    })
+}
+
+fn collect_responses_json(
+    stream: &mut TcpStream,
+    runtime: &Runtime,
+    run: &crate::runtime::ActiveRun,
+    meta: &CompletionMeta,
+) {
+    let mut text = String::new();
+    loop {
+        match run.events.recv() {
+            Ok(RunEvent::Token { text: t, .. }) => text.push_str(&t),
+            Ok(RunEvent::State(_)) => {}
+            Ok(RunEvent::Done {
+                reason,
+                committed,
+                generated,
+                timing: _,
+            }) => {
+                let identity = run
+                    .identity
+                    .get()
+                    .cloned()
+                    .unwrap_or_else(|| runtime.declared_identity());
+                let prompt_tokens = meta.spec.prompt_tokens.len() as u64;
+                let suffix = &run.request_id[4..];
+                let mut output = Vec::new();
+                let visible_text: String;
+                if meta.spec.tools_enabled {
+                    let parsed = parse_tool_calls(&text, "call", suffix);
+                    visible_text = parsed.text.clone();
+                    if !parsed.text.is_empty() || parsed.tool_calls.is_empty() {
+                        output.push(serde_json::json!({
+                            "id": format!("msg_{suffix}"),
+                            "type": "message",
+                            "status": "completed",
+                            "role": "assistant",
+                            "content": [{
+                                "type": "output_text",
+                                "text": parsed.text,
+                                "annotations": [],
+                            }],
+                        }));
+                    }
+                    for (idx, tc) in parsed.tool_calls.into_iter().enumerate() {
+                        output.push(serde_json::json!({
+                            "id": format!("fc_{suffix}_{idx}"),
+                            "type": "function_call",
+                            "status": "completed",
+                            "call_id": tc.id,
+                            "name": tc.name,
+                            "arguments": tc.arguments.to_string(),
+                        }));
+                    }
+                } else {
+                    visible_text = text.clone();
+                    output.push(serde_json::json!({
+                        "id": format!("msg_{suffix}"),
+                        "type": "message",
+                        "status": "completed",
+                        "role": "assistant",
+                        "content": [{
+                            "type": "output_text",
+                            "text": text,
+                            "annotations": [],
+                        }],
+                    }));
+                }
+                let status = if reason == "length" {
+                    "incomplete"
+                } else {
+                    "completed"
+                };
+                let mut body = build_responses_object(
+                    meta,
+                    status,
+                    output,
+                    &visible_text,
+                    prompt_tokens,
+                    committed,
+                );
+                body["bawley"] = bawley_extension(&identity, meta, run);
+                body["bawley"]["generated_tokens"] = serde_json::json!(generated);
+                let _ = respond_json(stream, 200, "OK", &body);
+                return;
+            }
+            Ok(RunEvent::Error {
+                code,
+                message,
+                action,
+            }) => {
+                let err = BawleyError::new(
+                    serde_json::from_value::<ErrorCode>(serde_json::Value::String(code))
+                        .unwrap_or(ErrorCode::WorkerFailed),
+                    message,
+                )
+                .with_action(action);
+                respond_error(stream, &err);
+                return;
+            }
+            Err(_) => {
+                let err = BawleyError::new(
+                    ErrorCode::WorkerFailed,
+                    "run event stream closed unexpectedly",
+                );
+                respond_error(stream, &err);
+                return;
+            }
+        }
+    }
+}
+
+fn stream_responses_sse(
+    stream: &mut TcpStream,
+    runtime: &Runtime,
+    run: &crate::runtime::ActiveRun,
+    meta: &CompletionMeta,
+) {
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n";
+    if stream.write_all(head.as_bytes()).is_err() {
+        run.request_cancel();
+        return;
+    }
+    let _ = stream.flush();
+
+    let prompt_tokens = meta.spec.prompt_tokens.len() as u64;
+    let suffix = &run.request_id[4..];
+    let msg_id = format!("msg_{suffix}");
+    let mut seq = 0u64;
+    let emit_ev = |stream: &mut TcpStream,
+                   seq: &mut u64,
+                   kind: &str,
+                   mut payload: serde_json::Value|
+     -> bool {
+        payload["type"] = serde_json::json!(kind);
+        payload["sequence_number"] = serde_json::json!(*seq);
+        *seq += 1;
+        write_named_sse(stream, kind, &payload.to_string()).is_ok()
+    };
+
+    let init_resp = build_responses_object(meta, "in_progress", Vec::new(), "", prompt_tokens, 0);
+    if !emit_ev(
+        stream,
+        &mut seq,
+        "response.created",
+        serde_json::json!({ "response": init_resp }),
+    ) || !emit_ev(
+        stream,
+        &mut seq,
+        "response.in_progress",
+        serde_json::json!({ "response": init_resp }),
+    ) {
+        run.request_cancel();
+        return;
+    }
+
+    let mut next_output_index = 0usize;
+    let mut text_output_index: Option<usize> = None;
+    let mut accumulated_text = String::new();
+    let mut tool_pending = String::new();
+    let mut buffering_tools = false;
+
+    let emit_text = |stream: &mut TcpStream,
+                     seq: &mut u64,
+                     next_output_index: &mut usize,
+                     text_output_index: &mut Option<usize>,
+                     accumulated_text: &mut String,
+                     piece: &str|
+     -> bool {
+        if piece.is_empty() {
+            return true;
+        }
+        let out_idx = match *text_output_index {
+            Some(i) => i,
+            None => {
+                let i = *next_output_index;
+                *next_output_index += 1;
+                *text_output_index = Some(i);
+                let item = serde_json::json!({
+                    "id": msg_id,
+                    "type": "message",
+                    "status": "in_progress",
+                    "role": "assistant",
+                    "content": [],
+                });
+                if !emit_ev(
+                    stream,
+                    seq,
+                    "response.output_item.added",
+                    serde_json::json!({ "output_index": i, "item": item }),
+                ) {
+                    return false;
+                }
+                let part = serde_json::json!({
+                    "type": "output_text",
+                    "text": "",
+                    "annotations": [],
+                });
+                if !emit_ev(
+                    stream,
+                    seq,
+                    "response.content_part.added",
+                    serde_json::json!({
+                        "item_id": msg_id,
+                        "output_index": i,
+                        "content_index": 0,
+                        "part": part,
+                    }),
+                ) {
+                    return false;
+                }
+                i
+            }
+        };
+        accumulated_text.push_str(piece);
+        emit_ev(
+            stream,
+            seq,
+            "response.output_text.delta",
+            serde_json::json!({
+                "item_id": msg_id,
+                "output_index": out_idx,
+                "content_index": 0,
+                "delta": piece,
+            }),
+        )
+    };
+
+    loop {
+        match run.events.recv() {
+            Ok(RunEvent::State(_)) => {}
+            Ok(RunEvent::Token { text, .. }) => {
+                if !meta.spec.tools_enabled {
+                    if !emit_text(
+                        stream,
+                        &mut seq,
+                        &mut next_output_index,
+                        &mut text_output_index,
+                        &mut accumulated_text,
+                        &text,
+                    ) {
+                        run.request_cancel();
+                        return;
+                    }
+                } else if buffering_tools {
+                    tool_pending.push_str(&text);
+                } else {
+                    tool_pending.push_str(&text);
+                    if let Some(pos) = tool_pending.find("<tool_call>") {
+                        let safe = tool_pending[..pos].to_string();
+                        tool_pending = tool_pending[pos..].to_string();
+                        buffering_tools = true;
+                        if !emit_text(
+                            stream,
+                            &mut seq,
+                            &mut next_output_index,
+                            &mut text_output_index,
+                            &mut accumulated_text,
+                            &safe,
+                        ) {
+                            run.request_cancel();
+                            return;
+                        }
+                    } else {
+                        let keep_tail = safe_tool_tag_prefix_len(&tool_pending);
+                        let flush_len = tool_pending.len() - keep_tail;
+                        if flush_len > 0 {
+                            let safe = tool_pending[..flush_len].to_string();
+                            tool_pending = tool_pending[flush_len..].to_string();
+                            if !emit_text(
+                                stream,
+                                &mut seq,
+                                &mut next_output_index,
+                                &mut text_output_index,
+                                &mut accumulated_text,
+                                &safe,
+                            ) {
+                                run.request_cancel();
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(RunEvent::Done {
+                reason,
+                committed,
+                generated: _,
+                timing: _,
+            }) => {
+                let mut parsed_calls = Vec::new();
+                if meta.spec.tools_enabled && !tool_pending.is_empty() {
+                    let parsed = parse_tool_calls(&tool_pending, "call", suffix);
+                    if !parsed.text.is_empty() {
+                        let _ = emit_text(
+                            stream,
+                            &mut seq,
+                            &mut next_output_index,
+                            &mut text_output_index,
+                            &mut accumulated_text,
+                            &parsed.text,
+                        );
+                    }
+                    parsed_calls = parsed.tool_calls;
+                }
+                let mut final_output = Vec::new();
+                if let Some(out_idx) = text_output_index.take() {
+                    let _ = emit_ev(
+                        stream,
+                        &mut seq,
+                        "response.output_text.done",
+                        serde_json::json!({
+                            "item_id": msg_id,
+                            "output_index": out_idx,
+                            "content_index": 0,
+                            "text": accumulated_text,
+                        }),
+                    );
+                    let part = serde_json::json!({
+                        "type": "output_text",
+                        "text": accumulated_text,
+                        "annotations": [],
+                    });
+                    let _ = emit_ev(
+                        stream,
+                        &mut seq,
+                        "response.content_part.done",
+                        serde_json::json!({
+                            "item_id": msg_id,
+                            "output_index": out_idx,
+                            "content_index": 0,
+                            "part": part,
+                        }),
+                    );
+                    let done_item = serde_json::json!({
+                        "id": msg_id,
+                        "type": "message",
+                        "status": "completed",
+                        "role": "assistant",
+                        "content": [part],
+                    });
+                    let _ = emit_ev(
+                        stream,
+                        &mut seq,
+                        "response.output_item.done",
+                        serde_json::json!({ "output_index": out_idx, "item": done_item }),
+                    );
+                    final_output.push(done_item);
+                }
+                for (fc_i, tc) in parsed_calls.into_iter().enumerate() {
+                    let out_idx = next_output_index;
+                    next_output_index += 1;
+                    let item_id = format!("fc_{suffix}_{fc_i}");
+                    let args_str = tc.arguments.to_string();
+                    let added_item = serde_json::json!({
+                        "id": item_id,
+                        "type": "function_call",
+                        "status": "in_progress",
+                        "call_id": tc.id,
+                        "name": tc.name,
+                        "arguments": "",
+                    });
+                    let _ = emit_ev(
+                        stream,
+                        &mut seq,
+                        "response.output_item.added",
+                        serde_json::json!({ "output_index": out_idx, "item": added_item }),
+                    );
+                    let _ = emit_ev(
+                        stream,
+                        &mut seq,
+                        "response.function_call_arguments.delta",
+                        serde_json::json!({
+                            "item_id": item_id,
+                            "output_index": out_idx,
+                            "delta": args_str,
+                        }),
+                    );
+                    let _ = emit_ev(
+                        stream,
+                        &mut seq,
+                        "response.function_call_arguments.done",
+                        serde_json::json!({
+                            "item_id": item_id,
+                            "output_index": out_idx,
+                            "arguments": args_str,
+                        }),
+                    );
+                    let done_item = serde_json::json!({
+                        "id": item_id,
+                        "type": "function_call",
+                        "status": "completed",
+                        "call_id": tc.id,
+                        "name": tc.name,
+                        "arguments": args_str,
+                    });
+                    let _ = emit_ev(
+                        stream,
+                        &mut seq,
+                        "response.output_item.done",
+                        serde_json::json!({ "output_index": out_idx, "item": done_item }),
+                    );
+                    final_output.push(done_item);
+                }
+                let status = if reason == "length" {
+                    "incomplete"
+                } else {
+                    "completed"
+                };
+                let completed = build_responses_object(
+                    meta,
+                    status,
+                    final_output,
+                    &accumulated_text,
+                    prompt_tokens,
+                    committed,
+                );
+                let ev_name = if status == "incomplete" {
+                    "response.incomplete"
+                } else {
+                    "response.completed"
+                };
+                let _ = emit_ev(
+                    stream,
+                    &mut seq,
+                    ev_name,
+                    serde_json::json!({ "response": completed }),
+                );
+                runtime.logger.info(
+                    "OPENAI_RESPONSES_SSE_DONE",
+                    [("request_id".to_string(), serde_json::json!(run.request_id))]
+                        .into_iter()
+                        .collect(),
+                );
+                return;
+            }
+            Ok(RunEvent::Error {
+                code,
+                message,
+                action,
+            }) => {
+                let _ = emit_ev(
+                    stream,
+                    &mut seq,
+                    "error",
+                    serde_json::json!({
+                        "code": code,
+                        "message": message,
+                        "action": action,
+                    }),
+                );
                 return;
             }
             Err(_) => return,
@@ -4637,19 +5737,8 @@ mod tests {
                 tool_call_id: None,
                 name: None,
             }],
-            stream: false,
-            stream_options: None,
-            max_tokens: None,
-            max_completion_tokens: None,
             temperature: Some(1.0),
-            top_p: None,
-            stop: None,
-            seed: None,
-            tools: None,
-            tool_choice: None,
-            response_format: None,
-            keep_alive: None,
-            ttl: None,
+            ..Default::default()
         };
         assert!(validate_chat_request(&base).is_ok());
         let bad_role = ChatCompletionRequest {
@@ -4661,19 +5750,7 @@ mod tests {
                 tool_call_id: None,
                 name: None,
             }],
-            stream: false,
-            stream_options: None,
-            max_tokens: None,
-            max_completion_tokens: None,
-            temperature: None,
-            top_p: None,
-            stop: None,
-            seed: None,
-            tools: None,
-            tool_choice: None,
-            response_format: None,
-            keep_alive: None,
-            ttl: None,
+            ..Default::default()
         };
         assert!(validate_chat_request(&bad_role).is_err());
         let bad_temp = ChatCompletionRequest {
@@ -4685,19 +5762,8 @@ mod tests {
                 tool_call_id: None,
                 name: None,
             }],
-            stream: false,
-            stream_options: None,
-            max_tokens: None,
-            max_completion_tokens: None,
             temperature: Some(3.0),
-            top_p: None,
-            stop: None,
-            seed: None,
-            tools: None,
-            tool_choice: None,
-            response_format: None,
-            keep_alive: None,
-            ttl: None,
+            ..Default::default()
         };
         assert!(validate_chat_request(&bad_temp).is_err());
         let empty_stop = ChatCompletionRequest {
@@ -4709,19 +5775,8 @@ mod tests {
                 tool_call_id: None,
                 name: None,
             }],
-            stream: false,
-            stream_options: None,
-            max_tokens: None,
-            max_completion_tokens: None,
-            temperature: None,
-            top_p: None,
             stop: Some(OpenAiStop::Many(vec!["".into()])),
-            seed: None,
-            tools: None,
-            tool_choice: None,
-            response_format: None,
-            keep_alive: None,
-            ttl: None,
+            ..Default::default()
         };
         assert!(validate_chat_request(&empty_stop).is_err());
     }
@@ -5047,6 +6102,92 @@ mod tests {
 
         // Base64 helper round-trip sanity check.
         assert_eq!(encode_f32_base64(&[1.0f32]), "AACAPw==");
+
+        // OpenAI /v1/responses (Codex CLI wire_api = "responses"): JSON + SSE + tool history.
+        let resp_json = send(
+            "POST",
+            "/v1/responses",
+            true,
+            Some(serde_json::json!({
+                "model": "local",
+                "instructions": "You are a coding assistant.",
+                "input": [
+                    {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "check status"}]},
+                    {"type": "function_call", "call_id": "call_1", "name": "shell", "arguments": "{\"cmd\":\"git status\"}"},
+                    {"type": "function_call_output", "call_id": "call_1", "output": "clean"}
+                ],
+                "tools": [
+                    {"type": "function", "name": "shell", "description": "Run shell", "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}}}
+                ],
+                "max_output_tokens": 4,
+                "store": false,
+                "reasoning": {"effort": "low"}
+            })),
+        );
+        assert!(resp_json.starts_with("HTTP/1.1 200"), "{resp_json}");
+        let rj = response_json(&resp_json);
+        assert_eq!(rj["object"], "response");
+        assert!(rj["id"].as_str().unwrap_or("").starts_with("resp_"));
+        assert!(rj["output"].is_array());
+        assert!(rj["usage"]["input_tokens"].as_u64().unwrap_or(0) > 0);
+        assert!(rj["usage"]["output_tokens"].as_u64().unwrap_or(0) > 0);
+
+        let resp_sse = send(
+            "POST",
+            "/v1/responses",
+            true,
+            Some(serde_json::json!({
+                "model": "local",
+                "input": "hello codex",
+                "max_output_tokens": 4,
+                "stream": true
+            })),
+        );
+        assert!(resp_sse.starts_with("HTTP/1.1 200"), "{resp_sse}");
+        assert!(resp_sse.contains("event: response.created"), "{resp_sse}");
+        assert!(
+            resp_sse.contains("event: response.output_text.delta"),
+            "{resp_sse}"
+        );
+        assert!(
+            resp_sse.contains("event: response.completed")
+                || resp_sse.contains("event: response.incomplete"),
+            "{resp_sse}"
+        );
+
+        // Anthropic /v1/messages/count_tokens + Claude Code extra beta/thinking fields.
+        let cnt = send(
+            "POST",
+            "/v1/messages/count_tokens",
+            true,
+            Some(serde_json::json!({
+                "model": "local",
+                "system": [{"type": "text", "text": "You are Claude Code.", "cache_control": {"type": "ephemeral"}}],
+                "messages": [{"role": "user", "content": [{"type": "text", "text": "hello", "cache_control": {"type": "ephemeral"}}]}],
+                "tools": [{"type": "custom", "name": "bash", "description": "Run bash", "input_schema": {"type": "object"}, "defer_loading": false}],
+                "thinking": {"type": "enabled", "budget_tokens": 1024}
+            })),
+        );
+        assert!(cnt.starts_with("HTTP/1.1 200"), "{cnt}");
+        assert!(response_json(&cnt)["input_tokens"].as_u64().unwrap_or(0) > 0);
+
+        let cc_msg = send(
+            "POST",
+            "/v1/messages",
+            true,
+            Some(serde_json::json!({
+                "model": "local",
+                "max_tokens": 4,
+                "system": [{"type": "text", "text": "Claude Code system", "cache_control": {"type": "ephemeral"}}],
+                "messages": [{"role": "user", "content": "hi"}],
+                "thinking": {"type": "disabled"},
+                "output_config": {"effort": "medium"},
+                "context_management": {"edits": []},
+                "top_k": 40
+            })),
+        );
+        assert!(cc_msg.starts_with("HTTP/1.1 200"), "{cc_msg}");
+        assert_eq!(response_json(&cc_msg)["type"], "message");
 
         shutdown.store(true, Ordering::Relaxed);
         let _ = handle.join();

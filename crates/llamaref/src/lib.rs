@@ -839,13 +839,17 @@ impl InferenceBackend for LlamaRef {
             // against this pinned revision (teacher-forced logits, Q35-1D).
             architectures: vec![
                 "qwen2".to_string(),
+                "qwen2moe".to_string(),
                 "qwen3".to_string(),
+                "qwen3moe".to_string(),
                 "qwen35".to_string(),
                 "qwen35moe".to_string(),
                 "qwen4exp".to_string(),
+                "deepseek".to_string(),
+                "glm4".to_string(),
+                "glm4moe".to_string(),
                 "gemma3".to_string(),
                 "llama".to_string(),
-                "qwen3moe".to_string(),
             ],
             moe: true,
             hybrid: true,

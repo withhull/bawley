@@ -5,6 +5,7 @@
 //! Data goes to stdout; diagnostics go to stderr.
 
 mod commands;
+mod launch;
 mod pull;
 
 use std::path::PathBuf;
@@ -386,6 +387,34 @@ enum Cmd {
         /// without configuring an API token. Host/Origin validation stays on.
         #[arg(long)]
         no_auth: bool,
+    },
+
+    /// Configure and launch a local coding agent (claude, codex, hull, opencode)
+    /// against Bawley.
+    Launch {
+        /// Integration to launch: claude, codex, hull, or opencode. Omit to list tools.
+        tool: Option<String>,
+        /// Model alias or artifact id (defaults to the first installed model).
+        #[arg(long, short = 'm')]
+        model: Option<String>,
+        /// Configure the tool's settings file without starting it.
+        #[arg(long)]
+        config: bool,
+        /// Loopback port for the local Bawley server.
+        #[arg(long, default_value_t = bawley_supervisor::api::DEFAULT_PORT)]
+        port: u16,
+        /// Context window for the managed server when starting it automatically.
+        #[arg(long, default_value_t = crate::launch::DEFAULT_LAUNCH_CONTEXT)]
+        context: u64,
+        /// KV cache precision (q8_0, f16, or f32) for the managed server.
+        #[arg(long, default_value = crate::launch::DEFAULT_LAUNCH_KV_PRECISION)]
+        kv_precision: String,
+        /// Optional process memory budget for the managed server (e.g. 8GiB).
+        #[arg(long)]
+        memory_budget: Option<String>,
+        /// Extra arguments passed straight through to the launched tool (after `--`).
+        #[arg(last = true)]
+        args: Vec<String>,
     },
 
     /// Verify equivalence: identical token IDs through resident and

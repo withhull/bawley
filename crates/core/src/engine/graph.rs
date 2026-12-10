@@ -179,6 +179,27 @@ pub enum MoeGateUpSpec {
     Merged(Tensor),
 }
 
+/// MoE router probability gating function (matches `llama_expert_gating_func_type`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoeGating {
+    /// `probs = softmax(logits)` (Qwen2-MoE, Qwen3-MoE, Qwen3.5-MoE, Qwen4, DeepSeek-MoE).
+    Softmax,
+    /// `probs = sigmoid(logits)` (GLM-4.5/4.6/4.7 MoE, DeepSeek-V3).
+    Sigmoid,
+}
+
+/// Gate+up projection layout for dense gated FFNs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DenseGateUpSpec {
+    Split {
+        gate: Tensor,
+        up: Tensor,
+    },
+    /// Single `[hidden, 2 * width]` matrix whose first `width` rows are gate
+    /// and second `width` rows are up (GLM-4 `ffn_up.weight` + `ggml_swiglu`).
+    Merged(Tensor),
+}
+
 /// The feed-forward block of a layer.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FfnSpec {
@@ -189,6 +210,13 @@ pub enum FfnSpec {
         down: Tensor,
         width: usize,
     },
+    /// Merged `ffn_up` SwiGLU (`GLM-4`): `y = gate_up @ x` of length `2 * width`,
+    /// `down(silu(y[..width]) * y[width..])`.
+    SwiGluMerged {
+        gate_up: Tensor,
+        down: Tensor,
+        width: usize,
+    },
     /// `down(gelu_tanh(gate x) * up x)` (GeGLU, ggml's tanh GELU).
     GeGlu {
         gate: Tensor,
@@ -196,10 +224,12 @@ pub enum FfnSpec {
         down: Tensor,
         width: usize,
     },
-    /// Sparse Mixture-of-Experts SwiGLU (ADR-014 item 6): exact softmax over
-    /// all `expert_count` router logits, deterministic top-K (`expert_used`)
+    /// Sparse Mixture-of-Experts SwiGLU (ADR-014 item 6): exact softmax or
+    /// sigmoid gating over all `expert_count` router logits, optional
+    /// selection bias (`exp_probs_b`, applied only to top-K selection while
+    /// gathering unbiased probabilities), deterministic top-K (`expert_used`)
     /// execution with zero dropped experts, optional top-K renormalization,
-    /// and optional shared expert.
+    /// optional `weights_scale`, and optional shared expert.
     Moe {
         router: Tensor,
         gate_up: MoeGateUpSpec,
@@ -207,7 +237,10 @@ pub enum FfnSpec {
         expert_count: usize,
         expert_used: usize,
         width: usize,
+        gating: MoeGating,
+        exp_probs_bias: Option<Tensor>,
         norm_topk_prob: bool,
+        weights_scale: f32,
         shared: Option<SharedExpertSpec>,
     },
 }
@@ -224,26 +257,54 @@ impl FfnSpec {
     /// owns its own per-expert scratch sized to `expert_ffn`).
     pub fn dense_width(&self) -> usize {
         match self {
-            Self::SwiGlu { width, .. } | Self::GeGlu { width, .. } => *width,
+            Self::SwiGlu { width, .. }
+            | Self::SwiGluMerged { width, .. }
+            | Self::GeGlu { width, .. } => *width,
             Self::Moe { .. } => 0,
         }
     }
 
-    /// `(gate, up, down, width, activation)` for dense gated FFN variants.
-    pub fn dense_parts(&self) -> Option<(Tensor, Tensor, Tensor, usize, GluActivation)> {
+    /// `(gate_up, down, width, activation)` for dense gated FFN variants.
+    pub fn dense_parts(&self) -> Option<(DenseGateUpSpec, Tensor, usize, GluActivation)> {
         match self {
             Self::SwiGlu {
                 gate,
                 up,
                 down,
                 width,
-            } => Some((*gate, *up, *down, *width, GluActivation::Silu)),
+            } => Some((
+                DenseGateUpSpec::Split {
+                    gate: *gate,
+                    up: *up,
+                },
+                *down,
+                *width,
+                GluActivation::Silu,
+            )),
+            Self::SwiGluMerged {
+                gate_up,
+                down,
+                width,
+            } => Some((
+                DenseGateUpSpec::Merged(*gate_up),
+                *down,
+                *width,
+                GluActivation::Silu,
+            )),
             Self::GeGlu {
                 gate,
                 up,
                 down,
                 width,
-            } => Some((*gate, *up, *down, *width, GluActivation::GeluTanh)),
+            } => Some((
+                DenseGateUpSpec::Split {
+                    gate: *gate,
+                    up: *up,
+                },
+                *down,
+                *width,
+                GluActivation::GeluTanh,
+            )),
             Self::Moe { .. } => None,
         }
     }

@@ -18,8 +18,9 @@ use bawley_metal::{
 };
 
 use super::graph::{
-    AttentionSpec, FfnSpec, GatedDeltaNetSpec, GluActivation, HyperConnDownSpec, HyperConnSpec,
-    MixerSpec, ModelGraph, MoeGateUpSpec, PleSpec, QsaIndexerSpec, SharedExpertSpec, Tensor,
+    AttentionSpec, DenseGateUpSpec, FfnSpec, GatedDeltaNetSpec, GluActivation, HyperConnDownSpec,
+    HyperConnSpec, MixerSpec, ModelGraph, MoeGateUpSpec, MoeGating, PleSpec, QsaIndexerSpec,
+    SharedExpertSpec, Tensor,
 };
 use super::qwen4::{self, PleConvState, QsaIndexerState};
 use super::WeightSource;
@@ -184,6 +185,7 @@ fn vector_len(src: &dyn WeightSource, t: Tensor) -> Result<usize> {
 /// the shared bounded [`LayerMatrixPool`] buffer.
 struct StreamedUpload {
     tensor: Tensor,
+    src_offset: u64,
     buf: Arc<MetalBuffer>,
     bytes: usize,
 }
@@ -247,6 +249,12 @@ impl PoolSizes {
                 FfnSpec::SwiGlu { gate, up, down, .. } | FfnSpec::GeGlu { gate, up, down, .. } => {
                     s.ffn_gate = s.ffn_gate.max(sz(*gate)?);
                     s.ffn_up = s.ffn_up.max(sz(*up)?);
+                    s.ffn_down = s.ffn_down.max(sz(*down)?);
+                }
+                FfnSpec::SwiGluMerged { gate_up, down, .. } => {
+                    let half = sz(*gate_up)? / 2;
+                    s.ffn_gate = s.ffn_gate.max(half);
+                    s.ffn_up = s.ffn_up.max(half);
                     s.ffn_down = s.ffn_down.max(sz(*down)?);
                 }
                 FfnSpec::Moe {
@@ -400,13 +408,27 @@ impl Matrix {
 
     fn load(gpu: &Qwen35Gpu, src: &dyn WeightSource, t: Tensor) -> Result<Self> {
         let (total, type_id, in_dim, out_dim) = Self::validate_meta(src, t)?;
+        Self::load_slice(gpu, src, t, 0, total, type_id, in_dim, out_dim)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_slice(
+        gpu: &Qwen35Gpu,
+        src: &dyn WeightSource,
+        t: Tensor,
+        src_offset: u64,
+        bytes: usize,
+        type_id: u32,
+        in_dim: u64,
+        out_dim: u64,
+    ) -> Result<Self> {
         // Fully overwritten: no zero pass; bounded host staging.
-        let buf = gpu.buffer_uninit(total)?;
-        let mut stage = vec![0u8; STAGING_CHUNK_BYTES.min(total).max(1)];
+        let buf = gpu.buffer_uninit(bytes)?;
+        let mut stage = vec![0u8; STAGING_CHUNK_BYTES.min(bytes).max(1)];
         let mut off = 0usize;
-        while off < total {
-            let n = STAGING_CHUNK_BYTES.min(total - off);
-            src.read_tensor_into(t.index, off as u64, &mut stage[..n])?;
+        while off < bytes {
+            let n = STAGING_CHUNK_BYTES.min(bytes - off);
+            src.read_tensor_into(t.index, src_offset + off as u64, &mut stage[..n])?;
             buf.upload(off, &stage[..n])?;
             off += n;
         }
@@ -418,6 +440,36 @@ impl Matrix {
         })
     }
 
+    /// Split a merged `[in_dim, 2 * width]` matrix (e.g. GLM-4 `ffn_up.weight`)
+    /// into two `[in_dim, width]` resident matrices (first half = gate, second
+    /// half = up) using the exact same total GPU bytes (`total == half * 2`).
+    fn load_half_pair(gpu: &Qwen35Gpu, src: &dyn WeightSource, t: Tensor) -> Result<(Self, Self)> {
+        let (total, type_id, in_dim, out_dim) = Self::validate_meta(src, t)?;
+        if !total.is_multiple_of(2) || !out_dim.is_multiple_of(2) {
+            return Err(BawleyError::new(
+                ErrorCode::InvalidArtifact,
+                format!(
+                    "merged dense FFN tensor {} must have even bytes ({total}) and rows ({out_dim})",
+                    t.index
+                ),
+            ));
+        }
+        let half_bytes = total / 2;
+        let half_out = out_dim / 2;
+        let first = Self::load_slice(gpu, src, t, 0, half_bytes, type_id, in_dim, half_out)?;
+        let second = Self::load_slice(
+            gpu,
+            src,
+            t,
+            half_bytes as u64,
+            half_bytes,
+            type_id,
+            in_dim,
+            half_out,
+        )?;
+        Ok((first, second))
+    }
+
     fn from_pool(
         src: &dyn WeightSource,
         t: Tensor,
@@ -425,17 +477,32 @@ impl Matrix {
         uploads: &mut Vec<StreamedUpload>,
     ) -> Result<Self> {
         let (total, type_id, in_dim, out_dim) = Self::validate_meta(src, t)?;
+        Self::from_pool_slice(src, t, 0, total, type_id, in_dim, out_dim, slot, uploads)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_pool_slice(
+        _src: &dyn WeightSource,
+        t: Tensor,
+        src_offset: u64,
+        bytes: usize,
+        type_id: u32,
+        in_dim: u64,
+        out_dim: u64,
+        slot: &Option<Arc<MetalBuffer>>,
+        uploads: &mut Vec<StreamedUpload>,
+    ) -> Result<Self> {
         let buf = slot.as_ref().ok_or_else(|| {
             BawleyError::new(
                 ErrorCode::Internal,
                 format!("streamed matrix pool missing slot for tensor {}", t.index),
             )
         })?;
-        if buf.len() < total {
+        if buf.len() < bytes {
             return Err(BawleyError::new(
                 ErrorCode::Internal,
                 format!(
-                    "streamed matrix pool slot ({} B) smaller than tensor {} ({total} B)",
+                    "streamed matrix pool slot ({} B) smaller than tensor {} ({bytes} B)",
                     buf.len(),
                     t.index
                 ),
@@ -443,8 +510,9 @@ impl Matrix {
         }
         uploads.push(StreamedUpload {
             tensor: t,
+            src_offset,
             buf: Arc::clone(buf),
-            bytes: total,
+            bytes,
         });
         Ok(Self {
             buf: Arc::clone(buf),
@@ -452,6 +520,42 @@ impl Matrix {
             in_dim,
             out_dim,
         })
+    }
+
+    fn from_pool_half_pair(
+        src: &dyn WeightSource,
+        t: Tensor,
+        gate_slot: &Option<Arc<MetalBuffer>>,
+        up_slot: &Option<Arc<MetalBuffer>>,
+        uploads: &mut Vec<StreamedUpload>,
+    ) -> Result<(Self, Self)> {
+        let (total, type_id, in_dim, out_dim) = Self::validate_meta(src, t)?;
+        if !total.is_multiple_of(2) || !out_dim.is_multiple_of(2) {
+            return Err(BawleyError::new(
+                ErrorCode::InvalidArtifact,
+                format!(
+                    "merged dense FFN tensor {} must have even bytes ({total}) and rows ({out_dim})",
+                    t.index
+                ),
+            ));
+        }
+        let half_bytes = total / 2;
+        let half_out = out_dim / 2;
+        let first = Self::from_pool_slice(
+            src, t, 0, half_bytes, type_id, in_dim, half_out, gate_slot, uploads,
+        )?;
+        let second = Self::from_pool_slice(
+            src,
+            t,
+            half_bytes as u64,
+            half_bytes,
+            type_id,
+            in_dim,
+            half_out,
+            up_slot,
+            uploads,
+        )?;
+        Ok((first, second))
     }
 
     /// `y = W x` with the projection kernel for the stored type.
@@ -894,15 +998,19 @@ impl SwiGluBlock {
         resident: bool,
         p: &mut Plan,
     ) -> Result<()> {
-        let Some((gate, up, down, width, _)) = spec.dense_parts() else {
+        let Some((gate_up, down, width, _)) = spec.dense_parts() else {
             return Err(BawleyError::new(
                 ErrorCode::Internal,
                 "SwiGluBlock::plan called on non-dense FFN",
             ));
         };
         if resident {
-            p.weights +=
-                Matrix::plan(src, gate)? + Matrix::plan(src, up)? + Matrix::plan(src, down)?;
+            p.weights += match gate_up {
+                DenseGateUpSpec::Split { gate, up } => {
+                    Matrix::plan(src, gate)? + Matrix::plan(src, up)?
+                }
+                DenseGateUpSpec::Merged(m) => Matrix::plan(src, m)?,
+            } + Matrix::plan(src, down)?;
         }
         if let Some(n) = out_norm {
             p.weights_f32(vector_len(src, n)?);
@@ -923,23 +1031,34 @@ impl SwiGluBlock {
         eps: f32,
         pool: Option<(&LayerMatrixPool, &mut Vec<StreamedUpload>)>,
     ) -> Result<Self> {
-        let Some((gate, up, down, width, act)) = spec.dense_parts() else {
+        let Some((gate_up, down, width, act)) = spec.dense_parts() else {
             return Err(BawleyError::new(
                 ErrorCode::Internal,
                 "SwiGluBlock::load called on non-dense FFN",
             ));
         };
         let (gate_m, up_m, down_m) = match pool {
-            None => (
-                Matrix::load(gpu, src, gate)?,
-                Matrix::load(gpu, src, up)?,
-                Matrix::load(gpu, src, down)?,
-            ),
-            Some((lp, uploads)) => (
-                Matrix::from_pool(src, gate, &lp.ffn_gate, uploads)?,
-                Matrix::from_pool(src, up, &lp.ffn_up, uploads)?,
-                Matrix::from_pool(src, down, &lp.ffn_down, uploads)?,
-            ),
+            None => {
+                let (gm, um) = match gate_up {
+                    DenseGateUpSpec::Split { gate, up } => {
+                        (Matrix::load(gpu, src, gate)?, Matrix::load(gpu, src, up)?)
+                    }
+                    DenseGateUpSpec::Merged(m) => Matrix::load_half_pair(gpu, src, m)?,
+                };
+                (gm, um, Matrix::load(gpu, src, down)?)
+            }
+            Some((lp, uploads)) => {
+                let (gm, um) = match gate_up {
+                    DenseGateUpSpec::Split { gate, up } => (
+                        Matrix::from_pool(src, gate, &lp.ffn_gate, uploads)?,
+                        Matrix::from_pool(src, up, &lp.ffn_up, uploads)?,
+                    ),
+                    DenseGateUpSpec::Merged(m) => {
+                        Matrix::from_pool_half_pair(src, m, &lp.ffn_gate, &lp.ffn_up, uploads)?
+                    }
+                };
+                (gm, um, Matrix::from_pool(src, down, &lp.ffn_down, uploads)?)
+            }
         };
         Ok(Self {
             gate: gate_m,
@@ -1121,6 +1240,7 @@ impl StackedMatrix {
         }
         uploads.push(StreamedUpload {
             tensor: t,
+            src_offset: 0,
             buf: Arc::clone(buf),
             bytes: total as usize,
         });
@@ -1159,55 +1279,119 @@ impl StackedMatrix {
     }
 }
 
-/// Exact MoE router top-K selection: full softmax over all `logits.len()`
-/// experts (f64 accumulation), deterministic lowest-index tie-breaking, zero
-/// dropped experts, and optional top-K probability renormalization.
-fn route_topk(logits: &[f32], k: usize, norm_topk_prob: bool) -> Result<Vec<(usize, f32)>> {
+/// Exact MoE router top-K selection (matches `llama.cpp` `build_moe_ffn`):
+/// - `MoeGating::Softmax` or `MoeGating::Sigmoid` over all `logits.len()` experts
+///   (f64 accumulation)
+/// - Optional `exp_probs_bias` added ONLY to selection scores while gathering
+///   unbiased probabilities
+/// - Deterministic lowest-index tie-breaking, zero dropped experts
+/// - Optional top-K probability renormalization (clamped at F16 min `6.103515625e-5`
+///   matching `ggml_clamp` in `llama.cpp`)
+/// - Optional `weights_scale` multiplier when `!= 0.0 && != 1.0`.
+fn route_topk_full(
+    logits: &[f32],
+    k: usize,
+    gating: MoeGating,
+    exp_probs_bias: Option<&[f32]>,
+    norm_topk_prob: bool,
+    weights_scale: f32,
+) -> Result<Vec<(usize, f32)>> {
     if logits.is_empty() || k == 0 || k > logits.len() {
         return Err(BawleyError::new(
             ErrorCode::Internal,
             format!("invalid MoE routing: {} logits, k={k}", logits.len()),
         ));
     }
-    let mut max_v = f32::NEG_INFINITY;
-    for &v in logits {
-        if !v.is_finite() {
+    if let Some(b) = exp_probs_bias {
+        if b.len() != logits.len() {
             return Err(BawleyError::new(
                 ErrorCode::Internal,
-                "MoE router produced non-finite logits",
+                format!(
+                    "MoE exp_probs_bias len {} != expert count {}",
+                    b.len(),
+                    logits.len()
+                ),
             ));
         }
-        if v > max_v {
-            max_v = v;
+    }
+    let mut probs: Vec<f64> = Vec::with_capacity(logits.len());
+    match gating {
+        MoeGating::Softmax => {
+            let mut max_v = f32::NEG_INFINITY;
+            for &v in logits {
+                if !v.is_finite() {
+                    return Err(BawleyError::new(
+                        ErrorCode::Internal,
+                        "MoE router produced non-finite logits",
+                    ));
+                }
+                if v > max_v {
+                    max_v = v;
+                }
+            }
+            let mut sum = 0.0f64;
+            for &v in logits {
+                let p = ((v - max_v) as f64).exp();
+                probs.push(p);
+                sum += p;
+            }
+            if sum <= 0.0 || !sum.is_finite() {
+                return Err(BawleyError::new(
+                    ErrorCode::Internal,
+                    "MoE router softmax denominator is non-finite",
+                ));
+            }
+            for p in &mut probs {
+                *p /= sum;
+            }
         }
-    }
-    let mut probs: Vec<(usize, f64)> = Vec::with_capacity(logits.len());
-    let mut sum = 0.0f64;
-    for (idx, &v) in logits.iter().enumerate() {
-        let p = ((v - max_v) as f64).exp();
-        probs.push((idx, p));
-        sum += p;
-    }
-    if sum <= 0.0 || !sum.is_finite() {
-        return Err(BawleyError::new(
-            ErrorCode::Internal,
-            "MoE router softmax denominator is non-finite",
-        ));
-    }
-    for (_, p) in &mut probs {
-        *p /= sum;
-    }
-    probs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    probs.truncate(k);
-    if norm_topk_prob {
-        let top_sum: f64 = probs.iter().map(|(_, p)| *p).sum();
-        if top_sum > 0.0 {
-            for (_, p) in &mut probs {
-                *p /= top_sum;
+        MoeGating::Sigmoid => {
+            for &v in logits {
+                if !v.is_finite() {
+                    return Err(BawleyError::new(
+                        ErrorCode::Internal,
+                        "MoE router produced non-finite logits",
+                    ));
+                }
+                let p = 1.0 / (1.0 + (-(v as f64)).exp());
+                probs.push(p);
             }
         }
     }
-    Ok(probs.into_iter().map(|(i, p)| (i, p as f32)).collect())
+    let mut ranked: Vec<(usize, f64, f64)> = probs
+        .iter()
+        .enumerate()
+        .map(|(idx, &p)| {
+            let sel = match exp_probs_bias {
+                Some(b) => p + b[idx] as f64,
+                None => p,
+            };
+            (idx, sel, p)
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked.truncate(k);
+    if norm_topk_prob {
+        let top_sum: f64 = ranked.iter().map(|(_, _, p)| *p).sum();
+        let denom = top_sum.max(6.103515625e-5_f64);
+        for (_, _, p) in &mut ranked {
+            *p /= denom;
+        }
+    }
+    let scale = if weights_scale != 0.0 && weights_scale != 1.0 {
+        weights_scale as f64
+    } else {
+        1.0
+    };
+    Ok(ranked
+        .into_iter()
+        .map(|(i, _, p)| (i, (p * scale) as f32))
+        .collect())
+}
+
+#[cfg(test)]
+fn route_topk(logits: &[f32], k: usize, norm_topk_prob: bool) -> Result<Vec<(usize, f32)>> {
+    route_topk_full(logits, k, MoeGating::Softmax, None, norm_topk_prob, 1.0)
 }
 
 struct SharedExpertBlock {
@@ -1772,7 +1956,10 @@ struct MoeFfnBlock {
     expert_count: usize,
     expert_used: usize,
     width: usize,
+    gating: MoeGating,
+    exp_probs_bias: Option<Vec<f32>>,
     norm_topk_prob: bool,
+    weights_scale: f32,
     router_logits: MetalBuffer,
     g: MetalBuffer,
     u: MetalBuffer,
@@ -1854,7 +2041,10 @@ impl MoeFfnBlock {
             expert_count,
             expert_used,
             width,
+            gating,
+            exp_probs_bias,
             norm_topk_prob,
+            weights_scale,
             shared,
         } = spec
         else {
@@ -1863,6 +2053,9 @@ impl MoeFfnBlock {
                 "MoeFfnBlock::load called on non-MoE FFN",
             ));
         };
+        let exp_probs_bias_vec = exp_probs_bias
+            .map(|t| src.read_vector(t.index))
+            .transpose()?;
         let out_norm_buf = out_norm.map(|n| vector(gpu, src, n)).transpose()?;
         let acc = if out_norm_buf.is_some() {
             Some(zeros(gpu, hidden)?)
@@ -1979,7 +2172,10 @@ impl MoeFfnBlock {
             expert_count: *expert_count,
             expert_used: *expert_used,
             width: *width,
+            gating: *gating,
+            exp_probs_bias: exp_probs_bias_vec,
             norm_topk_prob: *norm_topk_prob,
+            weights_scale: *weights_scale,
             router_logits: zeros(gpu, *expert_count)?,
             g: zeros(gpu, *width)?,
             u: zeros(gpu, *width)?,
@@ -2074,7 +2270,14 @@ impl MoeFfnBlock {
                 .chunks_exact(4)
                 .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
                 .collect();
-            route_topk(&logits, self.expert_used, self.norm_topk_prob)
+            route_topk_full(
+                &logits,
+                self.expert_used,
+                self.gating,
+                self.exp_probs_bias.as_deref(),
+                self.norm_topk_prob,
+                self.weights_scale,
+            )
         })?;
         let target = if let Some(acc) = &self.acc {
             zero_fill(acc)?;
@@ -2123,7 +2326,14 @@ impl MoeFfnBlock {
                     .chunks_exact(4)
                     .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
                     .collect();
-                routes.push(route_topk(&logits, self.expert_used, self.norm_topk_prob)?);
+                routes.push(route_topk_full(
+                    &logits,
+                    self.expert_used,
+                    self.gating,
+                    self.exp_probs_bias.as_deref(),
+                    self.norm_topk_prob,
+                    self.weights_scale,
+                )?);
             }
             Ok(routes)
         })?;
@@ -2168,7 +2378,7 @@ impl Ffn {
         p: &mut Plan,
     ) -> Result<()> {
         match spec {
-            FfnSpec::SwiGlu { .. } | FfnSpec::GeGlu { .. } => {
+            FfnSpec::SwiGlu { .. } | FfnSpec::SwiGluMerged { .. } | FfnSpec::GeGlu { .. } => {
                 SwiGluBlock::plan(spec, out_norm, hidden, src, resident, p)
             }
             FfnSpec::Moe { .. } => {
@@ -2190,9 +2400,11 @@ impl Ffn {
         pool: Option<(&LayerMatrixPool, &mut Vec<StreamedUpload>)>,
     ) -> Result<Self> {
         match spec {
-            FfnSpec::SwiGlu { .. } | FfnSpec::GeGlu { .. } => Ok(Self::SwiGlu(SwiGluBlock::load(
-                gpu, src, spec, out_norm, hidden, eps, pool,
-            )?)),
+            FfnSpec::SwiGlu { .. } | FfnSpec::SwiGluMerged { .. } | FfnSpec::GeGlu { .. } => {
+                Ok(Self::SwiGlu(SwiGluBlock::load(
+                    gpu, src, spec, out_norm, hidden, eps, pool,
+                )?))
+            }
             FfnSpec::Moe { .. } => Ok(Self::Moe(Box::new(MoeFfnBlock::load(
                 gpu,
                 src,
@@ -6063,7 +6275,11 @@ impl EngineModel {
                 let mut off = 0usize;
                 while off < u.bytes {
                     let n = chunk_cap.min(u.bytes - off);
-                    src.read_tensor_into(u.tensor.index, off as u64, &mut stage[..n])?;
+                    src.read_tensor_into(
+                        u.tensor.index,
+                        u.src_offset + off as u64,
+                        &mut stage[..n],
+                    )?;
                     u.buf.upload(off, &stage[..n])?;
                     off += n;
                 }
@@ -13552,6 +13768,7 @@ mod lookup_tests {
                     width,
                     norm_topk_prob,
                     shared,
+                    ..
                 } = &layer.ffn
                 else {
                     unreachable!();
@@ -13763,6 +13980,1094 @@ mod lookup_tests {
                     "qwen4exp StreamedMoe {kv:?} slots={wanted_slots} vs Resident max_diff={diff}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn glm4_glm4moe_qwen2moe_deepseek_match_cpu_oracle_and_ledger() {
+        use bawley_manifest::adapter::AdapterRegistry;
+
+        enum KvVal {
+            U32(u32),
+            F32(f32),
+            Bool(bool),
+            Str(String),
+            StrArray(Vec<String>),
+        }
+        struct KvEntry {
+            key: String,
+            value: KvVal,
+        }
+        struct RawTensor {
+            name: String,
+            dims: Vec<u64>,
+            data: Vec<u8>,
+        }
+        let f32_tensor = |name: &str, dims: &[u64], vals: &[f32]| -> RawTensor {
+            let mut data = Vec::with_capacity(vals.len() * 4);
+            for &v in vals {
+                data.extend_from_slice(&v.to_le_bytes());
+            }
+            RawTensor {
+                name: name.to_string(),
+                dims: dims.to_vec(),
+                data,
+            }
+        };
+        let write_gguf_v3 = |kvs: &[KvEntry], tensors: &[RawTensor]| -> Vec<u8> {
+            let mut buf = Vec::new();
+            let push_str = |b: &mut Vec<u8>, s: &str| {
+                b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+                b.extend_from_slice(s.as_bytes());
+            };
+            buf.extend_from_slice(b"GGUF");
+            buf.extend_from_slice(&3u32.to_le_bytes());
+            buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+            buf.extend_from_slice(&(kvs.len() as u64).to_le_bytes());
+            for kv in kvs {
+                push_str(&mut buf, &kv.key);
+                match &kv.value {
+                    KvVal::U32(v) => {
+                        buf.extend_from_slice(&4u32.to_le_bytes());
+                        buf.extend_from_slice(&v.to_le_bytes());
+                    }
+                    KvVal::F32(v) => {
+                        buf.extend_from_slice(&6u32.to_le_bytes());
+                        buf.extend_from_slice(&v.to_le_bytes());
+                    }
+                    KvVal::Bool(v) => {
+                        buf.extend_from_slice(&7u32.to_le_bytes());
+                        buf.push(u8::from(*v));
+                    }
+                    KvVal::Str(s) => {
+                        buf.extend_from_slice(&8u32.to_le_bytes());
+                        push_str(&mut buf, s);
+                    }
+                    KvVal::StrArray(arr) => {
+                        buf.extend_from_slice(&9u32.to_le_bytes());
+                        buf.extend_from_slice(&8u32.to_le_bytes());
+                        buf.extend_from_slice(&(arr.len() as u64).to_le_bytes());
+                        for s in arr {
+                            push_str(&mut buf, s);
+                        }
+                    }
+                }
+            }
+            let align = |n: usize| (n + 31) & !31;
+            let mut offset = 0usize;
+            for t in tensors {
+                push_str(&mut buf, &t.name);
+                buf.extend_from_slice(&(t.dims.len() as u32).to_le_bytes());
+                for &d in &t.dims {
+                    buf.extend_from_slice(&d.to_le_bytes());
+                }
+                buf.extend_from_slice(&0u32.to_le_bytes()); // F32
+                buf.extend_from_slice(&(offset as u64).to_le_bytes());
+                offset = align(offset + t.data.len());
+            }
+            buf.resize(align(buf.len()), 0);
+            for t in tensors {
+                buf.extend_from_slice(&t.data);
+                buf.resize(align(buf.len()), 0);
+            }
+            buf
+        };
+
+        let Ok(_) = Qwen35Gpu::open() else {
+            return;
+        };
+
+        let seed = std::cell::Cell::new(0x51a7_9911_u64);
+        let next_f32 = |scale: f32| -> f32 {
+            let s = seed
+                .get()
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed.set(s);
+            let bits = ((s >> 40) as f32) / ((1u32 << 24) as f32);
+            (bits * 2.0 - 1.0) * scale
+        };
+        let vec_vals =
+            |n: usize, scale: f32| -> Vec<f32> { (0..n).map(|_| next_f32(scale)).collect() };
+        let norm_vals =
+            |n: usize| -> Vec<f32> { (0..n).map(|_| 0.8 + next_f32(0.25).abs()).collect() };
+
+        let rmsnorm_cpu = |x: &[f32], w: &[f32], eps: f32| -> Vec<f32> {
+            let ms: f32 = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+            let inv = 1.0 / (ms + eps).sqrt();
+            x.iter().zip(w).map(|(a, b)| a * inv * b).collect()
+        };
+        let matvec_cpu = |w: &[f32], rows: usize, cols: usize, x: &[f32]| -> Vec<f32> {
+            (0..rows)
+                .map(|r| {
+                    w[r * cols..(r + 1) * cols]
+                        .iter()
+                        .zip(x)
+                        .map(|(a, b)| a * b)
+                        .sum()
+                })
+                .collect()
+        };
+        let silu = |v: f32| v / (1.0 + (-v).exp());
+        let sigmoid = |v: f32| 1.0 / (1.0 + (-v).exp());
+
+        let apply_rope_cpu = |buf: &mut [f32],
+                              heads: usize,
+                              head_dim: usize,
+                              rope_dims: usize,
+                              base: f32,
+                              interleaved: bool,
+                              pos: usize| {
+            let half = rope_dims / 2;
+            for h in 0..heads {
+                let base_i = h * head_dim;
+                for i in 0..half {
+                    let theta = (pos as f32) * base.powf(-2.0 * (i as f32) / (rope_dims as f32));
+                    let (s, c) = theta.sin_cos();
+                    let (i0, i1) = if interleaved {
+                        (base_i + 2 * i, base_i + 2 * i + 1)
+                    } else {
+                        (base_i + i, base_i + i + half)
+                    };
+                    let x0 = buf[i0];
+                    let x1 = buf[i1];
+                    buf[i0] = x0 * c - x1 * s;
+                    buf[i1] = x0 * s + x1 * c;
+                }
+            }
+        };
+
+        // Generic scalar CPU oracle for any standard-residual ModelGraph
+        // (supports SwiGlu, SwiGluMerged, Sigmoid/Softmax MoE with exp_probs_bias
+        // and weights_scale, sandwich norms, QKV biases, Q/K norms, partial RoPE).
+        let cpu_oracle = |graph: &ModelGraph, src: &dyn WeightSource, tokens: &[u32]| -> Vec<f32> {
+            let hidden = graph.hidden;
+            let eps = graph.eps;
+            let read_mat = |t: Tensor| -> (Vec<f32>, usize, usize) {
+                let (c, r) = src.tensor_dims(t.index).unwrap();
+                (src.read_vector(t.index).unwrap(), r as usize, c as usize)
+            };
+            let (emb, _, _) = read_mat(graph.embedding);
+            let (head_w, head_r, head_c) = read_mat(graph.head);
+            let final_w = src.read_vector(graph.final_norm.unwrap().index).unwrap();
+            let mut kv_k: Vec<Vec<Vec<f32>>> = vec![Vec::new(); graph.layers.len()];
+            let mut kv_v: Vec<Vec<Vec<f32>>> = vec![Vec::new(); graph.layers.len()];
+            let mut last_logits = Vec::new();
+
+            for (pos, &tok) in tokens.iter().enumerate() {
+                let mut x = emb[tok as usize * hidden..(tok as usize + 1) * hidden].to_vec();
+                for (l, layer) in graph.layers.iter().enumerate() {
+                    let h = rmsnorm_cpu(
+                        &x,
+                        &src.read_vector(layer.pre_norm.unwrap().index).unwrap(),
+                        eps,
+                    );
+                    let MixerSpec::Attention(a) = &layer.mixer else {
+                        unreachable!();
+                    };
+                    let (qw, qr, qc) = read_mat(a.q);
+                    let (kw, kr, kc) = read_mat(a.k);
+                    let (vw, vr, vc) = read_mat(a.v);
+                    let (ow, or, oc) = read_mat(a.o);
+                    let mut q = matvec_cpu(&qw, qr, qc, &h);
+                    let mut k = matvec_cpu(&kw, kr, kc, &h);
+                    let mut v = matvec_cpu(&vw, vr, vc, &h);
+                    if let Some(qb) = a.q_bias {
+                        for (dst, b) in q.iter_mut().zip(src.read_vector(qb.index).unwrap()) {
+                            *dst += b;
+                        }
+                    }
+                    if let Some(kb) = a.k_bias {
+                        for (dst, b) in k.iter_mut().zip(src.read_vector(kb.index).unwrap()) {
+                            *dst += b;
+                        }
+                    }
+                    if let Some(vb) = a.v_bias {
+                        for (dst, b) in v.iter_mut().zip(src.read_vector(vb.index).unwrap()) {
+                            *dst += b;
+                        }
+                    }
+                    if let Some(qn) = a.q_norm {
+                        let w = src.read_vector(qn.index).unwrap();
+                        for hd in 0..a.heads {
+                            let sl = &mut q[hd * a.head_dim..(hd + 1) * a.head_dim];
+                            let normed = rmsnorm_cpu(sl, &w, eps);
+                            sl.copy_from_slice(&normed);
+                        }
+                    }
+                    if let Some(kn) = a.k_norm {
+                        let w = src.read_vector(kn.index).unwrap();
+                        for hd in 0..a.kv_heads {
+                            let sl = &mut k[hd * a.head_dim..(hd + 1) * a.head_dim];
+                            let normed = rmsnorm_cpu(sl, &w, eps);
+                            sl.copy_from_slice(&normed);
+                        }
+                    }
+                    apply_rope_cpu(
+                        &mut q,
+                        a.heads,
+                        a.head_dim,
+                        a.rope_dims,
+                        a.rope_base,
+                        a.rope_interleaved,
+                        pos,
+                    );
+                    apply_rope_cpu(
+                        &mut k,
+                        a.kv_heads,
+                        a.head_dim,
+                        a.rope_dims,
+                        a.rope_base,
+                        a.rope_interleaved,
+                        pos,
+                    );
+                    kv_k[l].push(k);
+                    kv_v[l].push(v);
+
+                    let group = a.heads / a.kv_heads;
+                    let scale = 1.0f32 / (a.head_dim as f32).sqrt();
+                    let mut attn_out = vec![0.0f32; a.heads * a.head_dim];
+                    for hd in 0..a.heads {
+                        let kvh = hd / group;
+                        let qh = &q[hd * a.head_dim..(hd + 1) * a.head_dim];
+                        let mut scores = Vec::with_capacity(pos + 1);
+                        let mut max_s = f32::NEG_INFINITY;
+                        for k_row in kv_k[l].iter().take(pos + 1) {
+                            let kh = &k_row[kvh * a.head_dim..(kvh + 1) * a.head_dim];
+                            let s: f32 = qh.iter().zip(kh).map(|(p, q)| p * q).sum::<f32>() * scale;
+                            max_s = max_s.max(s);
+                            scores.push(s);
+                        }
+                        let mut sum = 0.0f32;
+                        for s in &mut scores {
+                            *s = (*s - max_s).exp();
+                            sum += *s;
+                        }
+                        for (t, &w) in scores.iter().enumerate() {
+                            let p = w / sum;
+                            let vh = &kv_v[l][t][kvh * a.head_dim..(kvh + 1) * a.head_dim];
+                            for d in 0..a.head_dim {
+                                attn_out[hd * a.head_dim + d] += p * vh[d];
+                            }
+                        }
+                    }
+                    let mut proj = matvec_cpu(&ow, or, oc, &attn_out);
+                    if let Some(mn) = layer.mixer_out_norm {
+                        proj = rmsnorm_cpu(&proj, &src.read_vector(mn.index).unwrap(), eps);
+                    }
+                    for (dst, p) in x.iter_mut().zip(&proj) {
+                        *dst += *p;
+                    }
+
+                    let h2 = rmsnorm_cpu(
+                        &x,
+                        &src.read_vector(layer.post_norm.unwrap().index).unwrap(),
+                        eps,
+                    );
+                    let mut ffn_out = match &layer.ffn {
+                        FfnSpec::SwiGlu {
+                            gate,
+                            up,
+                            down,
+                            width,
+                        } => {
+                            let (gw, _, _) = read_mat(*gate);
+                            let (uw, _, _) = read_mat(*up);
+                            let (dw, _, _) = read_mat(*down);
+                            let g = matvec_cpu(&gw, *width, hidden, &h2);
+                            let u = matvec_cpu(&uw, *width, hidden, &h2);
+                            let mid: Vec<f32> =
+                                g.iter().zip(&u).map(|(&a, &b)| silu(a) * b).collect();
+                            matvec_cpu(&dw, hidden, *width, &mid)
+                        }
+                        FfnSpec::SwiGluMerged {
+                            gate_up,
+                            down,
+                            width,
+                        } => {
+                            let (guw, _, _) = read_mat(*gate_up);
+                            let (dw, _, _) = read_mat(*down);
+                            let gu = matvec_cpu(&guw, *width * 2, hidden, &h2);
+                            let mid: Vec<f32> = gu[..*width]
+                                .iter()
+                                .zip(&gu[*width..])
+                                .map(|(&a, &b)| silu(a) * b)
+                                .collect();
+                            matvec_cpu(&dw, hidden, *width, &mid)
+                        }
+                        FfnSpec::Moe {
+                            router,
+                            gate_up,
+                            down_exps,
+                            expert_used,
+                            width,
+                            gating,
+                            exp_probs_bias,
+                            norm_topk_prob,
+                            weights_scale,
+                            shared,
+                            ..
+                        } => {
+                            let (rw, rr, rc) = read_mat(*router);
+                            let r_logits = matvec_cpu(&rw, rr, rc, &h2);
+                            let bias = exp_probs_bias.map(|b| src.read_vector(b.index).unwrap());
+                            let routes = route_topk_full(
+                                &r_logits,
+                                *expert_used,
+                                *gating,
+                                bias.as_deref(),
+                                *norm_topk_prob,
+                                *weights_scale,
+                            )
+                            .unwrap();
+                            let mut acc = vec![0.0f32; hidden];
+                            let d_all = src.read_vector(down_exps.index).unwrap();
+                            let d_slice = *width * hidden;
+                            let MoeGateUpSpec::Split { gate, up } = gate_up else {
+                                unreachable!();
+                            };
+                            let g_all = src.read_vector(gate.index).unwrap();
+                            let u_all = src.read_vector(up.index).unwrap();
+                            for &(exp, wt) in &routes {
+                                let g = matvec_cpu(
+                                    &g_all[exp * d_slice..(exp + 1) * d_slice],
+                                    *width,
+                                    hidden,
+                                    &h2,
+                                );
+                                let u = matvec_cpu(
+                                    &u_all[exp * d_slice..(exp + 1) * d_slice],
+                                    *width,
+                                    hidden,
+                                    &h2,
+                                );
+                                let mid: Vec<f32> =
+                                    g.iter().zip(&u).map(|(&a, &b)| silu(a) * b).collect();
+                                let eo = matvec_cpu(
+                                    &d_all[exp * d_slice..(exp + 1) * d_slice],
+                                    hidden,
+                                    *width,
+                                    &mid,
+                                );
+                                for (dst, v) in acc.iter_mut().zip(&eo) {
+                                    *dst += wt * v;
+                                }
+                            }
+                            if let Some(sh) = shared {
+                                let (gw, _, _) = read_mat(sh.gate);
+                                let (uw, _, _) = read_mat(sh.up);
+                                let (dw, _, _) = read_mat(sh.down);
+                                let g = matvec_cpu(&gw, sh.width, hidden, &h2);
+                                let u = matvec_cpu(&uw, sh.width, hidden, &h2);
+                                let mid: Vec<f32> =
+                                    g.iter().zip(&u).map(|(&a, &b)| silu(a) * b).collect();
+                                let so = matvec_cpu(&dw, hidden, sh.width, &mid);
+                                let gate_s = if let Some(gi) = sh.gate_inp {
+                                    let gi_w = src.read_vector(gi.index).unwrap();
+                                    sigmoid(gi_w.iter().zip(&h2).map(|(a, b)| a * b).sum())
+                                } else {
+                                    1.0
+                                };
+                                for (dst, v) in acc.iter_mut().zip(&so) {
+                                    *dst += gate_s * v;
+                                }
+                            }
+                            acc
+                        }
+                        _ => unreachable!(),
+                    };
+                    if let Some(fn_out) = layer.ffn_out_norm {
+                        ffn_out =
+                            rmsnorm_cpu(&ffn_out, &src.read_vector(fn_out.index).unwrap(), eps);
+                    }
+                    for (dst, v) in x.iter_mut().zip(&ffn_out) {
+                        *dst += *v;
+                    }
+                }
+                let final_h = rmsnorm_cpu(&x, &final_w, eps);
+                last_logits = matvec_cpu(&head_w, head_r, head_c, &final_h);
+            }
+            last_logits
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let registry = AdapterRegistry::builtin().unwrap();
+        let vocab = 32usize;
+        let hidden = 32usize;
+        let heads = 4usize;
+        let kv_heads = 2usize;
+        let head_dim = 8usize;
+        let ffn_w = 48usize;
+        let exp_w = 24usize;
+        let n_exp = 6usize;
+        let n_used = 2usize;
+        let tokens = [1u32, 5, 11, 2, 19, 7];
+
+        let base_kvs = |arch: &str, layers: u32| -> Vec<KvEntry> {
+            let vocab_toks: Vec<String> = (0..vocab).map(|i| format!("t{i}")).collect();
+            vec![
+                KvEntry {
+                    key: "general.architecture".into(),
+                    value: KvVal::Str(arch.into()),
+                },
+                KvEntry {
+                    key: format!("{arch}.block_count"),
+                    value: KvVal::U32(layers),
+                },
+                KvEntry {
+                    key: format!("{arch}.context_length"),
+                    value: KvVal::U32(64),
+                },
+                KvEntry {
+                    key: format!("{arch}.embedding_length"),
+                    value: KvVal::U32(hidden as u32),
+                },
+                KvEntry {
+                    key: format!("{arch}.attention.head_count"),
+                    value: KvVal::U32(heads as u32),
+                },
+                KvEntry {
+                    key: format!("{arch}.attention.head_count_kv"),
+                    value: KvVal::U32(kv_heads as u32),
+                },
+                KvEntry {
+                    key: format!("{arch}.attention.key_length"),
+                    value: KvVal::U32(head_dim as u32),
+                },
+                KvEntry {
+                    key: format!("{arch}.attention.value_length"),
+                    value: KvVal::U32(head_dim as u32),
+                },
+                KvEntry {
+                    key: format!("{arch}.feed_forward_length"),
+                    value: KvVal::U32(ffn_w as u32),
+                },
+                KvEntry {
+                    key: format!("{arch}.attention.layer_norm_rms_epsilon"),
+                    value: KvVal::F32(1e-5),
+                },
+                KvEntry {
+                    key: "tokenizer.ggml.tokens".into(),
+                    value: KvVal::StrArray(vocab_toks),
+                },
+                KvEntry {
+                    key: "tokenizer.ggml.eos_token_id".into(),
+                    value: KvVal::U32(0),
+                },
+            ]
+        };
+
+        let check_arch =
+            |arch: &str,
+             path: &std::path::Path,
+             adapter_fn: fn(&bawley_manifest::gguf::GgufInspection) -> Result<ModelGraph>,
+             is_moe: bool| {
+                let insp =
+                    bawley_manifest::gguf::inspect(path, &bawley_manifest::gguf::Limits::default())
+                        .unwrap();
+                let adapter_spec = registry.find(arch).expect("builtin adapter registered");
+                adapter_spec.validate_metadata(&insp).unwrap();
+
+                let graph = adapter_fn(&insp).unwrap();
+                assert_eq!(graph.architecture, arch);
+                let f = std::fs::File::open(path).unwrap();
+                let src = super::super::GgufWeights::with_inspection(&f, &insp).unwrap();
+                let expected = cpu_oracle(&graph, &src, &tokens);
+
+                let capacity = 32usize;
+                let opts = EngineOptions {
+                    kv: KvCache::F32,
+                    gemm_f16_operands: false,
+                    ..Default::default()
+                };
+                let plan = alloc_plan_with(&graph, &src, capacity, opts).unwrap();
+                let model = EngineModel::load_with(
+                    Qwen35Gpu::open().unwrap(),
+                    graph.clone(),
+                    &src,
+                    capacity,
+                    plan.total(),
+                    opts,
+                )
+                .unwrap();
+                assert_eq!(
+                    model.allocated_bytes(),
+                    plan.total(),
+                    "{arch}: resident ledger == plan"
+                );
+
+                let mut seq_out = Vec::new();
+                for &tok in &tokens {
+                    model.forward_token(tok, &mut seq_out).unwrap();
+                }
+                let diff = seq_out
+                    .iter()
+                    .zip(&expected)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    diff < 1e-4,
+                    "{arch}: Metal decode vs CPU oracle max_diff={diff}"
+                );
+
+                model.reset().unwrap();
+                let mut chunk_out = Vec::new();
+                model
+                    .prefill_chunk(&tokens[..4], false, &mut chunk_out)
+                    .unwrap();
+                for &tok in &tokens[4..] {
+                    model.forward_token(tok, &mut chunk_out).unwrap();
+                }
+                let sc_diff = seq_out
+                    .iter()
+                    .zip(&chunk_out)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    sc_diff < 1e-3,
+                    "{arch}: prefill+decode vs sequential max_diff={sc_diff}"
+                );
+
+                // Streamed verification: layer streaming (dense) or StreamedMoe (MoE).
+                let s_opts = if is_moe {
+                    let slot_bytes = (hidden * exp_w * 4 * 3) as u64;
+                    EngineOptions {
+                        kv: KvCache::F32,
+                        gemm_f16_operands: false,
+                        expert_cache_bytes: Some(slot_bytes * 2),
+                        ..Default::default()
+                    }
+                } else {
+                    EngineOptions {
+                        kv: KvCache::F32,
+                        gemm_f16_operands: false,
+                        resident_layers: Some(1),
+                        ..Default::default()
+                    }
+                };
+                let s_plan = alloc_plan_with(&graph, &src, capacity, s_opts).unwrap();
+                let f2 = std::fs::File::open(path).unwrap();
+                let s_model = EngineModel::load_with_streamed(
+                    Qwen35Gpu::open().unwrap(),
+                    graph.clone(),
+                    Box::new(super::super::GgufWeights::with_inspection(&f2, &insp).unwrap()),
+                    capacity,
+                    s_plan.total(),
+                    s_opts,
+                )
+                .unwrap();
+                assert_eq!(
+                    s_model.allocated_bytes(),
+                    s_plan.total(),
+                    "{arch}: streamed ledger == plan"
+                );
+                let mut s_out = Vec::new();
+                for &tok in &tokens {
+                    s_model.forward_token(tok, &mut s_out).unwrap();
+                }
+                let st_diff = s_out
+                    .iter()
+                    .zip(&seq_out)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    st_diff < 1e-5,
+                    "{arch}: streamed vs resident max_diff={st_diff}"
+                );
+            };
+
+        // 1. GLM-4 dense (merged ffn_up, QKV biases, interleaved partial RoPE=4, sandwich norms).
+        {
+            let mut kvs = base_kvs("glm4", 2);
+            kvs.push(KvEntry {
+                key: "glm4.rope.dimension_count".into(),
+                value: KvVal::U32(4),
+            });
+            let mut ts: Vec<RawTensor> = vec![
+                f32_tensor(
+                    "token_embd.weight",
+                    &[hidden as u64, vocab as u64],
+                    &vec_vals(hidden * vocab, 0.2),
+                ),
+                f32_tensor("output_norm.weight", &[hidden as u64], &norm_vals(hidden)),
+                f32_tensor(
+                    "output.weight",
+                    &[hidden as u64, vocab as u64],
+                    &vec_vals(hidden * vocab, 0.2),
+                ),
+            ];
+            for l in 0..2 {
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.attn_norm.weight"),
+                    &[hidden as u64],
+                    &norm_vals(hidden),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.attn_q.weight"),
+                    &[hidden as u64, (heads * head_dim) as u64],
+                    &vec_vals(hidden * heads * head_dim, 0.15),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.attn_q.bias"),
+                    &[(heads * head_dim) as u64],
+                    &vec_vals(heads * head_dim, 0.05),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.attn_k.weight"),
+                    &[hidden as u64, (kv_heads * head_dim) as u64],
+                    &vec_vals(hidden * kv_heads * head_dim, 0.15),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.attn_k.bias"),
+                    &[(kv_heads * head_dim) as u64],
+                    &vec_vals(kv_heads * head_dim, 0.05),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.attn_v.weight"),
+                    &[hidden as u64, (kv_heads * head_dim) as u64],
+                    &vec_vals(hidden * kv_heads * head_dim, 0.15),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.attn_v.bias"),
+                    &[(kv_heads * head_dim) as u64],
+                    &vec_vals(kv_heads * head_dim, 0.05),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.attn_output.weight"),
+                    &[(heads * head_dim) as u64, hidden as u64],
+                    &vec_vals(heads * head_dim * hidden, 0.15),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.post_attention_norm.weight"),
+                    &[hidden as u64],
+                    &norm_vals(hidden),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.ffn_norm.weight"),
+                    &[hidden as u64],
+                    &norm_vals(hidden),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.ffn_up.weight"),
+                    &[hidden as u64, (2 * ffn_w) as u64],
+                    &vec_vals(hidden * 2 * ffn_w, 0.15),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.ffn_down.weight"),
+                    &[ffn_w as u64, hidden as u64],
+                    &vec_vals(ffn_w * hidden, 0.15),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.post_ffw_norm.weight"),
+                    &[hidden as u64],
+                    &norm_vals(hidden),
+                ));
+            }
+            let p = dir.path().join("glm4.gguf");
+            std::fs::write(&p, write_gguf_v3(&kvs, &ts)).unwrap();
+            check_arch("glm4", &p, super::super::adapters::glm4, false);
+        }
+
+        // 2. GLM-4.5 MoE (layer 0 dense, layer 1 sigmoid MoE + exp_probs_b + norm + scale + shared + QK norm).
+        {
+            let mut kvs = base_kvs("glm4moe", 2);
+            kvs.push(KvEntry {
+                key: "glm4moe.rope.dimension_count".into(),
+                value: KvVal::U32(4),
+            });
+            kvs.push(KvEntry {
+                key: "glm4moe.leading_dense_block_count".into(),
+                value: KvVal::U32(1),
+            });
+            kvs.push(KvEntry {
+                key: "glm4moe.expert_count".into(),
+                value: KvVal::U32(n_exp as u32),
+            });
+            kvs.push(KvEntry {
+                key: "glm4moe.expert_used_count".into(),
+                value: KvVal::U32(n_used as u32),
+            });
+            kvs.push(KvEntry {
+                key: "glm4moe.expert_feed_forward_length".into(),
+                value: KvVal::U32(exp_w as u32),
+            });
+            kvs.push(KvEntry {
+                key: "glm4moe.expert_shared_count".into(),
+                value: KvVal::U32(1),
+            });
+            kvs.push(KvEntry {
+                key: "glm4moe.expert_gating_func".into(),
+                value: KvVal::U32(2),
+            });
+            kvs.push(KvEntry {
+                key: "glm4moe.expert_weights_norm".into(),
+                value: KvVal::Bool(true),
+            });
+            kvs.push(KvEntry {
+                key: "glm4moe.expert_weights_scale".into(),
+                value: KvVal::F32(2.5),
+            });
+            let mut ts: Vec<RawTensor> = vec![
+                f32_tensor(
+                    "token_embd.weight",
+                    &[hidden as u64, vocab as u64],
+                    &vec_vals(hidden * vocab, 0.2),
+                ),
+                f32_tensor("output_norm.weight", &[hidden as u64], &norm_vals(hidden)),
+                f32_tensor(
+                    "output.weight",
+                    &[hidden as u64, vocab as u64],
+                    &vec_vals(hidden * vocab, 0.2),
+                ),
+            ];
+            for l in 0..2 {
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.attn_norm.weight"),
+                    &[hidden as u64],
+                    &norm_vals(hidden),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.attn_q.weight"),
+                    &[hidden as u64, (heads * head_dim) as u64],
+                    &vec_vals(hidden * heads * head_dim, 0.15),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.attn_q.bias"),
+                    &[(heads * head_dim) as u64],
+                    &vec_vals(heads * head_dim, 0.04),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.attn_k.weight"),
+                    &[hidden as u64, (kv_heads * head_dim) as u64],
+                    &vec_vals(hidden * kv_heads * head_dim, 0.15),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.attn_v.weight"),
+                    &[hidden as u64, (kv_heads * head_dim) as u64],
+                    &vec_vals(hidden * kv_heads * head_dim, 0.15),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.attn_q_norm.weight"),
+                    &[head_dim as u64],
+                    &norm_vals(head_dim),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.attn_k_norm.weight"),
+                    &[head_dim as u64],
+                    &norm_vals(head_dim),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.attn_output.weight"),
+                    &[(heads * head_dim) as u64, hidden as u64],
+                    &vec_vals(heads * head_dim * hidden, 0.15),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.post_attention_norm.weight"),
+                    &[hidden as u64],
+                    &norm_vals(hidden),
+                ));
+                if l == 0 {
+                    ts.push(f32_tensor(
+                        &format!("blk.{l}.ffn_gate.weight"),
+                        &[hidden as u64, ffn_w as u64],
+                        &vec_vals(hidden * ffn_w, 0.15),
+                    ));
+                    ts.push(f32_tensor(
+                        &format!("blk.{l}.ffn_up.weight"),
+                        &[hidden as u64, ffn_w as u64],
+                        &vec_vals(hidden * ffn_w, 0.15),
+                    ));
+                    ts.push(f32_tensor(
+                        &format!("blk.{l}.ffn_down.weight"),
+                        &[ffn_w as u64, hidden as u64],
+                        &vec_vals(ffn_w * hidden, 0.15),
+                    ));
+                } else {
+                    ts.push(f32_tensor(
+                        &format!("blk.{l}.ffn_gate_inp.weight"),
+                        &[hidden as u64, n_exp as u64],
+                        &vec_vals(hidden * n_exp, 0.3),
+                    ));
+                    ts.push(f32_tensor(
+                        &format!("blk.{l}.exp_probs_b.bias"),
+                        &[n_exp as u64],
+                        &vec_vals(n_exp, 0.5),
+                    ));
+                    ts.push(f32_tensor(
+                        &format!("blk.{l}.ffn_gate_exps.weight"),
+                        &[hidden as u64, exp_w as u64, n_exp as u64],
+                        &vec_vals(hidden * exp_w * n_exp, 0.15),
+                    ));
+                    ts.push(f32_tensor(
+                        &format!("blk.{l}.ffn_up_exps.weight"),
+                        &[hidden as u64, exp_w as u64, n_exp as u64],
+                        &vec_vals(hidden * exp_w * n_exp, 0.15),
+                    ));
+                    ts.push(f32_tensor(
+                        &format!("blk.{l}.ffn_down_exps.weight"),
+                        &[exp_w as u64, hidden as u64, n_exp as u64],
+                        &vec_vals(exp_w * hidden * n_exp, 0.15),
+                    ));
+                    ts.push(f32_tensor(
+                        &format!("blk.{l}.ffn_gate_shexp.weight"),
+                        &[hidden as u64, exp_w as u64],
+                        &vec_vals(hidden * exp_w, 0.15),
+                    ));
+                    ts.push(f32_tensor(
+                        &format!("blk.{l}.ffn_up_shexp.weight"),
+                        &[hidden as u64, exp_w as u64],
+                        &vec_vals(hidden * exp_w, 0.15),
+                    ));
+                    ts.push(f32_tensor(
+                        &format!("blk.{l}.ffn_down_shexp.weight"),
+                        &[exp_w as u64, hidden as u64],
+                        &vec_vals(exp_w * hidden, 0.15),
+                    ));
+                }
+            }
+            let p = dir.path().join("glm4moe.gguf");
+            std::fs::write(&p, write_gguf_v3(&kvs, &ts)).unwrap();
+            check_arch("glm4moe", &p, super::super::adapters::glm4moe, true);
+        }
+
+        // 3. Qwen2-MoE (QKV bias, NeoX RoPE, softmax MoE + sigmoid-gated shared expert).
+        {
+            let mut kvs = base_kvs("qwen2moe", 2);
+            kvs.push(KvEntry {
+                key: "qwen2moe.expert_count".into(),
+                value: KvVal::U32(n_exp as u32),
+            });
+            kvs.push(KvEntry {
+                key: "qwen2moe.expert_used_count".into(),
+                value: KvVal::U32(n_used as u32),
+            });
+            kvs.push(KvEntry {
+                key: "qwen2moe.expert_feed_forward_length".into(),
+                value: KvVal::U32(exp_w as u32),
+            });
+            kvs.push(KvEntry {
+                key: "qwen2moe.expert_shared_feed_forward_length".into(),
+                value: KvVal::U32(exp_w as u32),
+            });
+            let mut ts: Vec<RawTensor> = vec![
+                f32_tensor(
+                    "token_embd.weight",
+                    &[hidden as u64, vocab as u64],
+                    &vec_vals(hidden * vocab, 0.2),
+                ),
+                f32_tensor("output_norm.weight", &[hidden as u64], &norm_vals(hidden)),
+                f32_tensor(
+                    "output.weight",
+                    &[hidden as u64, vocab as u64],
+                    &vec_vals(hidden * vocab, 0.2),
+                ),
+            ];
+            for l in 0..2 {
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.attn_norm.weight"),
+                    &[hidden as u64],
+                    &norm_vals(hidden),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.attn_q.weight"),
+                    &[hidden as u64, (heads * head_dim) as u64],
+                    &vec_vals(hidden * heads * head_dim, 0.15),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.attn_q.bias"),
+                    &[(heads * head_dim) as u64],
+                    &vec_vals(heads * head_dim, 0.04),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.attn_k.weight"),
+                    &[hidden as u64, (kv_heads * head_dim) as u64],
+                    &vec_vals(hidden * kv_heads * head_dim, 0.15),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.attn_v.weight"),
+                    &[hidden as u64, (kv_heads * head_dim) as u64],
+                    &vec_vals(hidden * kv_heads * head_dim, 0.15),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.attn_output.weight"),
+                    &[(heads * head_dim) as u64, hidden as u64],
+                    &vec_vals(heads * head_dim * hidden, 0.15),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.ffn_norm.weight"),
+                    &[hidden as u64],
+                    &norm_vals(hidden),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.ffn_gate_inp.weight"),
+                    &[hidden as u64, n_exp as u64],
+                    &vec_vals(hidden * n_exp, 0.3),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.ffn_gate_exps.weight"),
+                    &[hidden as u64, exp_w as u64, n_exp as u64],
+                    &vec_vals(hidden * exp_w * n_exp, 0.15),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.ffn_up_exps.weight"),
+                    &[hidden as u64, exp_w as u64, n_exp as u64],
+                    &vec_vals(hidden * exp_w * n_exp, 0.15),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.ffn_down_exps.weight"),
+                    &[exp_w as u64, hidden as u64, n_exp as u64],
+                    &vec_vals(exp_w * hidden * n_exp, 0.15),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.ffn_gate_inp_shexp.weight"),
+                    &[hidden as u64],
+                    &vec_vals(hidden, 0.2),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.ffn_gate_shexp.weight"),
+                    &[hidden as u64, exp_w as u64],
+                    &vec_vals(hidden * exp_w, 0.15),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.ffn_up_shexp.weight"),
+                    &[hidden as u64, exp_w as u64],
+                    &vec_vals(hidden * exp_w, 0.15),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.ffn_down_shexp.weight"),
+                    &[exp_w as u64, hidden as u64],
+                    &vec_vals(exp_w * hidden, 0.15),
+                ));
+            }
+            let p = dir.path().join("qwen2moe.gguf");
+            std::fs::write(&p, write_gguf_v3(&kvs, &ts)).unwrap();
+            check_arch("qwen2moe", &p, super::super::adapters::qwen2moe, true);
+        }
+
+        // 4. DeepSeek-MoE (interleaved RoPE, layer 0 dense, layer 1 softmax MoE + shared expert).
+        {
+            let mut kvs = base_kvs("deepseek", 2);
+            kvs.push(KvEntry {
+                key: "deepseek.leading_dense_block_count".into(),
+                value: KvVal::U32(1),
+            });
+            kvs.push(KvEntry {
+                key: "deepseek.expert_count".into(),
+                value: KvVal::U32(n_exp as u32),
+            });
+            kvs.push(KvEntry {
+                key: "deepseek.expert_used_count".into(),
+                value: KvVal::U32(n_used as u32),
+            });
+            kvs.push(KvEntry {
+                key: "deepseek.expert_feed_forward_length".into(),
+                value: KvVal::U32(exp_w as u32),
+            });
+            kvs.push(KvEntry {
+                key: "deepseek.expert_shared_count".into(),
+                value: KvVal::U32(1),
+            });
+            let mut ts: Vec<RawTensor> = vec![
+                f32_tensor(
+                    "token_embd.weight",
+                    &[hidden as u64, vocab as u64],
+                    &vec_vals(hidden * vocab, 0.2),
+                ),
+                f32_tensor("output_norm.weight", &[hidden as u64], &norm_vals(hidden)),
+                f32_tensor(
+                    "output.weight",
+                    &[hidden as u64, vocab as u64],
+                    &vec_vals(hidden * vocab, 0.2),
+                ),
+            ];
+            for l in 0..2 {
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.attn_norm.weight"),
+                    &[hidden as u64],
+                    &norm_vals(hidden),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.attn_q.weight"),
+                    &[hidden as u64, (heads * head_dim) as u64],
+                    &vec_vals(hidden * heads * head_dim, 0.15),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.attn_k.weight"),
+                    &[hidden as u64, (kv_heads * head_dim) as u64],
+                    &vec_vals(hidden * kv_heads * head_dim, 0.15),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.attn_v.weight"),
+                    &[hidden as u64, (kv_heads * head_dim) as u64],
+                    &vec_vals(hidden * kv_heads * head_dim, 0.15),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.attn_output.weight"),
+                    &[(heads * head_dim) as u64, hidden as u64],
+                    &vec_vals(heads * head_dim * hidden, 0.15),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.ffn_norm.weight"),
+                    &[hidden as u64],
+                    &norm_vals(hidden),
+                ));
+                if l == 0 {
+                    ts.push(f32_tensor(
+                        &format!("blk.{l}.ffn_gate.weight"),
+                        &[hidden as u64, ffn_w as u64],
+                        &vec_vals(hidden * ffn_w, 0.15),
+                    ));
+                    ts.push(f32_tensor(
+                        &format!("blk.{l}.ffn_up.weight"),
+                        &[hidden as u64, ffn_w as u64],
+                        &vec_vals(hidden * ffn_w, 0.15),
+                    ));
+                    ts.push(f32_tensor(
+                        &format!("blk.{l}.ffn_down.weight"),
+                        &[ffn_w as u64, hidden as u64],
+                        &vec_vals(ffn_w * hidden, 0.15),
+                    ));
+                } else {
+                    ts.push(f32_tensor(
+                        &format!("blk.{l}.ffn_gate_inp.weight"),
+                        &[hidden as u64, n_exp as u64],
+                        &vec_vals(hidden * n_exp, 0.3),
+                    ));
+                    ts.push(f32_tensor(
+                        &format!("blk.{l}.ffn_gate_exps.weight"),
+                        &[hidden as u64, exp_w as u64, n_exp as u64],
+                        &vec_vals(hidden * exp_w * n_exp, 0.15),
+                    ));
+                    ts.push(f32_tensor(
+                        &format!("blk.{l}.ffn_up_exps.weight"),
+                        &[hidden as u64, exp_w as u64, n_exp as u64],
+                        &vec_vals(hidden * exp_w * n_exp, 0.15),
+                    ));
+                    ts.push(f32_tensor(
+                        &format!("blk.{l}.ffn_down_exps.weight"),
+                        &[exp_w as u64, hidden as u64, n_exp as u64],
+                        &vec_vals(exp_w * hidden * n_exp, 0.15),
+                    ));
+                    ts.push(f32_tensor(
+                        &format!("blk.{l}.ffn_gate_shexp.weight"),
+                        &[hidden as u64, exp_w as u64],
+                        &vec_vals(hidden * exp_w, 0.15),
+                    ));
+                    ts.push(f32_tensor(
+                        &format!("blk.{l}.ffn_up_shexp.weight"),
+                        &[hidden as u64, exp_w as u64],
+                        &vec_vals(hidden * exp_w, 0.15),
+                    ));
+                    ts.push(f32_tensor(
+                        &format!("blk.{l}.ffn_down_shexp.weight"),
+                        &[exp_w as u64, hidden as u64],
+                        &vec_vals(exp_w * hidden, 0.15),
+                    ));
+                }
+            }
+            let p = dir.path().join("deepseek.gguf");
+            std::fs::write(&p, write_gguf_v3(&kvs, &ts)).unwrap();
+            check_arch("deepseek", &p, super::super::adapters::deepseek, true);
         }
     }
 }

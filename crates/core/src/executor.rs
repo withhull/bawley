@@ -252,13 +252,17 @@ impl InferenceBackend for BawleyCore {
         BackendCapabilities {
             architectures: vec![
                 "qwen2".to_string(),
+                "qwen2moe".to_string(),
                 "qwen3".to_string(),
+                "qwen3moe".to_string(),
                 "qwen35".to_string(),
                 "qwen35moe".to_string(),
                 "qwen4exp".to_string(),
+                "deepseek".to_string(),
+                "glm4".to_string(),
+                "glm4moe".to_string(),
                 "gemma3".to_string(),
                 "llama".to_string(),
-                "qwen3moe".to_string(),
             ],
             moe: true,
             hybrid: true,
@@ -267,7 +271,7 @@ impl InferenceBackend for BawleyCore {
             notes: vec![
                 "Stage 0: dense Qwen3 GGUF, scalar f32 reference kernels, bounded weight streaming (ADR-005)"
                     .to_string(),
-                "Metal (--kernels metal): unified engine serves dense qwen2/qwen3/llama, hybrid qwen35, sliding-window gemma3, and sparse qwen3moe/qwen35moe/qwen4exp (Resident or StreamedMoe with bounded GPU LRU expert cache; exact top-K, zero dropped experts)"
+                "Metal (--kernels metal): unified engine serves dense qwen2/qwen3/llama/glm4, hybrid qwen35, sliding-window gemma3, and sparse qwen2moe/qwen3moe/qwen35moe/qwen4exp/deepseek/glm4moe (Resident or StreamedMoe with bounded GPU LRU expert cache; exact top-K, zero dropped experts)"
                     .to_string(),
                 "Ternary profiles remain separately gated; routing is never substituted"
                     .to_string(),
@@ -592,6 +596,26 @@ impl InferenceBackend for BawleyCore {
         }
         if insp.arch_id().as_deref() == Some("llama") {
             return self.load_llama_engine(
+                plan,
+                artifact,
+                &opts,
+                metal_mode,
+                &insp,
+                &artifact_file,
+                EngineLoadContext {
+                    payload,
+                    content_verified,
+                    counters,
+                    load_start,
+                },
+            );
+        }
+        if matches!(
+            insp.arch_id().as_deref(),
+            Some("qwen2moe" | "deepseek" | "glm4" | "glm4moe")
+        ) {
+            return self.load_unified_metal_arch_engine(
+                insp.arch_id().as_deref().unwrap_or(""),
                 plan,
                 artifact,
                 &opts,
@@ -2480,6 +2504,72 @@ impl BawleyCore {
         let decode_slots = opts.decode_slots.unwrap_or(1);
         let prefix_cache = opts.prefix_cache.unwrap_or(decode_slots <= 1);
         let kernel_id = format!("E01:llama+{}:metal", dominant_weight_quant(insp));
+        self.load_engine(
+            plan,
+            artifact,
+            insp,
+            graph,
+            Box::new(source),
+            kv,
+            prefix_cache,
+            opts.speculative.unwrap_or(false),
+            opts.speculative_lookup.unwrap_or(false),
+            decode_slots,
+            engine_gemm_f16_operands(opts)?,
+            &kernel_id,
+            ctx,
+        )
+    }
+
+    /// Load a verified unified-Metal architecture (`qwen2moe`, `deepseek`,
+    /// `glm4`, `glm4moe`) onto the unified Metal engine.
+    #[allow(clippy::too_many_arguments)]
+    fn load_unified_metal_arch_engine(
+        &mut self,
+        arch: &str,
+        plan: &ExecutionPlan,
+        artifact: &ArtifactRef,
+        opts: &BawleyCoreOptions,
+        metal_mode: bool,
+        insp: &bawley_manifest::gguf::GgufInspection,
+        artifact_file: &std::fs::File,
+        ctx: EngineLoadContext,
+    ) -> Result<String> {
+        if !metal_mode {
+            return Err(BawleyError::new(
+                ErrorCode::UnsupportedArchitecture,
+                format!("{arch} runs on the unified engine's Metal path only; there is no CPU path for it"),
+            )
+            .with_action("Select --kernels metal."));
+        }
+        check_engine_options(plan, opts)?;
+        let kv = match opts.kv_precision.as_deref() {
+            None | Some("f16") => KvCache::F16,
+            Some("f32") => KvCache::F32,
+            Some("q8_0") => KvCache::Q8_0,
+            Some(other) => {
+                return Err(BawleyError::new(
+                    ErrorCode::InvalidRequest,
+                    format!("unknown kv_precision {other:?}; use \"f32\", \"f16\", or \"q8_0\""),
+                ))
+            }
+        };
+        let graph = match arch {
+            "qwen2moe" => crate::engine::adapters::qwen2moe(insp)?,
+            "deepseek" => crate::engine::adapters::deepseek(insp)?,
+            "glm4" => crate::engine::adapters::glm4(insp)?,
+            "glm4moe" => crate::engine::adapters::glm4moe(insp)?,
+            other => {
+                return Err(BawleyError::new(
+                    ErrorCode::UnsupportedArchitecture,
+                    format!("unsupported unified Metal architecture {other:?}"),
+                ))
+            }
+        };
+        let source = crate::engine::GgufWeights::with_inspection(artifact_file, insp)?;
+        let decode_slots = opts.decode_slots.unwrap_or(1);
+        let prefix_cache = opts.prefix_cache.unwrap_or(decode_slots <= 1);
+        let kernel_id = format!("ADR014:{arch}+{}:metal", dominant_weight_quant(insp));
         self.load_engine(
             plan,
             artifact,
