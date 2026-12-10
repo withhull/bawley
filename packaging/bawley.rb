@@ -1,7 +1,10 @@
 # Homebrew formula for Bawley (Apple Silicon macOS).
 #
-# Install from HEAD (builds from source with Rust + Xcode CLT):
-#   brew install --HEAD ./packaging/bawley.rb
+# Install via Homebrew tap:
+#   brew install withhull/tap/bawley
+#
+# Or install from HEAD (builds from source with Rust + Xcode CLT):
+#   brew install --HEAD withhull/tap/bawley
 #
 # For tagged releases, update `url`, `version`, and `sha256` from the output of
 # `scripts/package-macos.sh` after publishing the GitHub release tarball.
@@ -12,7 +15,7 @@ class Bawley < Formula
   license "Apache-2.0"
 
   url "https://github.com/withhull/bawley/releases/download/v#{version}/bawley-#{version}-macos-arm64.tar.gz"
-  sha256 "REPLACE_WITH_RELEASE_TARBALL_SHA256"
+  sha256 "55b1930b412cdca678f8d255c1ce342a27dcb1b56719ed11ad01e6afdb765d3c"
 
   head do
     url "https://github.com/withhull/bawley.git", branch: "main"

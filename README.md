@@ -17,7 +17,7 @@ curl -fsSL https://bawley.run/install.sh | sh
 ### Homebrew
 
 ```bash
-brew install --HEAD ./packaging/bawley.rb
+brew install withhull/tap/bawley
 ```
 
 ### Build from source
