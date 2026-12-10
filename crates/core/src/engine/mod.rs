@@ -10,6 +10,7 @@
 pub mod adapters;
 pub mod graph;
 pub mod metal;
+pub mod prefix_disk;
 pub mod qwen4;
 
 pub use graph::{

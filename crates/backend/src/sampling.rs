@@ -81,13 +81,15 @@ pub fn argmax(logits: &[f32]) -> Option<u32> {
     best.map(|(i, _)| i as u32)
 }
 
-/// Sample one token from logits under the knobs.
-pub fn sample(logits: &[f32], cfg: &SamplingConfig, rng: &mut Rng) -> Option<u32> {
+/// Build the exact normalized probability distribution `(token_id, prob)` over
+/// `logits` after temperature scaling, top-k truncation, and nucleus top-p
+/// filtering. Shared by [`sample`] and [`reject_sample_drafts`] so plain and
+/// speculative decoding draw from the identical target distribution.
+pub fn distribution(logits: &[f32], cfg: &SamplingConfig) -> Option<Vec<(u32, f64)>> {
     if cfg.temperature <= 0.0 {
-        return argmax(logits);
+        return argmax(logits).map(|id| vec![(id, 1.0)]);
     }
     let temp = cfg.temperature as f64;
-    // Softmax over non-NaN logits (max-shifted for stability).
     let max = logits
         .iter()
         .copied()
@@ -97,8 +99,7 @@ pub fn sample(logits: &[f32], cfg: &SamplingConfig, rng: &mut Rng) -> Option<u32
         return None; // every logit was NaN
     }
     if max == f32::INFINITY {
-        // An infinite logit wins deterministically; exp() cannot rank it.
-        return argmax(logits);
+        return argmax(logits).map(|id| vec![(id, 1.0)]);
     }
     let mut probs: Vec<(u32, f64)> = Vec::with_capacity(logits.len());
     let mut sum = 0.0f64;
@@ -116,7 +117,6 @@ pub fn sample(logits: &[f32], cfg: &SamplingConfig, rng: &mut Rng) -> Option<u32
     for (_, p) in probs.iter_mut() {
         *p /= sum;
     }
-    // Top-k: keep the k largest.
     if let Some(k) = cfg.top_k {
         let k = k.max(1).min(probs.len());
         probs.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -126,7 +126,6 @@ pub fn sample(logits: &[f32], cfg: &SamplingConfig, rng: &mut Rng) -> Option<u32
             *p /= s;
         }
     }
-    // Top-p (nucleus): keep the smallest set whose cumulative mass >= p.
     if let Some(p) = cfg.top_p {
         let p = p.clamp(0.0, 1.0) as f64;
         if p < 1.0 {
@@ -147,11 +146,18 @@ pub fn sample(logits: &[f32], cfg: &SamplingConfig, rng: &mut Rng) -> Option<u32
             }
         }
     }
-    // Deterministic draw.
+    Some(probs)
+}
+
+/// Draw one token deterministically from a normalized distribution.
+pub fn draw_from_distribution(probs: &[(u32, f64)], rng: &mut Rng) -> Option<u32> {
+    if probs.is_empty() {
+        return None;
+    }
     let r = rng.next_f64();
     let mut acc = 0.0f64;
     let mut last = probs[0].0;
-    for (token, p) in &probs {
+    for (token, p) in probs {
         last = *token;
         acc += *p;
         if r < acc {
@@ -159,6 +165,146 @@ pub fn sample(logits: &[f32], cfg: &SamplingConfig, rng: &mut Rng) -> Option<u32
         }
     }
     Some(last)
+}
+
+/// Sample one token from logits under the knobs.
+pub fn sample(logits: &[f32], cfg: &SamplingConfig, rng: &mut Rng) -> Option<u32> {
+    if cfg.temperature <= 0.0 {
+        return argmax(logits);
+    }
+    let probs = distribution(logits, cfg)?;
+    draw_from_distribution(&probs, rng)
+}
+
+/// Outcome of one exact speculative rejection-sampling verification cycle
+/// (Leviathan et al., 2023; ADR-014 Item 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RejectionOutcome {
+    /// Accepted draft prefix followed by the exact correction or bonus token
+    /// (`1..=drafts.len() + 1` tokens).
+    pub tokens: Vec<u32>,
+    /// Number of draft tokens accepted (`0..=drafts.len()`).
+    pub accepted: usize,
+}
+
+fn prob_of(dist: &[(u32, f64)], token: u32) -> f64 {
+    dist.iter()
+        .find(|(id, _)| *id == token)
+        .map(|(_, p)| *p)
+        .unwrap_or(0.0)
+}
+
+/// Lossless speculative rejection sampling over `drafts` (`k` tokens) verified
+/// against `target_logits_rows` (`k + 1` logit rows for `[anchor, d_1..d_k]`).
+///
+/// - When `cfg.temperature <= 0.0`, performs exact greedy argmax verification.
+/// - When `draft_probs` is `None` (deterministic drafter such as n-gram lookup,
+///   where $q_j(d_j) = 1$), each draft $d_j$ is accepted with exact probability
+///   $p_j(d_j)$ and on rejection the residual is $\text{norm}(p_j \setminus \{d_j\})$.
+/// - When `draft_probs` is `Some(qs)` (stochastic drafter such as MTP or
+///   external drafter), each draft $d_j \sim q_j$ is accepted with probability
+///   $\min(1, p_j(d_j) / q_j(d_j))$ and on rejection a correction token is
+///   drawn from $\text{norm}(\max(0, p_j - q_j))$.
+/// - If all `k` drafts are accepted, a bonus token is drawn from $p_k$.
+///
+/// Theorem 1 guarantees the emitted token sequence has the exact target
+/// marginal distribution $p$ at every step.
+pub fn reject_sample_drafts(
+    target_logits_rows: &[&[f32]],
+    drafts: &[u32],
+    draft_probs: Option<&[Vec<(u32, f64)>]>,
+    cfg: &SamplingConfig,
+    rng: &mut Rng,
+) -> Option<RejectionOutcome> {
+    let k = drafts.len();
+    if target_logits_rows.len() != k + 1 {
+        return None;
+    }
+    if let Some(qs) = draft_probs {
+        if qs.len() != k {
+            return None;
+        }
+    }
+    if cfg.temperature <= 0.0 {
+        let mut tokens = Vec::with_capacity(k + 1);
+        for j in 0..k {
+            let truth = argmax(target_logits_rows[j])?;
+            tokens.push(truth);
+            if truth != drafts[j] {
+                return Some(RejectionOutcome {
+                    tokens,
+                    accepted: j,
+                });
+            }
+        }
+        tokens.push(argmax(target_logits_rows[k])?);
+        return Some(RejectionOutcome {
+            tokens,
+            accepted: k,
+        });
+    }
+
+    let mut tokens = Vec::with_capacity(k + 1);
+    for j in 0..k {
+        let p_j = distribution(target_logits_rows[j], cfg)?;
+        let d = drafts[j];
+        let p_d = prob_of(&p_j, d);
+        let q_d = match draft_probs {
+            Some(qs) => prob_of(&qs[j], d),
+            None => 1.0,
+        };
+        let accept_prob = if q_d <= 0.0 {
+            0.0
+        } else {
+            (p_d / q_d).min(1.0)
+        };
+        if rng.next_f64() < accept_prob {
+            tokens.push(d);
+        } else {
+            let mut residual: Vec<(u32, f64)> = Vec::with_capacity(p_j.len());
+            let mut sum_r = 0.0f64;
+            match draft_probs {
+                Some(qs) => {
+                    let q_j = &qs[j];
+                    for &(tok, pv) in &p_j {
+                        let qv = prob_of(q_j, tok);
+                        let diff = (pv - qv).max(0.0);
+                        if diff > 0.0 {
+                            residual.push((tok, diff));
+                            sum_r += diff;
+                        }
+                    }
+                }
+                None => {
+                    for &(tok, pv) in &p_j {
+                        if tok != d && pv > 0.0 {
+                            residual.push((tok, pv));
+                            sum_r += pv;
+                        }
+                    }
+                }
+            }
+            let correction = if sum_r > 0.0 {
+                for (_, r) in residual.iter_mut() {
+                    *r /= sum_r;
+                }
+                draw_from_distribution(&residual, rng)?
+            } else {
+                draw_from_distribution(&p_j, rng)?
+            };
+            tokens.push(correction);
+            return Some(RejectionOutcome {
+                tokens,
+                accepted: j,
+            });
+        }
+    }
+    let p_bonus = distribution(target_logits_rows[k], cfg)?;
+    tokens.push(draw_from_distribution(&p_bonus, rng)?);
+    Some(RejectionOutcome {
+        tokens,
+        accepted: k,
+    })
 }
 
 #[cfg(test)]
@@ -299,6 +445,73 @@ mod tests {
         assert!(
             sa.iter().collect::<std::collections::HashSet<_>>().len() > 1,
             "the former zero-state seed must not collapse to a constant draw"
+        );
+    }
+
+    #[test]
+    fn rejection_sampling_matches_exact_target_distribution() {
+        let cfg = SamplingConfig {
+            temperature: 0.85,
+            top_k: None,
+            top_p: Some(0.95),
+        };
+        let target_logits = [1.4f32, 0.7, -0.3, 0.1, -1.2];
+        let bonus_logits = [0.2f32, 1.1, 0.5, -0.4, 0.0];
+        let draft_logits = [0.1f32, 1.5, 0.6, -0.9, 0.4];
+        let p_exact = distribution(&target_logits, &cfg).unwrap();
+        let q_dist = distribution(&draft_logits, &cfg).unwrap();
+
+        let trials = 40_000usize;
+        // 1. Deterministic drafter (n-gram lookup: q(d) = 1.0).
+        let mut rng_det = Rng::new(12345);
+        let mut counts_det = [0usize; 5];
+        for t in 0..trials {
+            let proposed = (t % 5) as u32;
+            let out = reject_sample_drafts(
+                &[&target_logits[..], &bonus_logits[..]],
+                &[proposed],
+                None,
+                &cfg,
+                &mut rng_det,
+            )
+            .unwrap();
+            counts_det[out.tokens[0] as usize] += 1;
+        }
+        let mut tvd_det = 0.0f64;
+        for (tok, expected) in &p_exact {
+            let empirical = counts_det[*tok as usize] as f64 / trials as f64;
+            tvd_det += (empirical - expected).abs();
+        }
+        tvd_det *= 0.5;
+        assert!(
+            tvd_det < 0.008,
+            "deterministic-drafter rejection sampling TVD={tvd_det:.5} too large"
+        );
+
+        // 2. Stochastic mismatched drafter (MTP / external drafter: q != p).
+        let mut rng_stoch = Rng::new(67890);
+        let mut counts_stoch = [0usize; 5];
+        for _ in 0..trials {
+            let proposed = draw_from_distribution(&q_dist, &mut rng_stoch).unwrap();
+            let out = reject_sample_drafts(
+                &[&target_logits[..], &bonus_logits[..]],
+                &[proposed],
+                Some(std::slice::from_ref(&q_dist)),
+                &cfg,
+                &mut rng_stoch,
+            )
+            .unwrap();
+            counts_stoch[out.tokens[0] as usize] += 1;
+        }
+        let mut tvd_stoch = 0.0f64;
+        for (tok, expected) in &p_exact {
+            let empirical = counts_stoch[*tok as usize] as f64 / trials as f64;
+            tvd_stoch += (empirical - expected).abs();
+        }
+        tvd_stoch *= 0.5;
+        assert!(
+            tvd_stoch < 0.008,
+            "stochastic-drafter rejection sampling TVD={tvd_stoch:.5} too large"
         );
     }
 }

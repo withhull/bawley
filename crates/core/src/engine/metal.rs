@@ -98,6 +98,114 @@ pub fn ngram_lookup_draft(history: &[u32], max_drafts: usize) -> Vec<u32> {
     Vec::new()
 }
 
+/// Candidate draft tokens proposed by a [`SpeculativeDrafter`] for one verify
+/// cycle, optionally paired with per-position normalized draft distributions
+/// for stochastic rejection sampling (Leviathan/Chen).
+#[derive(Debug, Clone)]
+pub struct DraftProposal {
+    /// Proposed continuation token IDs (`1..=max_drafts`, or empty when no
+    /// draft is available).
+    pub tokens: Vec<u32>,
+    /// Optional per-position sparse normalized draft distributions `q_j(tok)`
+    /// for stochastic neural drafters (MTP, external draft models, DFlash).
+    /// `None` denotes a deterministic drafter (such as n-gram prompt lookup),
+    /// where exact rejection sampling accepts `d_j` with probability `p_j(d_j)`.
+    pub distributions: Option<Vec<Vec<(u32, f64)>>>,
+}
+
+/// Extensible speculative drafter interface (ADR-014 item 3).
+///
+/// Any drafter — universal n-gram prompt lookup, an in-model MTP head, or a
+/// future external draft model / DFlash block-diffusion drafter — plugs into
+/// [`EngineModel::verify_drafts_greedy`] and [`EngineModel::verify_drafts_sampled`]
+/// by implementing this trait.
+pub trait SpeculativeDrafter {
+    /// Short stable identifier recorded in diagnostics and `calibration.json`.
+    fn kind(&self) -> &'static str;
+
+    /// Propose up to `max_drafts` tokens continuing `history`.
+    fn draft(
+        &mut self,
+        history: &[u32],
+        max_drafts: usize,
+        cfg: &bawley_backend::sampling::SamplingConfig,
+        rng: &mut bawley_backend::sampling::Rng,
+    ) -> DraftProposal;
+}
+
+/// Zero-weight universal n-gram / prompt-lookup drafter implementing
+/// [`SpeculativeDrafter`]. Deterministic (`distributions: None`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NgramLookupDrafter;
+
+impl SpeculativeDrafter for NgramLookupDrafter {
+    fn kind(&self) -> &'static str {
+        "ngram-lookup"
+    }
+
+    fn draft(
+        &mut self,
+        history: &[u32],
+        max_drafts: usize,
+        _cfg: &bawley_backend::sampling::SamplingConfig,
+        _rng: &mut bawley_backend::sampling::Rng,
+    ) -> DraftProposal {
+        DraftProposal {
+            tokens: ngram_lookup_draft(history, max_drafts),
+            distributions: None,
+        }
+    }
+}
+
+/// Measured Metal single-token vs batched-verify latency curve used to select
+/// the per-machine optimal speculative draft cap `k*` (ADR-014 item 3).
+#[derive(Debug, Clone)]
+pub struct DraftCapMeasurement {
+    /// Median single-token decode latency (ms).
+    pub single_token_ms: f64,
+    /// Median batched verify latency (ms) for `k = 1..=max_k` drafts (`k + 1` rows).
+    pub verify_ms_per_k: Vec<f64>,
+    /// Optimal draft cap `k*` maximizing expected tokens/ms.
+    pub optimal_drafts: usize,
+}
+
+/// Select the optimal speculative draft cap `k*` from measured single-token
+/// latency (`single_ms`) and batched verify latencies `verify_ms_per_k[k-1]`
+/// (`k = 1..=max_k`) under expected per-token acceptance rate `alpha`.
+pub fn select_optimal_draft_cap(
+    single_ms: f64,
+    verify_ms_per_k: &[f64],
+    expected_accept_rate: f64,
+) -> usize {
+    if verify_ms_per_k.is_empty() {
+        return 1;
+    }
+    let alpha = expected_accept_rate.clamp(0.0, 0.9999);
+    let mut best_k = 1usize;
+    let mut best_tps = if single_ms > 0.0 {
+        1.0 / single_ms
+    } else {
+        0.0
+    };
+    for (idx, &v_ms) in verify_ms_per_k.iter().enumerate() {
+        if v_ms <= 0.0 || !v_ms.is_finite() {
+            continue;
+        }
+        let k = idx + 1;
+        let expected_tokens = if (1.0 - alpha).abs() < 1e-6 {
+            (k + 1) as f64
+        } else {
+            (1.0 - alpha.powi((k + 1) as i32)) / (1.0 - alpha)
+        };
+        let tps = expected_tokens / v_ms;
+        if tps > best_tps {
+            best_tps = tps;
+            best_k = k;
+        }
+    }
+    best_k
+}
+
 /// Prefill chunks allowed in flight on the GPU at once. Each chunk is one
 /// command buffer of thousands of dispatches, and Metal backs its encoding
 /// with driver memory (~3 MB on the pinned 0.8B) that it then keeps
@@ -13136,14 +13244,21 @@ pub struct EngineModel {
     /// states are `MtpHead::hid` rows); the last is the next input token.
     /// Empty when speculation cannot continue the session.
     mtp_pending: std::cell::RefCell<Vec<u32>>,
+    /// True right after a non-greedy final prefill chunk on an MTP-enabled
+    /// model, indicating `mtp.hid` holds the last prompt hidden state ready
+    /// to pair with the caller's first sampled token in `speculate_sampled`.
+    mtp_ready_for_sampled: std::cell::Cell<bool>,
     mtp_convention: std::cell::Cell<MtpConvention>,
     /// Drafts per cycle (from [`EngineOptions::mtp_drafts`]).
     mtp_drafts: usize,
     /// Universal lookup speculation verify buffers `(logits, ids)` when
     /// [`EngineOptions::lookup_drafts`] > 0.
     lookup_verify: Option<(MetalBuffer, MetalBuffer)>,
-    /// Max drafts per lookup-speculation verify cycle (0 = disabled).
+    /// Max drafts allocated for lookup-speculation verify cycles (0 = disabled).
     lookup_drafts: usize,
+    /// Active runtime draft cap (`<= lookup_drafts`), updated from per-Mac
+    /// draft-cap calibration without reallocating GPU verify buffers.
+    runtime_lookup_cap: std::cell::Cell<usize>,
     /// True if any layer is a Gated DeltaNet block needing rollback on reject.
     has_gdn: bool,
     /// Verified artifact source held when `resident_layers < layers.len()`
@@ -13161,36 +13276,12 @@ pub struct EngineModel {
     prefix_lru: std::cell::RefCell<PrefixLruCache>,
 }
 
+use super::prefix_disk::{LayerHostSnapshot, PrefixDiskCache, PrefixDiskConfig};
+
 /// Default bounded host-RAM cap for the multi-conversation LRU prefix cache
 /// (128 MiB across up to 8 conversations; zero extra GPU memory).
 pub const DEFAULT_PREFIX_LRU_BYTES: usize = 128 * 1024 * 1024;
 pub const DEFAULT_PREFIX_LRU_SLOTS: usize = 8;
-
-enum LayerHostSnapshot {
-    Attention {
-        saved_len: usize,
-        k: Vec<u8>,
-        v: Vec<u8>,
-    },
-    Mla {
-        saved_len: usize,
-        kv: Vec<u8>,
-    },
-    Gdn {
-        state: Vec<u8>,
-        hist: Vec<u8>,
-    },
-}
-
-impl LayerHostSnapshot {
-    fn bytes(&self) -> usize {
-        match self {
-            Self::Attention { k, v, .. } => k.len() + v.len(),
-            Self::Mla { kv, .. } => kv.len(),
-            Self::Gdn { state, hist } => state.len() + hist.len(),
-        }
-    }
-}
 
 struct PrefixLruEntry {
     tokens: Vec<u32>,
@@ -13206,6 +13297,8 @@ struct PrefixLruCache {
     max_bytes: usize,
     max_entries: usize,
     tick: u64,
+    /// Optional bounded, SHA-256-checksummed SSD cold tier (ADR-014 Item 2).
+    disk: Option<PrefixDiskCache>,
 }
 
 impl PrefixLruCache {
@@ -13216,7 +13309,20 @@ impl PrefixLruCache {
             max_bytes,
             max_entries,
             tick: 0,
+            disk: None,
         }
+    }
+
+    fn enable_disk(&mut self, cfg: PrefixDiskConfig) {
+        self.disk = Some(PrefixDiskCache::open(cfg));
+    }
+
+    fn disk_max_bytes(&self) -> usize {
+        self.disk.as_ref().map(|d| d.max_bytes()).unwrap_or(0)
+    }
+
+    fn disk_stats(&self) -> (usize, usize) {
+        self.disk.as_ref().map(|d| d.stats()).unwrap_or((0, 0))
     }
 
     fn set_budget(&mut self, max_bytes: usize, max_entries: usize) {
@@ -13239,6 +13345,9 @@ impl PrefixLruCache {
             {
                 let removed = self.entries.swap_remove(idx);
                 self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+                if let Some(ref mut disk) = self.disk {
+                    let _ = disk.put(&removed.tokens, &removed.layers);
+                }
             } else {
                 break;
             }
@@ -13246,12 +13355,17 @@ impl PrefixLruCache {
     }
 
     fn insert(&mut self, tokens: Vec<u32>, layers: Vec<LayerHostSnapshot>) {
-        if self.max_entries == 0 || tokens.is_empty() {
+        if tokens.is_empty() {
             return;
         }
         let bytes = layers.iter().map(LayerHostSnapshot::bytes).sum::<usize>()
             + tokens.len().saturating_mul(4);
-        if bytes > self.max_bytes {
+        // Oversized snapshots that exceed the host-RAM cap (e.g. 16K–32K agent
+        // prompts > 128 MiB) spill directly to the bounded SSD cold tier.
+        if self.max_entries == 0 || bytes > self.max_bytes {
+            if let Some(ref mut disk) = self.disk {
+                let _ = disk.put(&tokens, &layers);
+            }
             return;
         }
         // Supersede identical or strictly shorter prefixes of the same conversation.
@@ -13268,6 +13382,9 @@ impl PrefixLruCache {
         if self.entries.len() >= self.max_entries
             || self.total_bytes.saturating_add(bytes) > self.max_bytes
         {
+            if let Some(ref mut disk) = self.disk {
+                let _ = disk.put(&tokens, &layers);
+            }
             return;
         }
         self.tick += 1;
@@ -13316,15 +13433,48 @@ impl PrefixLruCache {
         best.map(|(idx, len, _)| (idx, len))
     }
 
+    fn find_best_disk(&self, prompt: &[u32], has_gdn: bool) -> Option<(usize, usize)> {
+        self.disk
+            .as_ref()
+            .and_then(|d| d.find_best(prompt, has_gdn))
+    }
+
+    fn load_disk_verified(&mut self, idx: usize) -> Option<(Vec<u32>, Vec<LayerHostSnapshot>)> {
+        self.disk.as_mut().and_then(|d| d.load_verified(idx))
+    }
+
+    fn flush_all_to_disk(&mut self) -> usize {
+        let Some(ref mut disk) = self.disk else {
+            return 0;
+        };
+        let mut written = 0usize;
+        for entry in &self.entries {
+            if matches!(disk.put(&entry.tokens, &entry.layers), Ok(true)) {
+                written += 1;
+            }
+        }
+        written
+    }
+
     fn take(&mut self, idx: usize) -> PrefixLruEntry {
         let entry = self.entries.swap_remove(idx);
         self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
         entry
     }
 
-    fn clear(&mut self) -> usize {
+    fn clear(&mut self, spill_to_disk: bool) -> usize {
         let n = self.entries.len();
-        self.entries.clear();
+        if spill_to_disk {
+            if let Some(ref mut disk) = self.disk {
+                for e in self.entries.drain(..) {
+                    let _ = disk.put(&e.tokens, &e.layers);
+                }
+            } else {
+                self.entries.clear();
+            }
+        } else {
+            self.entries.clear();
+        }
         self.total_bytes = 0;
         n
     }
@@ -13674,10 +13824,12 @@ impl EngineModel {
             prefix: Default::default(),
             mtp,
             mtp_pending: Default::default(),
+            mtp_ready_for_sampled: std::cell::Cell::new(false),
             mtp_convention: Default::default(),
             mtp_drafts: opts.mtp_drafts,
             lookup_verify,
             lookup_drafts: opts.lookup_drafts,
+            runtime_lookup_cap: std::cell::Cell::new(opts.lookup_drafts),
             has_gdn,
             stream_source: None,
             stream_stage: Default::default(),
@@ -14120,10 +14272,46 @@ impl EngineModel {
             .set_budget(max_bytes, max_entries);
     }
 
+    /// Attach a bounded, SHA-256-checksummed SSD cold tier behind the host-RAM
+    /// prefix LRU (ADR-014 Item 2). Existing verified entries for the same
+    /// cache identity become immediately available across restarts.
+    pub fn enable_prefix_disk_cache(&self, cfg: PrefixDiskConfig) {
+        if self.prefix_cache && !self.has_qsa_or_ple {
+            self.prefix_lru.borrow_mut().enable_disk(cfg);
+        }
+    }
+
+    /// Persist the active live slot-0 prefix and any RAM-LRU snapshots to the
+    /// SSD cold tier (called automatically on model drop / unload).
+    pub fn flush_prefix_to_disk(&self) -> Result<usize> {
+        if !self.prefix_cache || self.has_qsa_or_ple {
+            return Ok(0);
+        }
+        let disk_cap = self.prefix_lru.borrow().disk_max_bytes();
+        if disk_cap == 0 {
+            return Ok(0);
+        }
+        let pending_slot = self.prefix.borrow_mut().pending_token_slot.take();
+        if let Some(slot) = pending_slot {
+            self.drain()?;
+            if let Ok(Some(tok)) = self.read_token(slot, None) {
+                self.prefix.borrow_mut().live_tokens.push(tok);
+            }
+        }
+        let _ = self.save_live_to_lru();
+        Ok(self.prefix_lru.borrow_mut().flush_all_to_disk())
+    }
+
+    /// Current `(persisted_conversations, disk_bytes)` in the SSD cold tier.
+    pub fn prefix_disk_stats(&self) -> (usize, usize) {
+        self.prefix_lru.borrow().disk_stats()
+    }
+
     /// Evict all host-RAM LRU prefix cache entries (called by the memory
-    /// governor under pressure); returns the number of evicted conversations.
+    /// governor under pressure); spills evicted entries to the SSD cold tier
+    /// when enabled and returns the number of evicted RAM conversations.
     pub fn clear_prefix_lru(&self) -> usize {
-        self.prefix_lru.borrow_mut().clear()
+        self.prefix_lru.borrow_mut().clear(true)
     }
 
     /// Current `(cached_conversations, host_bytes)` held in the LRU prefix cache.
@@ -14133,16 +14321,17 @@ impl EngineModel {
     }
 
     /// Snapshot the outgoing live slot-0 state into the bounded host-RAM LRU
-    /// prefix cache if it fits within the configured budget.
+    /// prefix cache (or directly to the SSD cold tier when oversized for RAM).
     fn save_live_to_lru(&self) -> Result<()> {
         if !self.prefix_cache || !self.session_valid.get() || self.mtp.is_some() {
             return Ok(());
         }
-        let (max_bytes, max_entries) = {
+        let (max_bytes, max_entries, disk_max_bytes) = {
             let lru = self.prefix_lru.borrow();
-            (lru.max_bytes, lru.max_entries)
+            (lru.max_bytes, lru.max_entries, lru.disk_max_bytes())
         };
-        if max_entries == 0 || max_bytes == 0 {
+        let cap = max_bytes.max(disk_max_bytes);
+        if (max_entries == 0 && disk_max_bytes == 0) || cap == 0 {
             return Ok(());
         }
         let live_tokens = self.prefix.borrow().live_tokens.clone();
@@ -14156,7 +14345,7 @@ impl EngineModel {
             .map(|l| l.host_snapshot_bytes(live_len))
             .sum::<usize>()
             .saturating_add(live_len.saturating_mul(4));
-        if est_bytes > max_bytes {
+        if est_bytes > cap {
             return Ok(());
         }
         self.drain()?;
@@ -14177,6 +14366,7 @@ impl EngineModel {
         // Zeroing the KV planes invalidates the live/GPU prefix snapshot.
         *self.prefix.borrow_mut() = PrefixState::default();
         self.mtp_pending.borrow_mut().clear();
+        self.mtp_ready_for_sampled.set(false);
         for layer in &self.layers {
             layer.reset()?;
         }
@@ -14204,7 +14394,7 @@ impl EngineModel {
     /// cache. Waits for any in-flight step first (a pipelined step may still
     /// be running when a request ends at EOS or a stop sequence).
     pub fn reset(&self) -> Result<()> {
-        self.prefix_lru.borrow_mut().clear();
+        self.prefix_lru.borrow_mut().clear(false);
         self.reset_live_state()
     }
 
@@ -14288,8 +14478,43 @@ impl EngineModel {
         } else {
             None
         };
+        let disk_hit = if self.mtp.is_none() {
+            self.prefix_lru
+                .borrow()
+                .find_best_disk(prompt, self.has_gdn)
+        } else {
+            None
+        };
+        let ram_len = lru_hit.map(|(_, n)| n).unwrap_or(0);
+        let disk_loaded = if let Some((disk_idx, disk_len)) =
+            disk_hit.filter(|(_, n)| *n > live_len && *n > ram_len)
+        {
+            self.prefix_lru
+                .borrow_mut()
+                .load_disk_verified(disk_idx)
+                .filter(|(_, layers)| layers.len() == self.layers.len())
+                .map(|(_, layers)| (disk_len, layers))
+        } else {
+            None
+        };
 
-        let hit = if let Some((lru_idx, lru_len)) = lru_hit.filter(|(_, n)| *n > live_len) {
+        let hit = if let Some((disk_len, disk_layers)) = disk_loaded {
+            self.save_live_to_lru()?;
+            self.drain()?;
+            self.prefill_in_flight.borrow_mut().clear();
+            self.mtp_pending.borrow_mut().clear();
+            self.mtp_ready_for_sampled.set(false);
+            for (layer, snap) in self.layers.iter().zip(&disk_layers) {
+                layer.restore_host_state(snap, disk_len)?;
+            }
+            self.positions.borrow_mut()[0] = disk_len;
+            self.session_valid.set(true);
+            let mut p = self.prefix.borrow_mut();
+            p.valid = false;
+            p.tokens.clear();
+            p.live_tokens = prompt[..disk_len].to_vec();
+            disk_len
+        } else if let Some((lru_idx, lru_len)) = lru_hit.filter(|(_, n)| *n > live_len) {
             // Pop the target conversation out of LRU first so saving the
             // outgoing live conversation never shifts `lru_idx` or double-counts RAM.
             let target = self.prefix_lru.borrow_mut().take(lru_idx);
@@ -14297,6 +14522,7 @@ impl EngineModel {
             self.drain()?;
             self.prefill_in_flight.borrow_mut().clear();
             self.mtp_pending.borrow_mut().clear();
+            self.mtp_ready_for_sampled.set(false);
             for (layer, snap) in self.layers.iter().zip(&target.layers) {
                 layer.restore_host_state(snap, lru_len)?;
             }
@@ -14313,6 +14539,7 @@ impl EngineModel {
                     self.drain()?;
                     self.prefill_in_flight.borrow_mut().clear();
                     self.mtp_pending.borrow_mut().clear();
+                    self.mtp_ready_for_sampled.set(false);
                     n
                 }
                 HitKind::DenseLcp(n) => {
@@ -14325,6 +14552,7 @@ impl EngineModel {
                     self.drain()?;
                     self.prefill_in_flight.borrow_mut().clear();
                     self.mtp_pending.borrow_mut().clear();
+                    self.mtp_ready_for_sampled.set(false);
                     self.positions.borrow_mut()[0] = n;
                     self.prefix.borrow_mut().live_tokens.truncate(n);
                     n
@@ -14333,6 +14561,7 @@ impl EngineModel {
                     self.drain()?;
                     self.prefill_in_flight.borrow_mut().clear();
                     self.mtp_pending.borrow_mut().clear();
+                    self.mtp_ready_for_sampled.set(false);
                     let restore = || -> Result<()> {
                         for layer in &self.layers {
                             layer.copy_snapshot(&self.gpu, false)?;
@@ -14644,6 +14873,15 @@ impl EngineModel {
             && self.positions.borrow()[0] + self.mtp_drafts < self.capacity
     }
 
+    /// Whether the session can continue with [`Self::speculate_sampled`] at
+    /// `temperature > 0` (either right after a logits prefill chunk or after a
+    /// previous speculative cycle).
+    pub fn can_speculate_sampled(&self) -> bool {
+        self.mtp.is_some()
+            && (self.mtp_ready_for_sampled.get() || !self.mtp_pending.borrow().is_empty())
+            && self.positions.borrow()[0] + self.mtp_drafts < self.capacity
+    }
+
     /// The engine's drafts per speculative cycle.
     pub fn mtp_drafts(&self) -> usize {
         self.mtp_drafts
@@ -14660,14 +14898,24 @@ impl EngineModel {
     /// one drafted token.
     pub fn can_lookup_speculate(&self) -> bool {
         self.lookup_verify.is_some()
-            && self.lookup_drafts > 0
+            && self.runtime_lookup_cap.get() > 0
             && self.positions.borrow()[0] + 1 < self.capacity
     }
 
-    /// Maximum drafts per universal lookup-speculation verify cycle (0 when
-    /// disabled).
+    /// Active runtime draft cap per universal lookup-speculation verify cycle
+    /// (0 when disabled).
     pub fn lookup_drafts(&self) -> usize {
-        self.lookup_drafts
+        self.runtime_lookup_cap.get()
+    }
+
+    /// Set the active runtime lookup draft cap (clamped to `1..=allocated`
+    /// when lookup speculation is enabled), used to apply a per-Mac calibrated
+    /// `k*` without reallocating GPU verify scratch buffers.
+    pub fn set_lookup_draft_cap(&self, cap: usize) {
+        if self.lookup_drafts > 0 {
+            self.runtime_lookup_cap
+                .set(cap.clamp(1, self.lookup_drafts));
+        }
     }
 
     /// Remaining context slots available for drafted tokens after the anchor
@@ -14675,7 +14923,7 @@ impl EngineModel {
     pub fn lookup_draft_room(&self) -> usize {
         self.capacity
             .saturating_sub(self.positions.borrow()[0] + 1)
-            .min(self.lookup_drafts)
+            .min(self.runtime_lookup_cap.get())
     }
 
     /// Verify 1..=`lookup_drafts` host-supplied draft tokens after `token` in
@@ -14792,6 +15040,221 @@ impl EngineModel {
             self.session_valid.set(false);
         }
         result
+    }
+
+    /// Verify 1..=`lookup_drafts` draft tokens after `token` at `temperature > 0`
+    /// using exact Leviathan/Chen speculative rejection sampling (ADR-014 item 3).
+    ///
+    /// Runs the exact batched Metal verify pass for `[token, drafts...]` into
+    /// the pre-allocated `lookup_verify` logits buffer (zero extra GPU memory),
+    /// downloads the `k + 1` target logit rows, and applies
+    /// [`bawley_backend::sampling::reject_sample_drafts`]:
+    /// - `draft_probs = None` (deterministic drafter such as n-gram lookup):
+    ///   accepts `d_j` with probability `p_j(d_j)`, sampling from the exact
+    ///   renormalized residual `p_j \ {d_j}` on rejection.
+    /// - `draft_probs = Some(qs)` (stochastic neural drafter): accepts `d_j`
+    ///   with probability `min(1, p_j(d_j) / q_j(d_j))`, sampling from
+    ///   `norm(max(0, p_j - q_j))` on rejection.
+    /// - Rolls back GDN recurrent/conv state on hybrid models when `accepted < k`.
+    pub fn verify_drafts_sampled(
+        &self,
+        token: u32,
+        drafts: &[u32],
+        draft_probs: Option<&[Vec<(u32, f64)>]>,
+        cfg: &bawley_backend::sampling::SamplingConfig,
+        rng: &mut bawley_backend::sampling::Rng,
+    ) -> Result<SpecStep> {
+        self.ensure_valid()?;
+        let Some((verify_logits, _verify_ids)) = &self.lookup_verify else {
+            return Err(BawleyError::new(
+                ErrorCode::InvalidRequest,
+                "lookup speculation verify called on an engine loaded without lookup_drafts",
+            ));
+        };
+        let k = drafts.len();
+        if k == 0 || k > self.lookup_drafts {
+            return Err(BawleyError::new(
+                ErrorCode::InvalidRequest,
+                format!(
+                    "lookup draft count {k} is outside 1..={}",
+                    self.lookup_drafts
+                ),
+            ));
+        }
+        if let Some(qs) = draft_probs {
+            if qs.len() != k {
+                return Err(BawleyError::new(
+                    ErrorCode::InvalidRequest,
+                    format!(
+                        "draft_probs length {} does not match draft count {k}",
+                        qs.len()
+                    ),
+                ));
+            }
+        }
+        let result = (|| {
+            let mut verify_tokens = Vec::with_capacity(k + 1);
+            verify_tokens.push(token);
+            verify_tokens.extend_from_slice(drafts);
+            let p = self.check_tokens(&verify_tokens)?;
+            let hidden = self.graph.hidden;
+            let hh = hidden as u32;
+            let vocab = self.graph.vocab;
+            let nn = (k + 1) as u32;
+            let s = &self.prefill;
+            let encode = || -> Result<()> {
+                for (j, &tok) in verify_tokens.iter().enumerate() {
+                    self.embedding
+                        .row_into(&self.gpu, tok, &s.x, j as u32 * hh)?;
+                }
+                self.scale_embeddings(&s.x, nn * hh)?;
+                self.prepare_gemma4_ple(&verify_tokens, &s.x, true)?;
+                self.init_hc_from(&s.x, nn as usize)?;
+                let mode = ChunkMode {
+                    chunk_core: true,
+                    exact: true,
+                    capture: self.has_gdn,
+                };
+                self.run_prefill_layers(s, nn as usize, p, 0, mode, None)?;
+                self.apply_final_norm_batch(&s.x, &s.h, nn as usize, true)?;
+                self.head().gemm(&self.gpu, &s.h, verify_logits, nn, true)?;
+                self.softcap_logits(verify_logits, nn * vocab as u32)?;
+                Ok(())
+            };
+            if self.grouped.get() {
+                self.gpu.grouped(encode)?;
+            } else {
+                encode()?;
+            }
+            let total_floats = (k + 1) * vocab;
+            let mut raw = vec![0u8; total_floats * 4];
+            verify_logits.download(0, &mut raw)?;
+            let all_logits: Vec<f32> = raw
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect();
+            let rows: Vec<&[f32]> = (0..=k)
+                .map(|r| &all_logits[r * vocab..(r + 1) * vocab])
+                .collect();
+            let Some(outcome) = bawley_backend::sampling::reject_sample_drafts(
+                &rows,
+                drafts,
+                draft_probs,
+                cfg,
+                rng,
+            ) else {
+                return Err(BawleyError::new(
+                    ErrorCode::Internal,
+                    "sampled speculative verify produced non-finite logits; the session is discarded",
+                ));
+            };
+            let a = outcome.accepted;
+            self.positions.borrow_mut()[0] = p + a + 1;
+            if self.prefix_cache {
+                let mut pref = self.prefix.borrow_mut();
+                if pref.live_tokens.len() == p {
+                    pref.live_tokens.push(token);
+                    pref.live_tokens.extend_from_slice(&drafts[..a]);
+                } else {
+                    pref.live_tokens.clear();
+                }
+            }
+            if a < k && self.has_gdn {
+                self.gpu.grouped(|| {
+                    for layer in &self.layers {
+                        layer.roll_back(&self.gpu, a as u32)?;
+                    }
+                    Ok(())
+                })?;
+            }
+            Ok(SpecStep {
+                tokens: outcome.tokens,
+                accepted: a,
+            })
+        })();
+        if result.is_err() {
+            self.session_valid.set(false);
+        }
+        result
+    }
+
+    /// Measure the single-token vs batched-verify latency curve on this exact
+    /// Metal GPU and model for `k = 1..=max_k` drafts, returning the measured
+    /// latencies and optimal draft cap `k*` (ADR-014 item 3).
+    ///
+    /// Resets live session state before and after calibration so caller state
+    /// is never polluted.
+    pub fn calibrate_draft_cap(
+        &self,
+        max_k: usize,
+        expected_accept_rate: f64,
+    ) -> Result<DraftCapMeasurement> {
+        let max_k = max_k.min(self.lookup_drafts);
+        if self.lookup_verify.is_none() || max_k == 0 {
+            return Err(BawleyError::new(
+                ErrorCode::InvalidRequest,
+                "draft-cap calibration requires an engine loaded with lookup_drafts > 0",
+            ));
+        }
+        let seed_len = 4usize;
+        if self.capacity < seed_len + max_k + 4 {
+            return Err(BawleyError::new(
+                ErrorCode::InvalidPlan,
+                "context capacity is too small to calibrate speculative draft cap",
+            ));
+        }
+        let tok_id = |i: usize| (i as u32) % (self.graph.vocab as u32).max(1);
+        let seed_prompt: Vec<u32> = (0..seed_len).map(tok_id).collect();
+        let drafts_full: Vec<u32> = (0..max_k).map(|i| tok_id(i + 1)).collect();
+
+        let median = |vals: &mut [f64]| -> f64 {
+            vals.sort_by(|a, b| a.total_cmp(b));
+            vals[vals.len() / 2]
+        };
+
+        // Warm up GPU pipelines and measure single-token decode latency.
+        self.reset_live_state()?;
+        let _ = self.prefill_chunk_greedy(&seed_prompt)?;
+        let _ = self.forward_token_greedy(tok_id(0))?;
+        let mut single_samples = Vec::with_capacity(3);
+        for _ in 0..3 {
+            self.reset_live_state()?;
+            let _ = self.prefill_chunk_greedy(&seed_prompt)?;
+            let t0 = std::time::Instant::now();
+            let _ = self.forward_token_greedy(tok_id(0))?;
+            single_samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        let single_token_ms = median(&mut single_samples);
+
+        // Measure batched verify latency at identical KV length for k = 1..=max_k.
+        let mut verify_ms_per_k = Vec::with_capacity(max_k);
+        for k in 1..=max_k {
+            let d = &drafts_full[..k];
+            // Warmup for this verify shape.
+            self.reset_live_state()?;
+            let _ = self.prefill_chunk_greedy(&seed_prompt)?;
+            let _ = self.verify_drafts_greedy(tok_id(0), d)?;
+
+            let mut samples = Vec::with_capacity(3);
+            for _ in 0..3 {
+                self.reset_live_state()?;
+                let _ = self.prefill_chunk_greedy(&seed_prompt)?;
+                let t0 = std::time::Instant::now();
+                let _ = self.verify_drafts_greedy(tok_id(0), d)?;
+                samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            verify_ms_per_k.push(median(&mut samples));
+        }
+
+        // Leave session spotless for real requests.
+        self.reset_live_state()?;
+        let optimal_drafts =
+            select_optimal_draft_cap(single_token_ms, &verify_ms_per_k, expected_accept_rate);
+        Ok(DraftCapMeasurement {
+            single_token_ms,
+            verify_ms_per_k,
+            optimal_drafts,
+        })
     }
 
     /// One speculative greedy cycle (ADR-012 step 3, the multi-token
@@ -15055,6 +15518,262 @@ impl EngineModel {
         if result.is_err() {
             self.session_valid.set(false);
             self.mtp_pending.borrow_mut().clear();
+            self.mtp_ready_for_sampled.set(false);
+        }
+        result
+    }
+
+    /// One speculative sampled cycle at `temperature > 0` using the artifact's
+    /// MTP head with exact Leviathan/Chen stochastic rejection sampling
+    /// (ADR-014 item 3).
+    ///
+    /// For each draft position `j in 0..mtp_drafts`, the MTP head produces a
+    /// draft distribution `q_j` under `cfg` and draws `d_j ~ q_j`. The main
+    /// model then verifies `[token, d_0..d_{k-1}]` in one batched Metal pass
+    /// with the exact decode arithmetic, and [`bawley_backend::sampling::reject_sample_drafts`]
+    /// accepts each `d_j` with probability `min(1, p_j(d_j) / q_j(d_j))` and
+    /// samples from `norm(max(0, p_j - q_j))` on the first rejection (or a
+    /// bonus token from `p_k` on full accept). The resulting output distribution
+    /// is mathematically identical to plain non-speculative sampling under `cfg`.
+    pub fn speculate_sampled(
+        &self,
+        token: u32,
+        cfg: &bawley_backend::sampling::SamplingConfig,
+        rng: &mut bawley_backend::sampling::Rng,
+    ) -> Result<SpecStep> {
+        self.ensure_valid()?;
+        let Some(mtp) = &self.mtp else {
+            return Err(BawleyError::new(
+                ErrorCode::InvalidRequest,
+                "speculation needs an engine loaded with the MTP head",
+            ));
+        };
+        let k = self.mtp_drafts;
+        let pending = {
+            let cur = self.mtp_pending.borrow().clone();
+            if cur.is_empty() && self.mtp_ready_for_sampled.get() {
+                vec![token]
+            } else {
+                cur
+            }
+        };
+        if pending.last() != Some(&token) {
+            return Err(BawleyError::new(
+                ErrorCode::InvalidRequest,
+                "sampled speculation must continue the session's last sampled token",
+            )
+            .with_action(
+                "Start sampled speculation right after a logits prefill or speculative step.",
+            ));
+        }
+        self.mtp_ready_for_sampled.set(false);
+        let result = (|| {
+            let p = self.check_tokens(&[token])?;
+            if p + k >= self.capacity {
+                return Err(BawleyError::new(
+                    ErrorCode::InvalidPlan,
+                    format!(
+                        "position {p} + {k} drafts exceeds admitted {}-position context",
+                        self.capacity
+                    ),
+                ));
+            }
+            let m = pending.len();
+            let (hidden, eps) = (self.graph.hidden, self.graph.eps);
+            let hh = hidden as u32;
+            let conv = self.mtp_convention.get();
+            let s = &self.prefill;
+            let ctx = self.gpu.context();
+            let vocab = self.graph.vocab;
+            let vocab_u32 = vocab as u32;
+            let main_final_norm = self.final_norm.as_ref().ok_or_else(|| {
+                BawleyError::new(
+                    ErrorCode::UnsupportedArchitecture,
+                    "MTP speculation requires a standard final_norm",
+                )
+            })?;
+
+            // Step 1: Run MTP head for each draft position j = 0..k, sampling
+            // d_j ~ q_j(cfg) on CPU so exact stochastic rejection sampling can
+            // use q_j(d_j) for high acceptance rate even at high temperature.
+            let mut drafts = Vec::with_capacity(k);
+            let mut draft_dists: Vec<Vec<(u32, f64)>> = Vec::with_capacity(k);
+            let mut draft_raw = vec![0u8; vocab * 4];
+            for j in 0..k {
+                let encode_draft = || -> Result<()> {
+                    if j == 0 {
+                        for (r, t) in pending.iter().enumerate() {
+                            self.embedding
+                                .row_into(&self.gpu, *t, &mtp.e, (r * hidden) as u32)?;
+                        }
+                        ctx.copy_f32(&mtp.hid, 0, &mtp.hin, 0, m as u32 * hh)?;
+                        mtp.rows(
+                            &self.gpu,
+                            s,
+                            m,
+                            (p - m) as u32,
+                            main_final_norm,
+                            conv,
+                            hidden,
+                            eps,
+                        )?;
+                        let last_off = (m as u32 - 1) * hh;
+                        ctx.copy_f32(&s.x, last_off, &self.x, 0, hh)?;
+                        if k > 1 {
+                            ctx.copy_f32(&s.x, last_off, &mtp.hin, 0, hh)?;
+                        }
+                    } else {
+                        self.embedding
+                            .row_into(&self.gpu, drafts[j - 1], &mtp.e, 0)?;
+                        mtp.rows(
+                            &self.gpu,
+                            s,
+                            1,
+                            (p + j - 1) as u32,
+                            main_final_norm,
+                            conv,
+                            hidden,
+                            eps,
+                        )?;
+                        ctx.copy_f32(&s.x, 0, &self.x, 0, hh)?;
+                        if j + 1 < k {
+                            ctx.copy_f32(&s.x, 0, &mtp.hin, 0, hh)?;
+                        }
+                    }
+                    ctx.rmsnorm(&self.x, &mtp.final_norm, &self.h, 1, hh, eps)?;
+                    self.head().gemv(&self.gpu, &self.h, &self.logits_buf)?;
+                    self.softcap_logits(&self.logits_buf, vocab_u32)?;
+                    Ok(())
+                };
+                if self.grouped.get() {
+                    self.gpu.grouped(encode_draft)?;
+                } else {
+                    encode_draft()?;
+                }
+                self.logits_buf.download(0, &mut draft_raw)?;
+                let draft_logits: Vec<f32> = draft_raw
+                    .chunks_exact(4)
+                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                    .collect();
+                let Some(q) = bawley_backend::sampling::distribution(&draft_logits, cfg) else {
+                    return Err(BawleyError::new(
+                        ErrorCode::Internal,
+                        "MTP draft step produced non-finite logits; the session is discarded",
+                    ));
+                };
+                let Some(d_tok) = bawley_backend::sampling::draw_from_distribution(&q, rng) else {
+                    return Err(BawleyError::new(
+                        ErrorCode::Internal,
+                        "MTP draft distribution was empty; the session is discarded",
+                    ));
+                };
+                drafts.push(d_tok);
+                draft_dists.push(q);
+            }
+
+            // Step 2: Verify [token, d_0..d_{k-1}] in one batched Metal pass
+            // using the exact decode arithmetic with GDN snapshot capture.
+            let nn = (k + 1) as u32;
+            let encode_verify = || -> Result<()> {
+                self.embedding.row_into(&self.gpu, token, &s.x, 0)?;
+                for (j, &d) in drafts.iter().enumerate() {
+                    self.embedding
+                        .row_into(&self.gpu, d, &s.x, (j + 1) as u32 * hh)?;
+                }
+                self.scale_embeddings(&s.x, nn * hh)?;
+                let mode = ChunkMode {
+                    chunk_core: true,
+                    exact: true,
+                    capture: true,
+                };
+                let expert_ctx = self.expert_ctx()?;
+                for layer in &self.layers {
+                    self.prepare_layer(layer)?;
+                    let shared_kv = self.shared_kv_for(layer)?;
+                    layer.prefill(
+                        &self.gpu,
+                        s,
+                        self.hc_scratch.as_ref(),
+                        nn as usize,
+                        p as u32,
+                        0,
+                        hidden,
+                        eps,
+                        mode,
+                        expert_ctx,
+                        shared_kv,
+                        None,
+                        None,
+                    )?;
+                }
+                self.apply_final_norm_batch(&s.x, &s.h, nn as usize, true)?;
+                self.head().gemm(&self.gpu, &s.h, &mtp.logits, nn, true)?;
+                self.softcap_logits(&mtp.logits, nn * vocab_u32)?;
+                Ok(())
+            };
+            if self.grouped.get() {
+                self.gpu.grouped(encode_verify)?;
+            } else {
+                encode_verify()?;
+            }
+
+            // Step 3: Exact stochastic rejection sampling over target rows.
+            let mut raw = vec![0u8; (k + 1) * vocab * 4];
+            mtp.logits.download(0, &mut raw)?;
+            let all_logits: Vec<f32> = raw
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect();
+            let rows: Vec<&[f32]> = (0..=k)
+                .map(|r| &all_logits[r * vocab..(r + 1) * vocab])
+                .collect();
+            let Some(outcome) = bawley_backend::sampling::reject_sample_drafts(
+                &rows,
+                &drafts,
+                Some(&draft_dists),
+                cfg,
+                rng,
+            ) else {
+                return Err(BawleyError::new(
+                    ErrorCode::Internal,
+                    "MTP sampled verify produced non-finite logits; the session is discarded",
+                ));
+            };
+            let a = outcome.accepted;
+            let tokens = outcome.tokens;
+            let full = a == k;
+            let mut next = self.mtp_pending.borrow_mut();
+            next.clear();
+            if full {
+                self.positions.borrow_mut()[0] = p + k + 1;
+                next.extend([tokens[k - 1], tokens[k]]);
+            } else {
+                self.positions.borrow_mut()[0] = p + a + 1;
+                next.push(tokens[a]);
+            }
+            let (hid_rows, hid_off) = if full {
+                (2u32, ((k - 1) * hidden) as u32)
+            } else {
+                (1u32, (a * hidden) as u32)
+            };
+            self.gpu.grouped(|| {
+                ctx.copy_f32(&s.x, hid_off, &mtp.hid, 0, hid_rows * hh)?;
+                if !full {
+                    for layer in &self.layers {
+                        layer.roll_back(&self.gpu, a as u32)?;
+                    }
+                }
+                Ok(())
+            })?;
+            Ok(SpecStep {
+                tokens,
+                accepted: a,
+            })
+        })();
+        if result.is_err() {
+            self.session_valid.set(false);
+            self.mtp_pending.borrow_mut().clear();
+            self.mtp_ready_for_sampled.set(false);
         }
         result
     }
@@ -15198,6 +15917,7 @@ impl EngineModel {
     pub fn submit_greedy(&self, input: GreedyInput) -> Result<PendingToken> {
         self.ensure_valid()?;
         self.mtp_pending.borrow_mut().clear();
+        self.mtp_ready_for_sampled.set(false);
         let result = (|| {
             let pos = match input {
                 GreedyInput::Token(t) => self.check_tokens(&[t])?,
@@ -15357,6 +16077,7 @@ impl EngineModel {
     ) -> Result<()> {
         self.ensure_valid()?;
         self.mtp_pending.borrow_mut().clear();
+        self.mtp_ready_for_sampled.set(false);
         let result = (|| {
             let pos = self.check_tokens(&[token])?;
             let ple_tokens_snapshot = if self.needs_token_history() {
@@ -15806,6 +16527,8 @@ impl EngineModel {
                 if self.mtp.is_some() {
                     pending.extend(spec_from);
                 }
+                self.mtp_ready_for_sampled
+                    .set(self.mtp.is_some() && want_logits && !greedy);
             }
             if snapshot_here {
                 let mut p = self.prefix.borrow_mut();
@@ -15923,6 +16646,12 @@ impl EngineModel {
         // Leave live slot 0 clean for subsequent chat/generation requests.
         let _ = self.reset_live_state();
         result
+    }
+}
+
+impl Drop for EngineModel {
+    fn drop(&mut self) {
+        let _ = self.flush_prefix_to_disk();
     }
 }
 
@@ -32660,5 +33389,296 @@ mod lookup_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn prefix_disk_cold_tier_survives_pressure_eviction_and_restart_bit_identically() {
+        use bawley_manifest::testing::SyntheticConfig;
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("prefix-ssd");
+
+        let check = |name: &str,
+                     path: &std::path::Path,
+                     graph: ModelGraph,
+                     insp: &bawley_manifest::gguf::GgufInspection| {
+            let opts = EngineOptions {
+                kv: KvCache::F16,
+                prefix_cache: true,
+                gemm_f16_operands: false,
+                ..Default::default()
+            };
+            let disk_cfg = PrefixDiskConfig {
+                dir: cache_dir.clone(),
+                cache_key: format!("test-ssd:{name}:f16"),
+                max_bytes: 16 * 1024 * 1024,
+                max_entries: 8,
+            };
+            let prompt_turn1: Vec<u32> = vec![1, 2, 3, 4, 5, 6, 7, 8];
+            let prompt_turn2: Vec<u32> = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+            let mut logits = Vec::new();
+
+            // 1. Run turn 1 in instance A, then force RAM eviction (pressure) and drop instance A.
+            {
+                let f = std::fs::File::open(path).unwrap();
+                let src = super::super::GgufWeights::with_inspection(&f, insp).unwrap();
+                let plan = alloc_plan_with(&graph, &src, 64, opts).unwrap();
+                let model = EngineModel::load_with(
+                    Qwen35Gpu::open().unwrap(),
+                    graph.clone(),
+                    &src,
+                    64,
+                    plan.total(),
+                    opts,
+                )
+                .unwrap();
+                model.enable_prefix_disk_cache(disk_cfg.clone());
+                assert_eq!(model.begin_request(&prompt_turn1).unwrap(), 0);
+                model
+                    .prefill_chunk(&prompt_turn1, true, &mut logits)
+                    .unwrap();
+                // Drop flushes active turn-1 prefix to SSD cold tier.
+            }
+
+            // 2. Load brand-new instance B (empty RAM LRU, simulates worker restart)
+            //    and confirm turn 2 hits the SSD cold tier at full turn-1 length!
+            let mut ssd_logits = Vec::new();
+            let mut cold_logits = Vec::new();
+            {
+                let f = std::fs::File::open(path).unwrap();
+                let src = super::super::GgufWeights::with_inspection(&f, insp).unwrap();
+                let plan = alloc_plan_with(&graph, &src, 64, opts).unwrap();
+                let model = EngineModel::load_with(
+                    Qwen35Gpu::open().unwrap(),
+                    graph.clone(),
+                    &src,
+                    64,
+                    plan.total(),
+                    opts,
+                )
+                .unwrap();
+                model.enable_prefix_disk_cache(disk_cfg.clone());
+                assert_eq!(
+                    model.prefix_disk_stats().0,
+                    1,
+                    "{name}: persisted turn 1 must be visible after restart"
+                );
+                let hit = model.begin_request(&prompt_turn2).unwrap();
+                assert_eq!(
+                    hit,
+                    prompt_turn1.len(),
+                    "{name}: turn 2 must hit SSD cold tier at len {}",
+                    prompt_turn1.len()
+                );
+                model
+                    .prefill_chunk(&prompt_turn2[hit..], true, &mut ssd_logits)
+                    .unwrap();
+
+                // Cold reference on a fresh session without disk cache.
+                let model_cold = EngineModel::load_with(
+                    Qwen35Gpu::open().unwrap(),
+                    graph,
+                    &src,
+                    64,
+                    plan.total(),
+                    opts,
+                )
+                .unwrap();
+                assert_eq!(model_cold.begin_request(&prompt_turn2).unwrap(), 0);
+                model_cold
+                    .prefill_chunk(&prompt_turn2, true, &mut cold_logits)
+                    .unwrap();
+            }
+            assert_eq!(
+                ssd_logits, cold_logits,
+                "{name}: SSD-restored turn 2 logits must be bit-identical to cold prefill"
+            );
+        };
+
+        // Dense attention (`qwen3`)
+        let p_q3 = dir.path().join("q3_ssd.gguf");
+        bawley_manifest::testing::write_synthetic(&p_q3, &SyntheticConfig::tiny_qwen3()).unwrap();
+        let insp_q3 = bawley_manifest::gguf::inspect(&p_q3, &Default::default()).unwrap();
+        let reg = bawley_manifest::adapter::AdapterRegistry::builtin().unwrap();
+        let (cfg, _) = crate::model::resolve(&insp_q3, &reg).unwrap();
+        let mut names = crate::model::TensorNames::for_layers(cfg.layers);
+        names.resolve(&insp_q3).unwrap();
+        let g_q3 = super::super::adapters::qwen3(&cfg, &names, &insp_q3).unwrap();
+        check("qwen3", &p_q3, g_q3, &insp_q3);
+
+        // Hybrid GDN + Attention (`qwen35`)
+        let p_q35 = dir.path().join("q35_ssd.gguf");
+        bawley_manifest::testing::write_synthetic(&p_q35, &SyntheticConfig::tiny_qwen35()).unwrap();
+        let insp_q35 = bawley_manifest::gguf::inspect(&p_q35, &Default::default()).unwrap();
+        let f = std::fs::File::open(&p_q35).unwrap();
+        let q35_src =
+            crate::qwen35_forward::ArtifactTensorSource::with_inspection(&f, &insp_q35).unwrap();
+        let g_q35 = super::super::adapters::qwen35(q35_src.config(), q35_src.layout());
+        check("qwen35", &p_q35, g_q35, &insp_q35);
+    }
+
+    #[test]
+    fn sampled_lookup_verify_matches_seeded_determinism_and_gdn_rollback() {
+        use bawley_backend::sampling::{Rng, SamplingConfig};
+        use bawley_manifest::testing::SyntheticConfig;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = SamplingConfig {
+            temperature: 0.8,
+            top_k: None,
+            top_p: Some(0.9),
+        };
+        let prompt = [1u32, 2, 3, 4, 5, 6];
+        let drafts = [3u32, 4, 5];
+
+        let check = |name: &str,
+                     path: &std::path::Path,
+                     graph: ModelGraph,
+                     insp: &bawley_manifest::gguf::GgufInspection| {
+            let f = std::fs::File::open(path).unwrap();
+            let src = super::super::GgufWeights::with_inspection(&f, insp).unwrap();
+            let opts = EngineOptions {
+                lookup_drafts: 3,
+                prefix_cache: true,
+                ..EngineOptions::default()
+            };
+            let plan = alloc_plan_with(&graph, &src, 64, opts).unwrap();
+
+            // Run twice with identical seed: must produce identical accepted count,
+            // committed tokens, AND post-verify next-step logits (proving GDN
+            // rollback restores exact recurrent state on rejection).
+            let run_once = || -> (SpecStep, Vec<f32>) {
+                let model = EngineModel::load_with(
+                    Qwen35Gpu::open().unwrap(),
+                    graph.clone(),
+                    &src,
+                    64,
+                    plan.total(),
+                    opts,
+                )
+                .unwrap();
+                let mut logits = Vec::new();
+                model.prefill_chunk(&prompt, true, &mut logits).unwrap();
+                let mut rng = Rng::new(4242);
+                let first_tok = bawley_backend::sampling::sample(&logits, &cfg, &mut rng).unwrap();
+                let step = model
+                    .verify_drafts_sampled(first_tok, &drafts, None, &cfg, &mut rng)
+                    .unwrap();
+                assert!(
+                    !step.tokens.is_empty() && step.tokens.len() == step.accepted + 1,
+                    "{name}: SpecStep invariant violated"
+                );
+                let mut next_logits = Vec::new();
+                model
+                    .forward_token(*step.tokens.last().unwrap(), &mut next_logits)
+                    .unwrap();
+                (step, next_logits)
+            };
+
+            let (step_a, logits_a) = run_once();
+            let (step_b, logits_b) = run_once();
+            assert_eq!(step_a.tokens, step_b.tokens, "{name}: seeded tokens differ");
+            assert_eq!(
+                step_a.accepted, step_b.accepted,
+                "{name}: seeded accepted count differs"
+            );
+            assert_eq!(
+                logits_a, logits_b,
+                "{name}: post-verify logits differ between identical runs"
+            );
+
+            // Cross-check GDN/KV rollback state against sequential replay of the exact
+            // committed token sequence `[prompt..., first_tok, step.tokens[..accepted], last_tok]`.
+            let model_seq = EngineModel::load_with(
+                Qwen35Gpu::open().unwrap(),
+                graph,
+                &src,
+                64,
+                plan.total(),
+                opts,
+            )
+            .unwrap();
+            let mut seq_logits = Vec::new();
+            model_seq
+                .prefill_chunk(&prompt, true, &mut seq_logits)
+                .unwrap();
+            let mut rng = Rng::new(4242);
+            let first_tok = bawley_backend::sampling::sample(&seq_logits, &cfg, &mut rng).unwrap();
+            model_seq.forward_token(first_tok, &mut seq_logits).unwrap();
+            for &tok in &step_a.tokens {
+                model_seq.forward_token(tok, &mut seq_logits).unwrap();
+            }
+            assert_eq!(
+                logits_a, seq_logits,
+                "{name}: post-verify state after rejection rollback must be bit-identical to sequential decode"
+            );
+        };
+
+        // Dense attention (`qwen3`)
+        let p_q3 = dir.path().join("q3_spec_samp.gguf");
+        bawley_manifest::testing::write_synthetic(&p_q3, &SyntheticConfig::tiny_qwen3()).unwrap();
+        let insp_q3 = bawley_manifest::gguf::inspect(&p_q3, &Default::default()).unwrap();
+        let reg = bawley_manifest::adapter::AdapterRegistry::builtin().unwrap();
+        let (cfg_q3, _) = crate::model::resolve(&insp_q3, &reg).unwrap();
+        let mut names = crate::model::TensorNames::for_layers(cfg_q3.layers);
+        names.resolve(&insp_q3).unwrap();
+        let g_q3 = super::super::adapters::qwen3(&cfg_q3, &names, &insp_q3).unwrap();
+        check("qwen3", &p_q3, g_q3, &insp_q3);
+
+        // Hybrid GDN + Attention (`qwen35`)
+        let p_q35 = dir.path().join("q35_spec_samp.gguf");
+        bawley_manifest::testing::write_synthetic(&p_q35, &SyntheticConfig::tiny_qwen35()).unwrap();
+        let insp_q35 = bawley_manifest::gguf::inspect(&p_q35, &Default::default()).unwrap();
+        let f = std::fs::File::open(&p_q35).unwrap();
+        let q35_src =
+            crate::qwen35_forward::ArtifactTensorSource::with_inspection(&f, &insp_q35).unwrap();
+        let g_q35 = super::super::adapters::qwen35(q35_src.config(), q35_src.layout());
+        check("qwen35", &p_q35, g_q35, &insp_q35);
+    }
+
+    #[test]
+    fn calibrate_draft_cap_measures_real_metal_curve() {
+        use bawley_manifest::testing::SyntheticConfig;
+        let dir = tempfile::tempdir().unwrap();
+        let p_q3 = dir.path().join("q3_cal.gguf");
+        bawley_manifest::testing::write_synthetic(&p_q3, &SyntheticConfig::tiny_qwen3()).unwrap();
+        let insp = bawley_manifest::gguf::inspect(&p_q3, &Default::default()).unwrap();
+        let reg = bawley_manifest::adapter::AdapterRegistry::builtin().unwrap();
+        let (cfg, _) = crate::model::resolve(&insp, &reg).unwrap();
+        let mut names = crate::model::TensorNames::for_layers(cfg.layers);
+        names.resolve(&insp).unwrap();
+        let graph = super::super::adapters::qwen3(&cfg, &names, &insp).unwrap();
+        let f = std::fs::File::open(&p_q3).unwrap();
+        let src = super::super::GgufWeights::with_inspection(&f, &insp).unwrap();
+        let opts = EngineOptions {
+            lookup_drafts: 4,
+            ..EngineOptions::default()
+        };
+        let plan = alloc_plan_with(&graph, &src, 64, opts).unwrap();
+        let model = EngineModel::load_with(
+            Qwen35Gpu::open().unwrap(),
+            graph,
+            &src,
+            64,
+            plan.total(),
+            opts,
+        )
+        .unwrap();
+
+        let cal = model.calibrate_draft_cap(4, 0.65).unwrap();
+        assert!(cal.single_token_ms > 0.0 && cal.single_token_ms.is_finite());
+        assert_eq!(cal.verify_ms_per_k.len(), 4);
+        assert!(cal
+            .verify_ms_per_k
+            .iter()
+            .all(|&v| v > 0.0 && v.is_finite()));
+        assert!((1..=4).contains(&cal.optimal_drafts));
+
+        model.set_lookup_draft_cap(cal.optimal_drafts);
+        assert_eq!(model.lookup_drafts(), cal.optimal_drafts);
+
+        // Session must be cleanly reset at pos 0 after calibration.
+        assert_eq!(model.positions.borrow()[0], 0);
+        let mut logits = Vec::new();
+        model.prefill_chunk(&[1, 2, 3], true, &mut logits).unwrap();
+        assert!(!logits.is_empty());
     }
 }

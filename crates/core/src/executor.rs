@@ -1311,11 +1311,17 @@ fn run_session(
     // A token a speculative cycle already verified; the queue drains
     // the rest of the cycle's commits one per step.
     let mut verified: std::collections::VecDeque<u32> = Default::default();
-    // Universal n-gram lookup speculation history (prompt + emitted tokens).
-    let use_lookup = device_greedy
+    // Next token already selected by exact speculative rejection sampling
+    // at temperature > 0 (when `device_greedy` is false).
+    let mut sampled_next: Option<u32> = None;
+    // Universal n-gram lookup speculation history (prompt + emitted tokens);
+    // works for both greedy (token-identical) and temperature > 0 (exact
+    // Leviathan/Chen rejection sampling) whenever no grammar constraint is active.
+    let use_lookup = constraint.is_none()
         && engine
             .engine_model()
             .is_some_and(|m| m.can_lookup_speculate());
+    let mut lookup_drafter = engine_metal::NgramLookupDrafter;
     let mut lookup_history: Vec<u32> = if use_lookup {
         req.prompt_tokens.clone()
     } else {
@@ -1405,6 +1411,8 @@ fn run_session(
 
             let choice = if device_greedy {
                 next.take().flatten()
+            } else if let Some(tok) = sampled_next.take() {
+                Some(tok)
             } else if let Some(ref c) = constraint {
                 c.sample(&logits, &sampling_cfg, &mut rng, spec.eos_token_id, |tok| {
                     spec.tokenizer
@@ -1552,6 +1560,66 @@ fn run_session(
                         next = Some(model.collect_greedy(current)?);
                         Ok(())
                     })(),
+                    (false, Some(model))
+                        if constraint.is_none()
+                            && (use_lookup
+                                || model.can_speculate_sampled()
+                                || !verified.is_empty()) =>
+                    {
+                        (|| -> Result<()> {
+                            if cancelled() {
+                                return Err(BawleyError::new(
+                                    ErrorCode::Cancelled,
+                                    "generation cancelled at a token boundary",
+                                ));
+                            }
+                            if use_lookup {
+                                lookup_history.push(token);
+                            }
+                            if let Some(t) = verified.pop_front() {
+                                sampled_next = Some(t);
+                                return Ok(());
+                            }
+                            if model.can_speculate_sampled() {
+                                let step =
+                                    model.speculate_sampled(token, &sampling_cfg, &mut rng)?;
+                                let mut it = step.tokens.into_iter();
+                                sampled_next = Some(it.next().expect("a cycle commits a token"));
+                                verified = it.collect::<std::collections::VecDeque<_>>();
+                                return Ok(());
+                            }
+                            let lookup_max = if use_lookup {
+                                let remaining = (req.max_output_tokens - (i + 1)) as usize;
+                                remaining.saturating_sub(1).min(model.lookup_draft_room())
+                            } else {
+                                0
+                            };
+                            if use_lookup && lookup_max > 0 {
+                                let proposal = engine_metal::SpeculativeDrafter::draft(
+                                    &mut lookup_drafter,
+                                    &lookup_history,
+                                    lookup_max,
+                                    &sampling_cfg,
+                                    &mut rng,
+                                );
+                                if !proposal.tokens.is_empty() {
+                                    let step = model.verify_drafts_sampled(
+                                        token,
+                                        &proposal.tokens,
+                                        proposal.distributions.as_deref(),
+                                        &sampling_cfg,
+                                        &mut rng,
+                                    )?;
+                                    let mut it = step.tokens.into_iter();
+                                    sampled_next =
+                                        Some(it.next().expect("a cycle commits a token"));
+                                    verified = it.collect::<std::collections::VecDeque<_>>();
+                                    return Ok(());
+                                }
+                            }
+                            engine.step(token, pos, &cancelled, &mut logits)
+                        })()
+                    }
                     _ => engine.step(token, pos, &cancelled, &mut logits),
                 };
                 match result {
@@ -2194,6 +2262,152 @@ fn engine_gemm_f16_operands(opts: &BawleyCoreOptions) -> Result<bool> {
 /// Resolved drafts per speculative cycle: the measured engine default,
 /// overridable for acceptance experiments (BAWLEY_MTP_DRAFTS). Served
 /// tokens never depend on it — only cycle length and accept rate do.
+fn resolve_prefix_disk_dir(artifact_path: &str) -> Option<std::path::PathBuf> {
+    if let Ok(explicit) = std::env::var("BAWLEY_PREFIX_DISK_DIR") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return Some(std::path::PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(data_dir) = std::env::var("BAWLEY_DATA_DIR") {
+        let trimmed = data_dir.trim();
+        if !trimmed.is_empty() {
+            return Some(
+                std::path::PathBuf::from(trimmed)
+                    .join("cache")
+                    .join("prefix"),
+            );
+        }
+    }
+    // Derive store root when executing a managed artifact (`<root>/artifacts/<id>/model.bin`).
+    let p = std::path::Path::new(artifact_path);
+    if let Some(root) = p
+        .parent()
+        .and_then(|d| d.parent())
+        .filter(|d| d.file_name().and_then(|n| n.to_str()) == Some("artifacts"))
+        .and_then(|d| d.parent())
+    {
+        return Some(root.join("cache").join("prefix"));
+    }
+    if cfg!(test) {
+        return None;
+    }
+    std::env::var("HOME").ok().map(|h| {
+        std::path::PathBuf::from(h)
+            .join("Library")
+            .join("Application Support")
+            .join("Bawley")
+            .join("cache")
+            .join("prefix")
+    })
+}
+
+fn resolve_calibration_path(artifact_path: &str) -> Option<std::path::PathBuf> {
+    if let Ok(data_dir) = std::env::var("BAWLEY_DATA_DIR") {
+        let trimmed = data_dir.trim();
+        if !trimmed.is_empty() {
+            return Some(std::path::PathBuf::from(trimmed).join("calibration.json"));
+        }
+    }
+    let p = std::path::Path::new(artifact_path);
+    if let Some(root) = p
+        .parent()
+        .and_then(|d| d.parent())
+        .filter(|d| d.file_name().and_then(|n| n.to_str()) == Some("artifacts"))
+        .and_then(|d| d.parent())
+    {
+        return Some(root.join("calibration.json"));
+    }
+    if cfg!(test) {
+        return None;
+    }
+    std::env::var("HOME").ok().map(|h| {
+        std::path::PathBuf::from(h)
+            .join("Library")
+            .join("Application Support")
+            .join("Bawley")
+            .join("calibration.json")
+    })
+}
+
+fn load_calibrated_draft_cap(
+    path: &std::path::Path,
+    device_id: &str,
+    artifact_id: &str,
+    drafter_kind: &str,
+) -> Option<usize> {
+    let bytes = std::fs::read(path).ok()?;
+    let root: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let caps = root.get("draft_caps")?.as_array()?;
+    caps.iter().rev().find_map(|entry| {
+        let same = entry.get("device_id")?.as_str()? == device_id
+            && entry.get("artifact_id")?.as_str()? == artifact_id
+            && entry.get("drafter_kind")?.as_str()? == drafter_kind;
+        if same {
+            entry
+                .get("optimal_drafts")?
+                .as_u64()
+                .map(|v| (v as usize).max(1))
+        } else {
+            None
+        }
+    })
+}
+
+fn save_calibrated_draft_cap(
+    path: &std::path::Path,
+    device_id: &str,
+    artifact_id: &str,
+    drafter_kind: &str,
+    m: &engine_metal::DraftCapMeasurement,
+) {
+    let mut root = std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| {
+            serde_json::json!({
+                "schema_version": 1,
+                "entries": [],
+                "draft_caps": []
+            })
+        });
+    let Some(obj) = root.as_object_mut() else {
+        return;
+    };
+    let caps = obj
+        .entry("draft_caps")
+        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+    if !caps.is_array() {
+        *caps = serde_json::Value::Array(Vec::new());
+    }
+    if let Some(arr) = caps.as_array_mut() {
+        arr.retain(|e| {
+            !(e.get("device_id").and_then(|v| v.as_str()) == Some(device_id)
+                && e.get("artifact_id").and_then(|v| v.as_str()) == Some(artifact_id)
+                && e.get("drafter_kind").and_then(|v| v.as_str()) == Some(drafter_kind))
+        });
+        arr.push(serde_json::json!({
+            "device_id": device_id,
+            "artifact_id": artifact_id,
+            "drafter_kind": drafter_kind,
+            "optimal_drafts": m.optimal_drafts,
+            "single_token_ms": m.single_token_ms,
+            "verify_ms_per_k": m.verify_ms_per_k,
+            "recorded_unix_ms": bawley_manifest::ids::now_unix_ms(),
+        }));
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("json.tmp");
+    if let Ok(bytes) = serde_json::to_vec_pretty(&root) {
+        if std::fs::write(&tmp, bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+}
+
 fn engine_mtp_drafts() -> Result<usize> {
     let drafts = std::env::var("BAWLEY_MTP_DRAFTS")
         .ok()
@@ -2960,7 +3174,6 @@ impl BawleyCore {
                 engine_metal::alloc_plan_with(&graph, source.as_ref(), capacity, base_opts)?;
             (base_opts, alloc)
         };
-        let lookup_drafts = engine_opts.lookup_drafts;
         // The identity records the resolved GEMM operand profile, so every
         // later record is self-documenting (ADR-010).
         let kernel_id = format!(
@@ -3009,6 +3222,57 @@ impl BawleyCore {
                 ),
             ));
         }
+        if prefix_cache {
+            let disk_bytes = std::env::var("BAWLEY_PREFIX_DISK_BYTES")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(crate::engine::prefix_disk::DEFAULT_PREFIX_DISK_BYTES);
+            if disk_bytes > 0 {
+                if let Some(cache_dir) = resolve_prefix_disk_dir(&artifact.path) {
+                    let artifact_id_str =
+                        artifact.content_hash.as_deref().unwrap_or(&artifact.path);
+                    let cache_key = format!(
+                        "{artifact_id_str}:{arch}:{}:{kv:?}:{gemm_f16_operands}",
+                        model.graph().layers.len()
+                    );
+                    model.enable_prefix_disk_cache(crate::engine::prefix_disk::PrefixDiskConfig {
+                        dir: cache_dir,
+                        cache_key,
+                        max_bytes: disk_bytes,
+                        max_entries: crate::engine::prefix_disk::DEFAULT_PREFIX_DISK_ENTRIES,
+                    });
+                }
+            }
+        }
+        if speculative_lookup && engine_lookup_drafts_override()?.is_none() {
+            let cal_path = resolve_calibration_path(&artifact.path);
+            let persisted = cal_path.as_deref().and_then(|p| {
+                load_calibrated_draft_cap(
+                    p,
+                    plan.device_id.as_str(),
+                    plan.artifact_id.as_str(),
+                    "ngram-lookup",
+                )
+            });
+            if let Some(k) = persisted {
+                model.set_lookup_draft_cap(k);
+            } else if !cfg!(test) || std::env::var("BAWLEY_CALIBRATE_DRAFTS").as_deref() == Ok("1")
+            {
+                if let Ok(m) = model.calibrate_draft_cap(model.lookup_drafts(), 0.65) {
+                    model.set_lookup_draft_cap(m.optimal_drafts);
+                    if let Some(p) = cal_path {
+                        save_calibrated_draft_cap(
+                            &p,
+                            plan.device_id.as_str(),
+                            plan.artifact_id.as_str(),
+                            "ngram-lookup",
+                            &m,
+                        );
+                    }
+                }
+            }
+        }
+        let lookup_drafts = model.lookup_drafts();
         let tokenizer = DecodeVocab::from_gguf(insp)?;
         let kv_note = match kv {
             KvCache::F16 => "kv f16 packed",
@@ -3053,12 +3317,12 @@ impl BawleyCore {
         }
         if speculative {
             note.push_str(
-                "; speculative greedy decoding with the artifact's MTP head (drafts verified with the decode arithmetic; output token-identical to plain greedy decoding)",
+                "; speculative decoding with the artifact's MTP head (token-identical greedy + exact Leviathan/Chen rejection sampling at temperature > 0)",
             );
         }
         if speculative_lookup {
             note.push_str(&format!(
-                "; universal n-gram prompt-lookup speculative greedy decoding (up to {lookup_drafts} drafts verified per pass with the decode arithmetic; output token-identical to plain greedy decoding)"
+                "; universal n-gram prompt-lookup speculative decoding (up to {lookup_drafts} drafts verified per pass; token-identical greedy + exact Leviathan/Chen rejection sampling at temperature > 0)"
             ));
         }
         if engine_opts.decode_slots > 1 {
@@ -4459,5 +4723,81 @@ mod tests {
                 "{arch}: StreamedMoe GPU allocation must stay strictly below Resident"
             );
         }
+    }
+
+    #[test]
+    fn metal_sampled_speculative_lookup_is_seeded_deterministic() {
+        if !bawley_metal::probe().available {
+            return;
+        }
+        use bawley_manifest::records::{ReservationBreakdown, ReserveClass};
+        use bawley_manifest::units::MIB;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("q3_spec_sampled.gguf");
+        write_synthetic(&p, &SyntheticConfig::tiny_qwen3()).unwrap();
+        let insp =
+            bawley_manifest::gguf::inspect(&p, &bawley_manifest::gguf::Limits::default()).unwrap();
+        let artifact = ArtifactRef {
+            path: p.display().to_string(),
+            file_bytes: insp.file_len,
+            metadata_hash: insp.metadata_hash().unwrap().as_str().to_string(),
+            tensor_index_hash: insp.tensor_index_hash().unwrap().as_str().to_string(),
+            tokenizer_hash: insp
+                .tokenizer_hash()
+                .unwrap()
+                .map(|h| h.as_str().to_string()),
+            arch_id: Some("qwen3".into()),
+            content_hash: None,
+        };
+        let mut plan = Plan::new_skeleton(
+            Id::new("a".repeat(64)).unwrap(),
+            Id::new("b".repeat(64)).unwrap(),
+            "qwen3".into(),
+        );
+        plan.mode = ExecutionMode::Resident;
+        plan.context = PlanContext::new(64, 16);
+        let mut bd = ReservationBreakdown::default();
+        bd.add(ReserveClass::Weights, Bytes(128 * MIB));
+        bd.add(ReserveClass::KvState, Bytes(32 * MIB));
+        bd.add(ReserveClass::Workspaces, Bytes(192 * MIB));
+        plan.budget.reservation_breakdown = bd;
+        plan.budget.reservation = plan.budget.reservation_breakdown.total();
+        plan.budget.requested_budget = Bytes(plan.budget.reservation.bytes() + 64 * MIB);
+        plan.plan_id = plan.compute_id().unwrap();
+
+        let load_opts = serde_json::json!({
+            "kernels": "metal",
+            "kv_precision": "f16",
+            "speculative_lookup": true
+        });
+        let run_once = || -> Vec<String> {
+            let mut core = BawleyCore::new();
+            let note = core.load(&plan, &artifact, Some(&load_opts)).unwrap();
+            assert!(
+                note.contains("exact Leviathan/Chen rejection sampling"),
+                "unexpected note: {note}"
+            );
+            // Repetitive prompt ensures n-gram lookup triggers during sampled decode.
+            let (outcome, texts) = run_generate_with(
+                &mut core,
+                vec![1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3],
+                10,
+                vec![],
+                9001,
+                SamplingPolicy {
+                    temperature: 0.8,
+                    top_p: Some(0.9),
+                },
+            );
+            assert!(outcome.generated >= 1);
+            texts
+        };
+
+        let a = run_once();
+        let b = run_once();
+        assert_eq!(
+            a, b,
+            "sampled speculative lookup must be deterministic for a fixed seed"
+        );
     }
 }

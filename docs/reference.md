@@ -107,9 +107,9 @@ Built-in chat templates: `gemma4-turns` (tools), `gpt-oss-harmony` (tools), `qwe
 
 - **Memory admission (`R + U + H ≤ B`)**: Automatically adapts to unified memory (default budget is a quarter of system RAM, 2 GiB floor, 24 GiB cap), overridable via `--memory-budget`.
 - **KV cache precision (`--kv-precision`)**: `f16` (default), `f32`, or `q8_0` on Metal (46.9% KV memory savings vs. `f16`; adaptive chunking keeps attention score scratch ≤ 64 MiB at 16K–64K context).
-- **Prefix caching**: Live multi-turn continuation, partial-prefix LCP reuse (dense/windowed families), bounded host-RAM multi-conversation LRU snapshot cache (128 MiB / 8 slots, governor-evictable under memory pressure), and chunk-boundary GDN restore (`qwen35`).
+- **Prefix caching**: Live multi-turn continuation, partial-prefix LCP reuse (dense/windowed families), bounded host-RAM multi-conversation LRU snapshot cache (128 MiB / 8 slots, governor-evictable under memory pressure), bounded SHA-256-checksummed SSD cold tier (2 GiB / 64 entries, survives RAM eviction and restarts with bit-identical TTFT; `BAWLEY_PREFIX_DISK_BYTES` / `BAWLEY_PREFIX_DISK_DIR`), and chunk-boundary GDN restore (`qwen35`).
 - **Concurrent decode batching (`--decode-slots 1..=8`)**: Priced into admission upfront, 4×4 register-tiled small-batch `mul_mv`, per-member cancel, and mid-batch crash recovery.
-- **Greedy speculative decoding**: Universal n-gram prompt lookup (`--speculative-lookup`) and artifact-native MTP head (`--speculative`), both 100% token-identical to plain greedy decoding.
+- **Speculative decoding**: Universal n-gram prompt lookup (`--speculative-lookup`), artifact-native MTP head (`--speculative`), and an extensible `SpeculativeDrafter` trait — token-identical at greedy (`temperature = 0`), exact Leviathan/Chen rejection sampling at `temperature > 0`, and per-Mac auto-calibrated draft caps persisted in `calibration.json`.
 - **Streaming execution (`StreamedDense` & `StreamedMoe`)**: `StreamedDense` holds leading layers resident and streams tail layers through a bounded GPU pool behind completion fences; `StreamedMoe` keeps all non-expert weights GPU-resident and streams routed MoE experts on demand through a bounded GPU LRU `ExpertCachePool` behind completion fences (exact top-K, zero dropped experts).
 - **Embeddings**: Final-norm last-token pooling on Metal (0 extra GPU bytes, preserves host-RAM prefix LRU) and CPU oracle.
 - **Governor**: Driven by macOS memory-pressure and thermal signals; supports `--keep-alive` (`5m`, `0`, `forever`), per-request `keep_alive`/`ttl`, and `--max-loaded-models`.
@@ -126,7 +126,6 @@ Built-in chat templates: `gemma4-turns` (tools), `gpt-oss-harmony` (tools), `qwe
 
 ### Roadmap / Not Built Yet
 
-- Speculative rejection sampling at `temperature > 0`
 - Dedicated bidirectional encoder adapters (e.g. `bert` / `nomic-bert`)
 - Vision / multimodal inputs
 - `Q2_K`, `Q3_K`, `Q8_K`, and `IQ*` quantizations

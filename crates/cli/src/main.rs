@@ -221,10 +221,10 @@ enum Cmd {
         /// Kernel implementation for bawleycore: auto, scalar, neon, metal.
         #[arg(long)]
         kernels: Option<String>,
-        /// BawleyCore speculative greedy decoding with the artifact's MTP head.
+        /// BawleyCore speculative decoding with the artifact's MTP head (greedy + temperature > 0).
         #[arg(long)]
         speculative: bool,
-        /// Universal drafter-free n-gram prompt-lookup speculative greedy decoding.
+        /// Universal drafter-free n-gram prompt-lookup speculative decoding (greedy + temperature > 0).
         #[arg(long)]
         speculative_lookup: bool,
         /// Declared KV cache precision (f16, f32, or q8_0 on Metal).
@@ -296,15 +296,15 @@ enum Cmd {
         /// bounded buffers).
         #[arg(long)]
         storage: Option<String>,
-        /// BawleyCore speculative greedy decoding with the artifact's MTP
-        /// head (ADR-012 step 3): greedy output is token-identical to plain
-        /// decoding; refused for artifacts without an MTP block.
+        /// BawleyCore speculative decoding with the artifact's MTP head
+        /// (ADR-012 step 3 / ADR-014 item 3): token-identical greedy and exact
+        /// rejection sampling at temperature > 0; refused without an MTP block.
         #[arg(long)]
         speculative: bool,
-        /// Universal drafter-free n-gram / prompt-lookup speculative greedy
-        /// decoding (ADR-014 item 3): works across every supported model
-        /// family and memory tier with zero extra weights; greedy output is
-        /// token-identical to plain decoding.
+        /// Universal drafter-free n-gram / prompt-lookup speculative decoding
+        /// (ADR-014 item 3): works across every supported model family and
+        /// memory tier with zero extra weights (token-identical greedy + exact
+        /// rejection sampling at temperature > 0; per-Mac calibrated draft cap).
         #[arg(long)]
         speculative_lookup: bool,
         /// Declared KV cache precision (f16, f32, or q8_0 on Metal; ADR-014
@@ -353,15 +353,15 @@ enum Cmd {
         /// bounded buffers).
         #[arg(long)]
         storage: Option<String>,
-        /// BawleyCore speculative greedy decoding with the artifact's MTP
-        /// head (ADR-012 step 3): greedy output is token-identical to plain
-        /// decoding; refused for artifacts without an MTP block.
+        /// BawleyCore speculative decoding with the artifact's MTP head
+        /// (ADR-012 step 3 / ADR-014 item 3): token-identical greedy and exact
+        /// rejection sampling at temperature > 0; refused without an MTP block.
         #[arg(long)]
         speculative: bool,
-        /// Universal drafter-free n-gram / prompt-lookup speculative greedy
-        /// decoding (ADR-014 item 3): works across every supported model
-        /// family and memory tier with zero extra weights; greedy output is
-        /// token-identical to plain decoding.
+        /// Universal drafter-free n-gram / prompt-lookup speculative decoding
+        /// (ADR-014 item 3): works across every supported model family and
+        /// memory tier with zero extra weights (token-identical greedy + exact
+        /// rejection sampling at temperature > 0; per-Mac calibrated draft cap).
         #[arg(long)]
         speculative_lookup: bool,
         /// Concurrent decode batch slots (ADR-014 item 1, 1..=8; default 1).
@@ -517,15 +517,15 @@ enum Cmd {
         /// is not meaningful).
         #[arg(long)]
         ignore_eos: bool,
-        /// BawleyCore speculative greedy decoding with the artifact's MTP
-        /// head (ADR-012 step 3): greedy output is token-identical to plain
-        /// decoding; refused for artifacts without an MTP block.
+        /// BawleyCore speculative decoding with the artifact's MTP head
+        /// (ADR-012 step 3 / ADR-014 item 3): token-identical greedy and exact
+        /// rejection sampling at temperature > 0; refused without an MTP block.
         #[arg(long)]
         speculative: bool,
-        /// Universal drafter-free n-gram / prompt-lookup speculative greedy
-        /// decoding (ADR-014 item 3): works across every supported model
-        /// family and memory tier with zero extra weights; greedy output is
-        /// token-identical to plain decoding.
+        /// Universal drafter-free n-gram / prompt-lookup speculative decoding
+        /// (ADR-014 item 3): works across every supported model family and
+        /// memory tier with zero extra weights (token-identical greedy + exact
+        /// rejection sampling at temperature > 0; per-Mac calibrated draft cap).
         #[arg(long)]
         speculative_lookup: bool,
     },
