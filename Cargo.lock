@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "bawley-backend"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bawley-manifest",
  "serde",
@@ -63,7 +63,7 @@ dependencies = [
 
 [[package]]
 name = "bawley-cli"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bawley-backend",
  "bawley-core",
@@ -82,7 +82,7 @@ dependencies = [
 
 [[package]]
 name = "bawley-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bawley-backend",
  "bawley-manifest",
@@ -95,7 +95,7 @@ dependencies = [
 
 [[package]]
 name = "bawley-llamaref"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bawley-backend",
  "bawley-core",
@@ -108,7 +108,7 @@ dependencies = [
 
 [[package]]
 name = "bawley-manifest"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -119,7 +119,7 @@ dependencies = [
 
 [[package]]
 name = "bawley-metal"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bawley-manifest",
  "cc",
@@ -128,7 +128,7 @@ dependencies = [
 
 [[package]]
 name = "bawley-planner"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bawley-manifest",
  "libc",
@@ -141,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "bawley-store"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bawley-manifest",
  "libc",
@@ -153,7 +153,7 @@ dependencies = [
 
 [[package]]
 name = "bawley-supervisor"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bawley-backend",
  "bawley-core",
