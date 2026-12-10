@@ -164,6 +164,45 @@ impl SyntheticConfig {
         }
     }
 
+    /// Tiny Qwen3.8 / Qwen4 (`qwen4exp`) hybrid MoE fixture exercising every
+    /// Qwen4 architectural mechanism:
+    /// - Hyper-Connections (`hc=2`, `low_rank=16`, merged + split `down_inject`, `output_hc_*`),
+    /// - 3:1 hybrid grouped Gated DeltaNet (`groups=2, dt_rank=4`, sigmoid gate,
+    ///   merged `attn_qkv_gate` + `ssm_beta_alpha` on layer 0, split on layers 1-2),
+    /// - Qwen Sparse Attention (QSA indexer: `n_head=2, head_dim=16, top_k=4, compress_ratio=2`)
+    ///   on layer 3,
+    /// - Off-GPU host-streamed PLE n-gram table (`F8_E4M3` + F32 scale) on layer 1,
+    /// - 8 routed experts (top-2 active, Q4_0, merged `ffn_gate_up_exps` on even layers +
+    ///   split on odd layers) + sigmoid-gated shared expert.
+    pub fn tiny_qwen4exp() -> Self {
+        Self {
+            arch: "qwen4exp".into(),
+            name: "chine-fixture-qwen4exp-tiny".into(),
+            layers: 4,
+            hidden: 64,
+            heads: 4,
+            kv_heads: 2,
+            head_dim: 32,
+            ffn: 64,
+            vocab: 512,
+            context: 4096,
+            expert_count: Some(8),
+            expert_used: Some(2),
+            quantize_experts: true,
+            hybrid: Some(HybridFixture {
+                full_attention_interval: 4,
+                nextn_layers: 0,
+                ssm_group_count: 2,
+                ssm_state_size: 8,
+                ssm_inner_size: 32,
+                ssm_conv_kernel: 4,
+                ssm_time_step_rank: 4,
+                recurrent_layers_array: None,
+                omit_interval_key: false,
+            }),
+        }
+    }
+
     /// Tiny Qwen3.5 / Qwen3.6 hybrid MoE (`qwen35moe`): 4 served layers
     /// (3 Gated DeltaNet + 1 gated full attention) with 8 routed experts
     /// (top-2 active, Q4_0) plus sigmoid-gated shared expert, and 1 MTP block.
@@ -311,12 +350,25 @@ fn build(cfg: &SyntheticConfig) -> Result<Vec<u8>> {
     // --- tensor list ---
     let mut tensors: Vec<Tensor> = Vec::new();
     let is_moe = cfg.arch == "qwen3moe" || cfg.expert_count.is_some();
+    let is_qwen4 = cfg.arch == "qwen4exp";
     tensors.push(tensor(
         "token_embd.weight",
         &[cfg.hidden as u64, cfg.vocab as u64],
         1,
     )?);
-    tensors.push(tensor("output_norm.weight", &[cfg.hidden as u64], 0)?);
+    if is_qwen4 {
+        let hc = 2u64;
+        let lr = 16u64;
+        let h = cfg.hidden as u64;
+        tensors.push(tensor("output_hc_norm.weight", &[h, hc], 0)?);
+        tensors.push(tensor("output_hc_down.weight", &[h * hc, lr], 1)?);
+        tensors.push(tensor("output_hc_up.weight", &[lr, h * hc], 1)?);
+        // Off-GPU host-streamed PLE n-gram table (F8_E4M3) + F32 per-tensor scale.
+        tensors.push(tensor("per_layer_token_embd.weight", &[16, 128], 43)?);
+        tensors.push(tensor("per_layer_token_embd.scale", &[1], 0)?);
+    } else {
+        tensors.push(tensor("output_norm.weight", &[cfg.hidden as u64], 0)?);
+    }
     // The pinned qwen35 artifact ties its output to the token embedding
     // (no output.weight); dense qwen3 fixtures keep a separate head.
     let gemma = cfg.arch == "gemma3";
@@ -367,27 +419,84 @@ fn build(cfg: &SyntheticConfig) -> Result<Vec<u8>> {
         let head_v = inner / hy.ssm_time_step_rank as u64;
         for l in 0..cfg.layers {
             let p = |s: &str| format!("blk.{l}.{s}");
-            tensors.push(tensor(&p("attn_norm.weight"), &[h], 0)?);
+            if is_qwen4 {
+                let hc = 2u64;
+                let lr = 16u64;
+                tensors.push(tensor(&p("hc_attn_norm.weight"), &[h, hc], 0)?);
+                tensors.push(tensor(&p("hc_attn_up.weight"), &[lr, h * hc], 1)?);
+                if l % 2 == 0 {
+                    tensors.push(tensor(
+                        &p("hc_attn_down_inject.weight"),
+                        &[h * hc, lr + hc],
+                        1,
+                    )?);
+                } else {
+                    tensors.push(tensor(&p("hc_attn_down.weight"), &[h * hc, lr], 1)?);
+                    tensors.push(tensor(&p("hc_attn_inject.weight"), &[h * hc, hc], 1)?);
+                }
+                tensors.push(tensor(&p("hc_ffn_norm.weight"), &[h, hc], 0)?);
+                tensors.push(tensor(&p("hc_ffn_up.weight"), &[lr, h * hc], 1)?);
+                if l % 2 == 0 {
+                    tensors.push(tensor(
+                        &p("hc_ffn_down_inject.weight"),
+                        &[h * hc, lr + hc],
+                        1,
+                    )?);
+                } else {
+                    tensors.push(tensor(&p("hc_ffn_down.weight"), &[h * hc, lr], 1)?);
+                    tensors.push(tensor(&p("hc_ffn_inject.weight"), &[h * hc, hc], 1)?);
+                }
+                // PLE on layer 1 (linear-attention layer).
+                if l == 1 {
+                    tensors.push(tensor(&p("ple_key.weight"), &[h, h * hc], 1)?);
+                    tensors.push(tensor(&p("ple_value.weight"), &[h, h], 1)?);
+                    tensors.push(tensor(&p("ple_norm_key.weight"), &[h, hc], 0)?);
+                    tensors.push(tensor(&p("ple_norm_query.weight"), &[h, hc], 0)?);
+                    tensors.push(tensor(&p("ple_norm_conv.weight"), &[h, hc], 0)?);
+                    tensors.push(tensor(&p("ple_conv1d.weight"), &[2, 1, h * hc], 0)?);
+                }
+            } else {
+                tensors.push(tensor(&p("attn_norm.weight"), &[h], 0)?);
+            }
             if is_attention(l) {
                 push_attention_block(&mut tensors, &p, h, q_out, kv_out, cfg.head_dim as u64)?;
+                if is_qwen4 {
+                    tensors.push(tensor(&p("indexer.q_proj.weight"), &[h, 32], 1)?);
+                    tensors.push(tensor(&p("indexer.k_proj.weight"), &[h, 16], 1)?);
+                    tensors.push(tensor(&p("indexer.q_norm.weight"), &[16], 0)?);
+                    tensors.push(tensor(&p("indexer.k_norm.weight"), &[16], 0)?);
+                }
             } else {
-                tensors.push(tensor(&p("attn_qkv.weight"), &[h, 3 * inner], 1)?);
-                tensors.push(tensor(&p("attn_gate.weight"), &[h, inner], 1)?);
+                if is_qwen4 && l == 0 {
+                    tensors.push(tensor(
+                        &p("attn_qkv_gate.weight"),
+                        &[h, conv_channels + inner],
+                        1,
+                    )?);
+                    tensors.push(tensor(
+                        &p("ssm_beta_alpha.weight"),
+                        &[h, 2 * hy.ssm_time_step_rank as u64],
+                        1,
+                    )?);
+                } else {
+                    tensors.push(tensor(&p("attn_qkv.weight"), &[h, conv_channels], 1)?);
+                    tensors.push(tensor(&p("attn_gate.weight"), &[h, inner], 1)?);
+                    tensors.push(tensor(
+                        &p("ssm_alpha.weight"),
+                        &[h, hy.ssm_time_step_rank as u64],
+                        1,
+                    )?);
+                    tensors.push(tensor(
+                        &p("ssm_beta.weight"),
+                        &[h, hy.ssm_time_step_rank as u64],
+                        1,
+                    )?);
+                }
                 tensors.push(tensor(&p("ssm_a"), &[hy.ssm_time_step_rank as u64], 0)?);
                 tensors.push(tensor(
                     &p("ssm_dt.bias"),
                     &[hy.ssm_time_step_rank as u64],
                     0,
-                )?);
-                tensors.push(tensor(
-                    &p("ssm_alpha.weight"),
-                    &[h, hy.ssm_time_step_rank as u64],
-                    1,
-                )?);
-                tensors.push(tensor(
-                    &p("ssm_beta.weight"),
-                    &[h, hy.ssm_time_step_rank as u64],
-                    1,
                 )?);
                 tensors.push(tensor(
                     &p("ssm_conv1d.weight"),
@@ -402,8 +511,16 @@ fn build(cfg: &SyntheticConfig) -> Result<Vec<u8>> {
                 let f = cfg.ffn as u64;
                 let expert_ty = if cfg.quantize_experts { 2 } else { 1 };
                 tensors.push(tensor(&p("ffn_gate_inp.weight"), &[h, e], 0)?);
-                tensors.push(tensor(&p("ffn_gate_exps.weight"), &[h, f, e], expert_ty)?);
-                tensors.push(tensor(&p("ffn_up_exps.weight"), &[h, f, e], expert_ty)?);
+                if is_qwen4 && l % 2 == 0 {
+                    tensors.push(tensor(
+                        &p("ffn_gate_up_exps.weight"),
+                        &[h, 2 * f, e],
+                        expert_ty,
+                    )?);
+                } else {
+                    tensors.push(tensor(&p("ffn_gate_exps.weight"), &[h, f, e], expert_ty)?);
+                    tensors.push(tensor(&p("ffn_up_exps.weight"), &[h, f, e], expert_ty)?);
+                }
                 tensors.push(tensor(&p("ffn_down_exps.weight"), &[f, h, e], expert_ty)?);
                 tensors.push(tensor(&p("ffn_gate_inp_shexp.weight"), &[h], 0)?);
                 tensors.push(tensor(&p("ffn_gate_shexp.weight"), &[h, f], 1)?);
@@ -414,7 +531,9 @@ fn build(cfg: &SyntheticConfig) -> Result<Vec<u8>> {
                 tensors.push(tensor(&p("ffn_up.weight"), &[h, cfg.ffn as u64], 1)?);
                 tensors.push(tensor(&p("ffn_down.weight"), &[cfg.ffn as u64, h], 1)?);
             }
-            tensors.push(tensor(&p("post_attention_norm.weight"), &[h], 0)?);
+            if !is_qwen4 {
+                tensors.push(tensor(&p("post_attention_norm.weight"), &[h], 0)?);
+            }
         }
         for l in 0..hy.nextn_layers {
             let p = |s: &str| format!("blk.{}.{s}", cfg.layers + l);
@@ -613,7 +732,7 @@ fn build(cfg: &SyntheticConfig) -> Result<Vec<u8>> {
     if let (Some(ec), Some(eu)) = (cfg.expert_count, cfg.expert_used) {
         kvs.push((format!("{arch}.expert_count"), KV::U32(ec)));
         kvs.push((format!("{arch}.expert_used_count"), KV::U32(eu)));
-        if cfg.arch == "qwen35moe" {
+        if cfg.arch == "qwen35moe" || is_qwen4 {
             kvs.push((
                 format!("{arch}.expert_feed_forward_length"),
                 KV::U32(cfg.ffn),
@@ -623,6 +742,38 @@ fn build(cfg: &SyntheticConfig) -> Result<Vec<u8>> {
                 KV::U32(cfg.ffn),
             ));
         }
+    }
+    if is_qwen4 {
+        kvs.push((format!("{arch}.hyper_connection.count"), KV::U32(2)));
+        kvs.push((format!("{arch}.hyper_connection.low_rank"), KV::U32(16)));
+        kvs.push((format!("{arch}.attention.indexer.head_count"), KV::U32(2)));
+        kvs.push((format!("{arch}.attention.indexer.key_length"), KV::U32(16)));
+        kvs.push((format!("{arch}.attention.indexer.top_k"), KV::U32(4)));
+        kvs.push((
+            format!("{arch}.attention.compress_ratios"),
+            KV::Array(4, vec![KV::U32(0), KV::U32(0), KV::U32(0), KV::U32(2)]),
+        ));
+        kvs.push((format!("{arch}.ple.layers"), KV::Array(4, vec![KV::U32(1)])));
+        kvs.push((format!("{arch}.ple.ngram_size"), KV::U32(3)));
+        kvs.push((format!("{arch}.ple.heads_per_ngram"), KV::U32(2)));
+        kvs.push((format!("{arch}.ple.conv_kernel"), KV::U32(2)));
+        kvs.push((format!("{arch}.ple.eos_token_id"), KV::U32(2)));
+        kvs.push((
+            format!("{arch}.embedding_length_per_layer_input"),
+            KV::U32(16),
+        ));
+        kvs.push((
+            format!("{arch}.ple.layer_multipliers"),
+            KV::Array(10, vec![KV::U64(131), KV::U64(137), KV::U64(139)]),
+        ));
+        kvs.push((
+            format!("{arch}.ple.head_offsets"),
+            KV::Array(10, vec![KV::U64(0), KV::U64(32), KV::U64(64), KV::U64(96)]),
+        ));
+        kvs.push((
+            format!("{arch}.ple.head_vocab_sizes"),
+            KV::Array(10, vec![KV::U64(32), KV::U64(32), KV::U64(32), KV::U64(32)]),
+        ));
     }
     kvs.push(("tokenizer.ggml.model".into(), KV::Str("gpt2".to_string())));
 
@@ -807,6 +958,15 @@ fn write_tensor_values(out: &mut [u8], start: u64, t: &Tensor) {
                 }
             }
         }
+        43 => {
+            // F8_E4M3FN: finite normal bytes (exp in 4..8, never 0x7f/0xff NaN).
+            for e in 0..elems {
+                let sign = if e % 2 == 0 { 0u8 } else { 0x80u8 };
+                let exp = (4 + (e % 4)) as u8;
+                let mant = ((e * 3 + 1) % 8) as u8;
+                out[start + e as usize] = sign | (exp << 3) | mant;
+            }
+        }
         _ => {} // other types are not used by fixtures; region stays zeroed
     }
 }
@@ -814,6 +974,7 @@ fn write_tensor_values(out: &mut [u8], start: u64, t: &Tensor) {
 enum KV {
     U32(u32),
     I32(i32),
+    U64(u64),
     F32(f32),
     Bool(bool),
     Str(String),
@@ -833,6 +994,10 @@ fn write_kv_value(out: &mut Vec<u8>, v: &KV) {
         }
         KV::I32(x) => {
             out.extend_from_slice(&5u32.to_le_bytes());
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        KV::U64(x) => {
+            out.extend_from_slice(&10u32.to_le_bytes());
             out.extend_from_slice(&x.to_le_bytes());
         }
         KV::F32(x) => {
@@ -864,6 +1029,7 @@ fn write_value_payload(out: &mut Vec<u8>, v: &KV) {
     match v {
         KV::U32(x) => out.extend_from_slice(&x.to_le_bytes()),
         KV::I32(x) => out.extend_from_slice(&x.to_le_bytes()),
+        KV::U64(x) => out.extend_from_slice(&x.to_le_bytes()),
         KV::F32(x) => out.extend_from_slice(&x.to_bits().to_le_bytes()),
         KV::Bool(x) => out.push(u8::from(*x)),
         KV::Str(s) => write_string(out, s),
@@ -943,6 +1109,21 @@ mod tests {
         let a = synthetic_qwen3_bytes(&SyntheticConfig::tiny_qwen3());
         let b = synthetic_qwen3_bytes(&SyntheticConfig::tiny_qwen3());
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn qwen4exp_fixture_carries_hc_qsa_ple_and_moe_contract() {
+        let bytes = synthetic_qwen3_bytes(&SyntheticConfig::tiny_qwen4exp());
+        let mut cur = std::io::Cursor::new(bytes.clone());
+        let insp = inspect_reader(&mut cur, bytes.len() as u64, &Limits::default(), None).unwrap();
+        assert_eq!(insp.arch_id().as_deref(), Some("qwen4exp"));
+        assert_eq!(insp.get_u64("qwen4exp.hyper_connection.count"), Some(2));
+        assert_eq!(insp.get_u64("qwen4exp.attention.indexer.top_k"), Some(4));
+        assert!(insp.layout_warnings.is_empty());
+        let stats = insp.tensor_stats();
+        assert!(stats.by_class.contains_key("host_streamed"));
+        assert!(stats.by_class.contains_key("moe_expert"));
+        assert!(stats.by_type.contains_key("F8_E4M3"));
     }
 
     #[test]

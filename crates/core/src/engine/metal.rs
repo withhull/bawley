@@ -18,11 +18,12 @@ use chine_metal::{
 };
 
 use super::graph::{
-    AttentionSpec, FfnSpec, GatedDeltaNetSpec, GluActivation, MixerSpec, ModelGraph, MoeGateUpSpec,
-    SharedExpertSpec, Tensor,
+    AttentionSpec, FfnSpec, GatedDeltaNetSpec, GluActivation, HyperConnDownSpec, HyperConnSpec,
+    MixerSpec, ModelGraph, MoeGateUpSpec, PleSpec, QsaIndexerSpec, SharedExpertSpec, Tensor,
 };
+use super::qwen4::{self, PleConvState, QsaIndexerState};
 use super::WeightSource;
-use crate::qwen35_gpu::{f32_bytes, GpuAllocPlan, Qwen35Gpu, STAGING_CHUNK_BYTES};
+use crate::qwen35_gpu::{bytes_f32, f32_bytes, GpuAllocPlan, Qwen35Gpu, STAGING_CHUNK_BYTES};
 
 /// Prompt tokens per batched prefill chunk (one command buffer each).
 /// 512, not 128, since 2026-11-22: the matrix-unit GEMM's M-scaling
@@ -227,10 +228,18 @@ impl PoolSizes {
                     s.attn_o = s.attn_o.max(sz(a.o)?);
                 }
                 MixerSpec::GatedDeltaNet(g) => {
-                    s.gdn_qkv = s.gdn_qkv.max(sz(g.qkv)?);
-                    s.gdn_z = s.gdn_z.max(sz(g.z)?);
-                    s.gdn_alpha = s.gdn_alpha.max(sz(g.alpha)?);
-                    s.gdn_beta = s.gdn_beta.max(sz(g.beta)?);
+                    if let Some(m) = g.qkv_z {
+                        s.gdn_qkv = s.gdn_qkv.max(sz(m)?);
+                    } else {
+                        s.gdn_qkv = s.gdn_qkv.max(sz(g.qkv)?);
+                        s.gdn_z = s.gdn_z.max(sz(g.z)?);
+                    }
+                    if let Some(m) = g.beta_alpha {
+                        s.gdn_alpha = s.gdn_alpha.max(sz(m)?);
+                    } else {
+                        s.gdn_alpha = s.gdn_alpha.max(sz(g.alpha)?);
+                        s.gdn_beta = s.gdn_beta.max(sz(g.beta)?);
+                    }
                     s.gdn_out = s.gdn_out.max(sz(g.out)?);
                 }
             }
@@ -488,7 +497,7 @@ impl Matrix {
                 || self.type_id == 12
                 || self.type_id == 13
                 || self.type_id == 14
-                || self.type_id == 0)
+                || (self.type_id == 0 && cols.is_multiple_of(8)))
             && (GEMM_MMA_MIN_BATCH..=GEMM_MMA_MAX_BATCH).contains(&batch)
         {
             // Declared GEMM operand profile (ADR-010): metal-f16-act
@@ -652,6 +661,10 @@ struct PrefillWidths {
     ascr: usize,
     /// Maximum router expert count across MoE layers (0 for dense models).
     moe_experts: usize,
+    /// Merged GDN qkv+z row width (0 unless a layer uses `attn_qkv_gate`).
+    gdn_qkv_z: usize,
+    /// Merged GDN beta+alpha row width (0 unless a layer uses `ssm_beta_alpha`).
+    gdn_ba: usize,
 }
 
 impl PrefillWidths {
@@ -670,9 +683,15 @@ impl PrefillWidths {
                     w.d = w.d.max(g.dt_rank);
                     w.e = w.e.max(v);
                     w.conv = w.conv.max(g.channels);
-                    w.gk = w.gk.max(g.groups * g.state_size);
+                    w.gk = w.gk.max(g.dt_rank * g.state_size);
                     w.gv = w.gv.max(v);
                     w.gh = w.gh.max(g.dt_rank);
+                    if g.qkv_z.is_some() {
+                        w.gdn_qkv_z = w.gdn_qkv_z.max(g.channels + v);
+                    }
+                    if g.beta_alpha.is_some() {
+                        w.gdn_ba = w.gdn_ba.max(2 * g.dt_rank);
+                    }
                 }
                 MixerSpec::Attention(a) => {
                     let kv = a.kv_heads * a.head_dim;
@@ -770,16 +789,27 @@ struct PrefillScratch {
     /// Shared batched router logits `[prefill_batch, max_experts]` for MoE
     /// layers (`None` for dense models: zero overhead on dense plans).
     moe_router: Option<MetalBuffer>,
+    /// Shared scratch for merged `attn_qkv_gate` (`None` unless used).
+    gdn_qkv_z: Option<MetalBuffer>,
+    /// Shared scratch for merged `ssm_beta_alpha` (`None` unless used).
+    gdn_ba: Option<MetalBuffer>,
 }
 
 impl PrefillScratch {
     fn plan(graph: &ModelGraph, capacity: usize, max_batch: Option<usize>, p: &mut Plan) {
         let w = PrefillWidths::of(graph, capacity);
+        let n = w.prefill_batch_capped(max_batch);
         for elems in w.sizes(max_batch) {
             p.scratch_f32(elems);
         }
         if w.moe_experts > 0 {
-            p.scratch_f32(w.prefill_batch_capped(max_batch) * w.moe_experts);
+            p.scratch_f32(n * w.moe_experts);
+        }
+        if w.gdn_qkv_z > 0 {
+            p.scratch_f32(n * w.gdn_qkv_z);
+        }
+        if w.gdn_ba > 0 {
+            p.scratch_f32(n * w.gdn_ba);
         }
     }
 
@@ -790,13 +820,21 @@ impl PrefillScratch {
         max_batch: Option<usize>,
     ) -> Result<Self> {
         let w = PrefillWidths::of(graph, capacity);
+        let n = w.prefill_batch_capped(max_batch);
         let [x, h, h2, a, b, c, d, e, proj, d2, g, u, gconv, gq, gk, gv, gbeta, ggate, gout, aq, ag, ascr] =
             w.sizes(max_batch);
         let moe_router = if w.moe_experts > 0 {
-            Some(zeros(
-                gpu,
-                w.prefill_batch_capped(max_batch) * w.moe_experts,
-            )?)
+            Some(zeros(gpu, n * w.moe_experts)?)
+        } else {
+            None
+        };
+        let gdn_qkv_z = if w.gdn_qkv_z > 0 {
+            Some(zeros(gpu, n * w.gdn_qkv_z)?)
+        } else {
+            None
+        };
+        let gdn_ba = if w.gdn_ba > 0 {
+            Some(zeros(gpu, n * w.gdn_ba)?)
         } else {
             None
         };
@@ -824,6 +862,8 @@ impl PrefillScratch {
             ag: zeros(gpu, ag)?,
             ascr: zeros(gpu, ascr)?,
             moe_router,
+            gdn_qkv_z,
+            gdn_ba,
         })
     }
 }
@@ -2199,13 +2239,19 @@ impl Ffn {
 
 /// Gated DeltaNet mixer: projections, causal convolution, L2-normed Q/K,
 /// gates, the delta-rule recurrence and the gated output norm.
+/// Supports both `dt_rank == groups` (Qwen3.5 0.8B/2B) and grouped GDN
+/// `dt_rank % groups == 0` with tiled `iv1 % groups` Q/K sharing (Qwen3.5/3.6/4
+/// 35B-A3B), plus optional merged `attn_qkv_gate` / `ssm_beta_alpha` and
+/// sigmoid output gate (`qwen4exp`).
 struct GdnBlock {
     spec: GatedDeltaNetSpec,
     eps: f32,
-    qkv: Matrix,
-    z: Matrix,
-    alpha: Matrix,
-    beta: Matrix,
+    qkv: Option<Matrix>,
+    z: Option<Matrix>,
+    qkv_z: Option<(Matrix, MetalBuffer)>,
+    alpha: Option<Matrix>,
+    beta: Option<Matrix>,
+    beta_alpha: Option<(Matrix, MetalBuffer)>,
     out: Matrix,
     ssm_a: MetalBuffer,
     ssm_dt: MetalBuffer,
@@ -2240,32 +2286,36 @@ struct GdnBlock {
 impl GdnBlock {
     fn state_elems(s: &GatedDeltaNetSpec) -> (usize, usize) {
         (
-            s.groups * s.state_size * s.head_v,
+            s.dt_rank * s.state_size * s.head_v,
             s.conv_kernel.saturating_sub(1).max(1) * s.channels,
         )
     }
 
     fn scratch_elems(s: &GatedDeltaNetSpec) -> [usize; 12] {
-        let gs = s.groups * s.state_size;
+        let qk_full = s.dt_rank * s.state_size;
         let v = s.head_v * s.dt_rank;
         [
-            s.channels, s.channels, gs, gs, v, v, s.dt_rank, s.dt_rank, s.dt_rank, s.dt_rank, v, v,
+            s.channels, s.channels, qk_full, qk_full, v, v, s.dt_rank, s.dt_rank, s.dt_rank,
+            s.dt_rank, v, v,
         ]
     }
 
-    /// The q/k/v split (per token and chunk-wide) takes equal key and
-    /// value widths; anything else needs its own split before it can run.
+    /// Validate Gated DeltaNet geometry: supports both `dt_rank == groups` and
+    /// grouped GDN (`dt_rank % groups == 0`, `channels == 2 * key + value`).
     fn check_supported(s: &GatedDeltaNetSpec) -> Result<()> {
         let key = s.groups * s.state_size;
-        if s.head_v * s.dt_rank != key || s.channels != 3 * key || s.groups != s.dt_rank {
+        let value = s.head_v * s.dt_rank;
+        if s.groups == 0
+            || s.dt_rank == 0
+            || !s.dt_rank.is_multiple_of(s.groups)
+            || s.head_v != s.state_size
+            || s.channels != 2 * key + value
+        {
             return Err(ChineError::new(
                 ErrorCode::UnsupportedArchitecture,
                 format!(
-                    "Gated DeltaNet geometry (key {key}, value {}, channels {}, groups {}, value heads {}) has no engine block yet",
-                    s.head_v * s.dt_rank,
-                    s.channels,
-                    s.groups,
-                    s.dt_rank
+                    "Gated DeltaNet geometry (key {key}, value {value}, channels {}, groups {}, value heads {}, state_size {}, head_v {}) has no engine block yet",
+                    s.channels, s.groups, s.dt_rank, s.state_size, s.head_v
                 ),
             )
             .with_action("Wait for the matching DeltaNet block; geometry is never approximated."));
@@ -2282,17 +2332,28 @@ impl GdnBlock {
     ) -> Result<()> {
         Self::check_supported(s)?;
         if resident {
-            for m in [s.qkv, s.z, s.alpha, s.beta, s.out] {
+            if let Some(m) = s.qkv_z {
                 p.weights += Matrix::plan(src, m)?;
+            } else {
+                p.weights += Matrix::plan(src, s.qkv)? + Matrix::plan(src, s.z)?;
             }
+            if let Some(m) = s.beta_alpha {
+                p.weights += Matrix::plan(src, m)?;
+            } else {
+                p.weights += Matrix::plan(src, s.alpha)? + Matrix::plan(src, s.beta)?;
+            }
+            p.weights += Matrix::plan(src, s.out)?;
+        }
+        if s.qkv_z.is_some() {
+            p.scratch_f32(s.channels + s.head_v * s.dt_rank);
+        }
+        if s.beta_alpha.is_some() {
+            p.scratch_f32(2 * s.dt_rank);
         }
         for v in [s.ssm_a, s.ssm_dt, s.ssm_norm, s.conv1d] {
             p.weights_f32(vector_len(src, v)?);
         }
         let (state, hist) = Self::state_elems(s);
-        // One live state/history per decode slot (ADR-014 item 1). The
-        // prefix-cache snapshot stays single-session (refused with
-        // slots > 1), so the snapshot pair only prices at slots == 1.
         let copies = opts.decode_slots + usize::from(opts.prefix_cache);
         for _ in 0..copies {
             p.state_f32(state);
@@ -2300,9 +2361,6 @@ impl GdnBlock {
         }
         let rollback_slots = opts.rollback_drafts();
         if rollback_slots > 0 {
-            // Rollback buffers: rewritten by every verify, so scratch. Each
-            // holds one snapshot per reject depth (0..drafts); a full accept
-            // keeps the post-chunk state and reads no rollback slot.
             p.scratch_f32(state * rollback_slots);
             p.scratch_f32(hist * rollback_slots);
         }
@@ -2327,8 +2385,6 @@ impl GdnBlock {
         } else {
             None
         };
-        // The rollback pair: one snapshot slot per reject depth (0..drafts);
-        // a full accept keeps the post-chunk state and reads no slot.
         let rollback_slots = opts.rollback_drafts();
         let rollback = if rollback_slots > 0 {
             Some((
@@ -2346,27 +2402,46 @@ impl GdnBlock {
             .collect::<Result<Vec<_>>>()?;
         let [qkv_out, conv_y, q, k, v, z_out, alpha_out, beta_raw, beta_out, gate, o, gated] =
             Self::scratch_elems(s);
-        let (qkv, z, alpha, beta, out) = match pool {
-            None => (
-                Matrix::load(gpu, src, s.qkv)?,
-                Matrix::load(gpu, src, s.z)?,
-                Matrix::load(gpu, src, s.alpha)?,
-                Matrix::load(gpu, src, s.beta)?,
-                Matrix::load(gpu, src, s.out)?,
-            ),
-            Some((lp, uploads)) => (
-                Matrix::from_pool(src, s.qkv, &lp.gdn_qkv, uploads)?,
-                Matrix::from_pool(src, s.z, &lp.gdn_z, uploads)?,
-                Matrix::from_pool(src, s.alpha, &lp.gdn_alpha, uploads)?,
-                Matrix::from_pool(src, s.beta, &lp.gdn_beta, uploads)?,
-                Matrix::from_pool(src, s.out, &lp.gdn_out, uploads)?,
-            ),
+        let mut pool = pool;
+        let load_mat = |t: Tensor,
+                        slot_fn: fn(&LayerMatrixPool) -> &Option<Arc<MetalBuffer>>,
+                        pool: &mut Option<(&LayerMatrixPool, &mut Vec<StreamedUpload>)>|
+         -> Result<Matrix> {
+            match pool {
+                None => Matrix::load(gpu, src, t),
+                Some((lp, uploads)) => Matrix::from_pool(src, t, slot_fn(lp), uploads),
+            }
         };
+        let (qkv, z, qkv_z) = if let Some(m) = s.qkv_z {
+            let mat = load_mat(m, |lp| &lp.gdn_qkv, &mut pool)?;
+            let buf = zeros(gpu, s.channels + s.head_v * s.dt_rank)?;
+            (None, None, Some((mat, buf)))
+        } else {
+            (
+                Some(load_mat(s.qkv, |lp| &lp.gdn_qkv, &mut pool)?),
+                Some(load_mat(s.z, |lp| &lp.gdn_z, &mut pool)?),
+                None,
+            )
+        };
+        let (alpha, beta, beta_alpha) = if let Some(m) = s.beta_alpha {
+            let mat = load_mat(m, |lp| &lp.gdn_alpha, &mut pool)?;
+            let buf = zeros(gpu, 2 * s.dt_rank)?;
+            (None, None, Some((mat, buf)))
+        } else {
+            (
+                Some(load_mat(s.alpha, |lp| &lp.gdn_alpha, &mut pool)?),
+                Some(load_mat(s.beta, |lp| &lp.gdn_beta, &mut pool)?),
+                None,
+            )
+        };
+        let out = load_mat(s.out, |lp| &lp.gdn_out, &mut pool)?;
         Ok(Self {
             qkv,
             z,
+            qkv_z,
             alpha,
             beta,
+            beta_alpha,
             out,
             ssm_a: vector(gpu, src, s.ssm_a)?,
             ssm_dt: vector(gpu, src, s.ssm_dt)?,
@@ -2473,12 +2548,170 @@ impl GdnBlock {
         )
     }
 
+    /// Apply the GDN output norm + gate (`silu(z)` for Qwen3.5/3.6, `sigmoid(z)`
+    /// for Qwen3.8/4 `qwen4exp`).
+    fn apply_gated_norm(
+        &self,
+        gpu: &Qwen35Gpu,
+        input: &MetalBuffer,
+        z: &MetalBuffer,
+        out: &MetalBuffer,
+        rows: u32,
+    ) -> Result<()> {
+        let head_v = self.spec.head_v as u32;
+        if self.spec.output_gate_sigmoid {
+            gpu.context()
+                .rmsnorm(input, &self.ssm_norm, out, rows, head_v, self.eps)?;
+            gpu.attn_gate_dev(out, z, rows * head_v)
+        } else {
+            gpu.gated_norm_dev(input, z, &self.ssm_norm, out, rows, head_v, self.eps)
+        }
+    }
+
+    fn project_in_decode(&self, gpu: &Qwen35Gpu, h: &MetalBuffer) -> Result<()> {
+        let ctx = gpu.context();
+        let ch = self.spec.channels as u32;
+        let vz = (self.spec.head_v * self.spec.dt_rank) as u32;
+        let dr = self.spec.dt_rank as u32;
+        if let Some((mat, tmp)) = &self.qkv_z {
+            mat.gemv(gpu, h, tmp)?;
+            ctx.copy_f32(tmp, 0, &self.qkv_out, 0, ch)?;
+            ctx.copy_f32(tmp, ch, &self.z_out, 0, vz)?;
+        } else {
+            self.qkv.as_ref().unwrap().gemv(gpu, h, &self.qkv_out)?;
+            self.z.as_ref().unwrap().gemv(gpu, h, &self.z_out)?;
+        }
+        if let Some((mat, tmp)) = &self.beta_alpha {
+            // In qwen4exp ssm_beta_alpha: beta rows FIRST, alpha rows SECOND.
+            mat.gemv(gpu, h, tmp)?;
+            ctx.copy_f32(tmp, 0, &self.beta_raw, 0, dr)?;
+            ctx.copy_f32(tmp, dr, &self.alpha_out, 0, dr)?;
+        } else {
+            self.alpha.as_ref().unwrap().gemv(gpu, h, &self.alpha_out)?;
+            self.beta.as_ref().unwrap().gemv(gpu, h, &self.beta_raw)?;
+        }
+        Ok(())
+    }
+
+    fn project_in_chunk(
+        &self,
+        gpu: &Qwen35Gpu,
+        s: &PrefillScratch,
+        n: usize,
+        exact: bool,
+    ) -> Result<()> {
+        let ctx = gpu.context();
+        let nn = n as u32;
+        let ch = self.spec.channels;
+        let vz = self.spec.head_v * self.spec.dt_rank;
+        let dr = self.spec.dt_rank;
+        if let Some((mat, _)) = &self.qkv_z {
+            let tmp = s.gdn_qkv_z.as_ref().ok_or_else(|| {
+                ChineError::new(ErrorCode::Internal, "missing gdn_qkv_z prefill scratch")
+            })?;
+            mat.gemm(gpu, &s.h, tmp, nn, exact)?;
+            let row_w = ch + vz;
+            for i in 0..n {
+                ctx.copy_f32(tmp, (i * row_w) as u32, &s.a, (i * ch) as u32, ch as u32)?;
+                ctx.copy_f32(
+                    tmp,
+                    (i * row_w + ch) as u32,
+                    &s.b,
+                    (i * vz) as u32,
+                    vz as u32,
+                )?;
+            }
+        } else {
+            self.qkv
+                .as_ref()
+                .unwrap()
+                .gemm(gpu, &s.h, &s.a, nn, exact)?;
+            self.z.as_ref().unwrap().gemm(gpu, &s.h, &s.b, nn, exact)?;
+        }
+        if let Some((mat, _)) = &self.beta_alpha {
+            let tmp = s.gdn_ba.as_ref().ok_or_else(|| {
+                ChineError::new(ErrorCode::Internal, "missing gdn_ba prefill scratch")
+            })?;
+            mat.gemm(gpu, &s.h, tmp, nn, exact)?;
+            let row_w = 2 * dr;
+            for i in 0..n {
+                // Beta FIRST -> s.d, Alpha SECOND -> s.c.
+                ctx.copy_f32(tmp, (i * row_w) as u32, &s.d, (i * dr) as u32, dr as u32)?;
+                ctx.copy_f32(
+                    tmp,
+                    (i * row_w + dr) as u32,
+                    &s.c,
+                    (i * dr) as u32,
+                    dr as u32,
+                )?;
+            }
+        } else {
+            self.alpha
+                .as_ref()
+                .unwrap()
+                .gemm(gpu, &s.h, &s.c, nn, exact)?;
+            self.beta
+                .as_ref()
+                .unwrap()
+                .gemm(gpu, &s.h, &s.d, nn, exact)?;
+        }
+        Ok(())
+    }
+
+    /// Split `conv_y` (`[n, 2 * key + value]`) into `q`, `k` (each `[n, dt_rank * state_size]`
+    /// with exact `iv1 % groups` tiling when `dt_rank > groups`), and `v` (`[n, value]`),
+    /// then L2-norm `q` and `k`.
+    #[allow(clippy::too_many_arguments)]
+    fn split_and_l2norm(
+        &self,
+        gpu: &Qwen35Gpu,
+        conv_y: &MetalBuffer,
+        q_buf: &MetalBuffer,
+        k_buf: &MetalBuffer,
+        v_buf: &MetalBuffer,
+        n: usize,
+    ) -> Result<()> {
+        let ctx = gpu.context();
+        let spec = &self.spec;
+        let nn = n as u32;
+        let key = spec.groups * spec.state_size;
+        let value = spec.head_v * spec.dt_rank;
+        let repeat = spec.dt_rank / spec.groups;
+        if repeat == 1 {
+            if n == 1 {
+                ctx.qwen35_split_qkv(conv_y, q_buf, k_buf, v_buf, key as u32)?;
+            } else {
+                ctx.qwen35_split_qkv_chunk(conv_y, q_buf, k_buf, v_buf, key as u32, nn)?;
+            }
+            let rows = nn * spec.groups as u32;
+            gpu.l2norm_dev(q_buf, q_buf, rows, spec.state_size as u32, self.eps)?;
+            gpu.l2norm_dev(k_buf, k_buf, rows, spec.state_size as u32, self.eps)?;
+        } else {
+            let ch = spec.channels;
+            let qk_full = spec.dt_rank * spec.state_size;
+            for i in 0..n {
+                let c_off = (i * ch) as u32;
+                let qk_off = (i * qk_full) as u32;
+                let v_off = (i * value) as u32;
+                // Tile [h0..h_{groups-1}] `repeat` times so v-head iv1 reads iv1 % groups
+                // (verbatim ggml_compute_forward_gated_delta_net: iq1 = iv1 % neq1).
+                for r in 0..repeat {
+                    let tile_off = qk_off + (r * key) as u32;
+                    ctx.copy_f32(conv_y, c_off, q_buf, tile_off, key as u32)?;
+                    ctx.copy_f32(conv_y, c_off + key as u32, k_buf, tile_off, key as u32)?;
+                }
+                ctx.copy_f32(conv_y, c_off + (2 * key) as u32, v_buf, v_off, value as u32)?;
+            }
+            let rows = nn * spec.dt_rank as u32;
+            gpu.l2norm_dev(q_buf, q_buf, rows, spec.state_size as u32, self.eps)?;
+            gpu.l2norm_dev(k_buf, k_buf, rows, spec.state_size as u32, self.eps)?;
+        }
+        Ok(())
+    }
+
     /// One token: `proj = mixer(h)`.
     fn decode(&self, gpu: &Qwen35Gpu, h: &MetalBuffer, proj: &MetalBuffer) -> Result<()> {
-        self.qkv.gemv(gpu, h, &self.qkv_out)?;
-        self.z.gemv(gpu, h, &self.z_out)?;
-        self.alpha.gemv(gpu, h, &self.alpha_out)?;
-        self.beta.gemv(gpu, h, &self.beta_raw)?;
+        self.project_in_decode(gpu, h)?;
         self.core(gpu, 0)?;
         self.out.gemv(gpu, &self.gated, proj)
     }
@@ -2499,10 +2732,7 @@ impl GdnBlock {
         let spec = &self.spec;
         let nn = n as u32;
         let exact = mode.exact;
-        self.qkv.gemm(gpu, &s.h, &s.a, nn, exact)?;
-        self.z.gemm(gpu, &s.h, &s.b, nn, exact)?;
-        self.alpha.gemm(gpu, &s.h, &s.c, nn, exact)?;
-        self.beta.gemm(gpu, &s.h, &s.d, nn, exact)?;
+        self.project_in_chunk(gpu, s, n, exact)?;
         if mode.chunk_core {
             self.core_chunk(gpu, s, n, slot, mode.capture)?;
             return self.out.gemm(gpu, &s.e, &s.proj, nn, exact);
@@ -2543,12 +2773,9 @@ impl GdnBlock {
         let spec = &self.spec;
         let n = slots.len();
         let nn = n as u32;
-        self.qkv.gemm(gpu, &s.h, &s.a, nn, exact)?;
-        self.z.gemm(gpu, &s.h, &s.b, nn, exact)?;
-        self.alpha.gemm(gpu, &s.h, &s.c, nn, exact)?;
-        self.beta.gemm(gpu, &s.h, &s.d, nn, exact)?;
+        self.project_in_chunk(gpu, s, n, exact)?;
         let ch = spec.channels as u32;
-        let key = (spec.groups * spec.state_size) as u32;
+        let qk_full = (spec.dt_rank * spec.state_size) as u32;
         let value = (spec.head_v * spec.dt_rank) as u32;
         let dr = spec.dt_rank as u32;
         for (i, &slot) in slots.iter().enumerate() {
@@ -2565,10 +2792,7 @@ impl GdnBlock {
             )?;
         }
         ctx.qwen35_silu(&s.gconv, nn * ch)?;
-        ctx.qwen35_split_qkv_chunk(&s.gconv, &s.gq, &s.gk, &s.gv, key, nn)?;
-        let l2_rows = nn * spec.groups as u32;
-        gpu.l2norm_dev(&s.gq, &s.gq, l2_rows, spec.state_size as u32, self.eps)?;
-        gpu.l2norm_dev(&s.gk, &s.gk, l2_rows, spec.state_size as u32, self.eps)?;
+        self.split_and_l2norm(gpu, &s.gconv, &s.gq, &s.gk, &s.gv, n)?;
         ctx.qwen35_beta_decay_chunk(
             &s.d,
             &s.c,
@@ -2580,12 +2804,12 @@ impl GdnBlock {
             nn,
         )?;
         let q_scale = 1.0 / (spec.state_size as f32).sqrt();
-        let strides = (key, value, dr);
+        let strides = (qk_full, value, dr);
         for (i, &slot) in slots.iter().enumerate() {
             let idx = i as u32;
             ctx.qwen35_gdn_step_off(
                 &s.gq,
-                idx * key,
+                idx * qk_full,
                 &s.gk,
                 &s.gv,
                 idx * value,
@@ -2595,22 +2819,14 @@ impl GdnBlock {
                 &self.states[slot as usize],
                 &s.gout,
                 idx * value,
-                spec.groups as u32,
+                dr,
                 spec.state_size as u32,
                 spec.head_v as u32,
                 q_scale,
                 strides,
             )?;
         }
-        gpu.gated_norm_dev(
-            &s.gout,
-            &s.b,
-            &self.ssm_norm,
-            &s.e,
-            nn * dr,
-            spec.head_v as u32,
-            self.eps,
-        )?;
+        self.apply_gated_norm(gpu, &s.gout, &s.b, &s.e, nn * dr)?;
         self.out.gemm(gpu, &s.e, &s.proj, nn, exact)
     }
 
@@ -2630,8 +2846,9 @@ impl GdnBlock {
         let ctx = gpu.context();
         let spec = &self.spec;
         let nn = n as u32;
-        let key = (spec.groups * spec.state_size) as u32;
+        let qk_full = (spec.dt_rank * spec.state_size) as u32;
         let value = (spec.head_v * spec.dt_rank) as u32;
+        let dr = spec.dt_rank as u32;
         let rollback = if capture {
             if nn < 2 {
                 return Err(ChineError::new(
@@ -2645,16 +2862,6 @@ impl GdnBlock {
                     "rollback capture on a block loaded without speculation",
                 ));
             };
-            // History slot r = the pre-chunk history shifted by rows
-            // 0..=r of this block's own input rows (s.a is exactly that
-            // here, inside this block's chunk) — a pure permutation of
-            // the ring and the input rows, composed from two copies, no
-            // kernel: ring[j] for j < h-n-1 stays pre[j+n+1], the tail
-            // takes x rows 0..=r. Slot 0 is the single-draft rollback
-            // point and equals the old capture-time shift by row 0.
-            // One slot per reject depth: the cycle rejects a < k drafts,
-            // so slots 0..=k-1 (rows 0..=k-1) cover every restore; the
-            // full accept keeps the post-chunk state and reads no slot.
             let (hist, ch): (u32, u32) = (
                 (self.hists[slot as usize].len() / 4) as u32,
                 spec.channels as u32,
@@ -2663,11 +2870,9 @@ impl GdnBlock {
             for r in 0..nn - 1 {
                 let n = r + 1;
                 let dst = r * hist;
-                // Part A: rows n..h of the pre-chunk ring -> rows 0..h-n.
                 if h > n {
                     ctx.copy_f32(&self.hists[slot as usize], n * ch, &rb.1, dst, (h - n) * ch)?;
                 }
-                // Part B: x rows 0..n-1 -> rows h-n..h.
                 ctx.copy_f32(&s.a, 0, &rb.1, dst + (h - n) * ch, n * ch)?;
             }
             Some(rb)
@@ -2684,10 +2889,7 @@ impl GdnBlock {
             nn,
         )?;
         ctx.qwen35_silu(&s.gconv, nn * spec.channels as u32)?;
-        ctx.qwen35_split_qkv_chunk(&s.gconv, &s.gq, &s.gk, &s.gv, key, nn)?;
-        let rows = nn * spec.groups as u32;
-        gpu.l2norm_dev(&s.gq, &s.gq, rows, spec.state_size as u32, self.eps)?;
-        gpu.l2norm_dev(&s.gk, &s.gk, rows, spec.state_size as u32, self.eps)?;
+        self.split_and_l2norm(gpu, &s.gconv, &s.gq, &s.gk, &s.gv, n)?;
         ctx.qwen35_beta_decay_chunk(
             &s.d,
             &s.c,
@@ -2695,11 +2897,11 @@ impl GdnBlock {
             &self.ssm_a,
             &s.gbeta,
             &s.ggate,
-            spec.dt_rank as u32,
+            dr,
             nn,
         )?;
         let q_scale = 1.0 / (spec.state_size as f32).sqrt();
-        let strides = (key, value, spec.dt_rank as u32);
+        let strides = (qk_full, value, dr);
         match rollback {
             Some(rb) => ctx.qwen35_gdn_chunk_snap(
                 &s.gq,
@@ -2709,11 +2911,9 @@ impl GdnBlock {
                 &s.gbeta,
                 &self.states[slot as usize],
                 &s.gout,
-                // Every reject depth (rows 0..=nn-2) lands in its snapshot
-                // slot; a full accept keeps the post-chunk state directly.
                 (&rb.0, nn - 2),
-                spec.groups as u32 * spec.state_size as u32 * spec.head_v as u32,
-                spec.groups as u32,
+                dr * spec.state_size as u32 * spec.head_v as u32,
+                dr,
                 spec.state_size as u32,
                 spec.head_v as u32,
                 q_scale,
@@ -2728,7 +2928,7 @@ impl GdnBlock {
                 &s.gbeta,
                 &self.states[slot as usize],
                 &s.gout,
-                spec.groups as u32,
+                dr,
                 spec.state_size as u32,
                 spec.head_v as u32,
                 q_scale,
@@ -2736,15 +2936,7 @@ impl GdnBlock {
                 strides,
             )?,
         }
-        gpu.gated_norm_dev(
-            &s.gout,
-            &s.b,
-            &self.ssm_norm,
-            &s.e,
-            nn * spec.dt_rank as u32,
-            spec.head_v as u32,
-            self.eps,
-        )
+        self.apply_gated_norm(gpu, &s.gout, &s.b, &s.e, nn * dr)
     }
 
     /// The sequential per-token core, from `qkv_out`/`z_out`/`alpha_out`/
@@ -2762,27 +2954,7 @@ impl GdnBlock {
             s.conv_kernel as u32,
         )?;
         ctx.qwen35_silu(&self.conv_y, s.channels as u32)?;
-        ctx.qwen35_split_qkv(
-            &self.conv_y,
-            &self.q,
-            &self.k,
-            &self.v,
-            (s.groups * s.state_size) as u32,
-        )?;
-        gpu.l2norm_dev(
-            &self.q,
-            &self.q,
-            s.groups as u32,
-            s.state_size as u32,
-            self.eps,
-        )?;
-        gpu.l2norm_dev(
-            &self.k,
-            &self.k,
-            s.groups as u32,
-            s.state_size as u32,
-            self.eps,
-        )?;
+        self.split_and_l2norm(gpu, &self.conv_y, &self.q, &self.k, &self.v, 1)?;
         gpu.beta_decay_dev(
             &self.beta_raw,
             &self.alpha_out,
@@ -2800,20 +2972,12 @@ impl GdnBlock {
             &self.beta_out,
             &self.states[slot as usize],
             &self.o,
-            s.groups as u32,
+            s.dt_rank as u32,
             s.state_size as u32,
             s.head_v as u32,
             1.0 / (s.state_size as f32).sqrt(),
         )?;
-        gpu.gated_norm_dev(
-            &self.o,
-            &self.z_out,
-            &self.ssm_norm,
-            &self.gated,
-            s.dt_rank as u32,
-            s.head_v as u32,
-            self.eps,
-        )
+        self.apply_gated_norm(gpu, &self.o, &self.z_out, &self.gated, s.dt_rank as u32)
     }
 }
 
@@ -2857,6 +3021,73 @@ impl KvCache {
     }
 }
 
+/// Qwen Sparse Attention (QSA) block-pooled lightning indexer (`qwen4exp`):
+/// GPU projections (`q_proj`, `k_proj`) + exact host raw/pooled key state.
+struct QsaBlock {
+    q_proj: Matrix,
+    k_proj: Matrix,
+    q_buf: MetalBuffer,
+    k_buf: MetalBuffer,
+    q_chunk: MetalBuffer,
+    k_chunk: MetalBuffer,
+    state: std::cell::RefCell<QsaIndexerState>,
+}
+
+impl QsaBlock {
+    fn plan(
+        spec: &QsaIndexerSpec,
+        src: &dyn WeightSource,
+        prefill_batch: usize,
+        _resident: bool,
+        p: &mut Plan,
+    ) -> Result<()> {
+        p.weights += Matrix::plan(src, spec.q_proj)? + Matrix::plan(src, spec.k_proj)?;
+        p.scratch_f32(spec.n_head * spec.head_dim); // q_buf
+        p.scratch_f32(spec.head_dim); // k_buf
+        p.scratch_f32(prefill_batch * spec.n_head * spec.head_dim); // q_chunk
+        p.scratch_f32(prefill_batch * spec.head_dim); // k_chunk
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load(
+        gpu: &Qwen35Gpu,
+        src: &dyn WeightSource,
+        spec: &QsaIndexerSpec,
+        attn: &AttentionSpec,
+        eps: f32,
+        capacity: usize,
+        prefill_batch: usize,
+    ) -> Result<Self> {
+        let q_norm = src.read_vector(spec.q_norm.index)?;
+        let k_norm = src.read_vector(spec.k_norm.index)?;
+        Ok(Self {
+            q_proj: Matrix::load(gpu, src, spec.q_proj)?,
+            k_proj: Matrix::load(gpu, src, spec.k_proj)?,
+            q_buf: zeros(gpu, spec.n_head * spec.head_dim)?,
+            k_buf: zeros(gpu, spec.head_dim)?,
+            q_chunk: zeros(gpu, prefill_batch * spec.n_head * spec.head_dim)?,
+            k_chunk: zeros(gpu, prefill_batch * spec.head_dim)?,
+            state: std::cell::RefCell::new(QsaIndexerState::new(
+                capacity,
+                spec.n_head,
+                spec.head_dim,
+                spec.top_k,
+                spec.compress_ratio,
+                attn.rope_dims,
+                attn.rope_base,
+                eps,
+                q_norm,
+                k_norm,
+            )),
+        })
+    }
+
+    fn reset(&self) {
+        self.state.borrow_mut().reset();
+    }
+}
+
 struct AttentionBlock {
     spec: AttentionSpec,
     kv: KvCache,
@@ -2885,6 +3116,8 @@ struct AttentionBlock {
     attn: MetalBuffer,
     kv_scratch: MetalBuffer,
     cache_cap: usize,
+    /// Optional Qwen Sparse Attention (QSA) indexer (`qwen4exp`).
+    qsa: Option<Box<QsaBlock>>,
 }
 
 impl AttentionBlock {
@@ -2936,12 +3169,14 @@ impl AttentionBlock {
         [gated * 2, hd, gated, kv, kv, hd, kv_scratch]
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn plan(
         s: &AttentionSpec,
         src: &dyn WeightSource,
         capacity: usize,
         kv: KvCache,
         slots: usize,
+        prefill_batch: usize,
         resident: bool,
         p: &mut Plan,
     ) -> Result<()> {
@@ -2958,6 +3193,9 @@ impl AttentionBlock {
         }
         for b in [s.q_bias, s.k_bias, s.v_bias].into_iter().flatten() {
             p.weights_f32(vector_len(src, b)?);
+        }
+        if let Some(qsa) = &s.qsa {
+            QsaBlock::plan(qsa, src, prefill_batch, resident, p)?;
         }
         // The RoPE frequency table is derived by the engine, not artifact
         // weight bytes, so it is priced as scratch (the planner's weights
@@ -2983,6 +3221,7 @@ impl AttentionBlock {
         capacity: usize,
         kv: KvCache,
         slots: usize,
+        prefill_batch: usize,
         pool: Option<(&LayerMatrixPool, &mut Vec<StreamedUpload>)>,
     ) -> Result<Self> {
         let (q_norm, k_norm) = Self::check_supported(s)?;
@@ -3039,6 +3278,12 @@ impl AttentionBlock {
                 Matrix::from_pool(src, s.o, &lp.attn_o, uploads)?,
             ),
         };
+        let qsa = s
+            .qsa
+            .as_ref()
+            .map(|q| QsaBlock::load(gpu, src, q, s, eps, capacity, prefill_batch))
+            .transpose()?
+            .map(Box::new);
         Ok(Self {
             q_w,
             k_w,
@@ -3060,6 +3305,7 @@ impl AttentionBlock {
             attn: zeros(gpu, attn)?,
             kv_scratch: zeros(gpu, kv_scratch)?,
             cache_cap: capacity,
+            qsa,
             spec: s.clone(),
             kv,
             eps,
@@ -3072,6 +3318,9 @@ impl AttentionBlock {
         }
         for buf in &self.v_caches {
             zero_fill(buf)?;
+        }
+        if let Some(qsa) = &self.qsa {
+            qsa.reset();
         }
         Ok(())
     }
@@ -3159,13 +3408,215 @@ impl AttentionBlock {
         Ok(())
     }
 
+    /// Exact sparse GQA attention over `selected` KV positions (QSA Case B when
+    /// `pos + 1 > top_k`): runs Q/K norm, RoPE, and KV store on GPU identically
+    /// to [`Self::core`], computes exact softmax over only `selected` KV entries
+    /// at the declared KV precision, and finishes with the sigmoid output gate on GPU.
+    fn core_qsa_sparse(
+        &self,
+        gpu: &Qwen35Gpu,
+        pos: u32,
+        slot: u32,
+        selected: &[usize],
+    ) -> Result<()> {
+        let ctx = gpu.context();
+        let s = &self.spec;
+        let (k_cache, v_cache) = (&self.k_caches[slot as usize], &self.v_caches[slot as usize]);
+        if let (Some(qg), Some(gate)) = (&self.qg, &self.gate) {
+            gpu.q_gate_split_dev(qg, &self.q, gate, s.heads as u32, s.head_dim as u32)?;
+        }
+        if let (Some(q_norm), Some(k_norm)) = (&self.q_norm, &self.k_norm) {
+            ctx.qk_norm(
+                &self.q,
+                q_norm,
+                &self.q,
+                &self.k,
+                k_norm,
+                &self.k,
+                s.heads as u32,
+                s.kv_heads as u32,
+                s.head_dim as u32,
+                self.eps,
+            )?;
+        }
+        if s.rope_interleaved {
+            ctx.qwen35_rope_interleaved_chunk(
+                &self.q,
+                &self.k,
+                &self.inv_freq,
+                pos,
+                s.heads as u32,
+                s.kv_heads as u32,
+                s.head_dim as u32,
+                s.rope_dims as u32,
+                1,
+            )?;
+        } else {
+            gpu.rope_partial_dev(
+                &self.q,
+                &self.k,
+                &self.inv_freq,
+                pos,
+                s.heads as u32,
+                s.kv_heads as u32,
+                s.head_dim as u32,
+                s.rope_dims as u32,
+            )?;
+        }
+        match self.kv {
+            KvCache::F16 => {
+                ctx.qwen35_kv_store_chunk(
+                    &self.k,
+                    &self.v,
+                    k_cache,
+                    v_cache,
+                    pos,
+                    self.cache_cap as u32,
+                    s.head_dim as u32,
+                    s.kv_heads as u32,
+                    1,
+                    false,
+                )?;
+            }
+            KvCache::F32 => {
+                ctx.qwen35_kv_store_chunk(
+                    &self.k,
+                    &self.v,
+                    k_cache,
+                    v_cache,
+                    pos,
+                    self.cache_cap as u32,
+                    s.head_dim as u32,
+                    s.kv_heads as u32,
+                    1,
+                    true,
+                )?;
+            }
+            KvCache::Q8_0 => {
+                ctx.qwen35_kv_store_q8_0_chunk(
+                    &self.k,
+                    &self.v,
+                    k_cache,
+                    v_cache,
+                    pos,
+                    self.cache_cap as u32,
+                    s.head_dim as u32,
+                    s.kv_heads as u32,
+                    1,
+                )?;
+            }
+        }
+        let kv_type_id = match self.kv {
+            KvCache::F32 => 0u32,
+            KvCache::F16 => 1u32,
+            KvCache::Q8_0 => 8u32,
+        };
+        let row_bytes = self.kv.row_bytes(s.head_dim);
+        let head_stride = self.cache_cap * row_bytes;
+        let scale = 1.0f32 / (s.head_dim as f32).sqrt();
+        let gqa = s.heads / s.kv_heads;
+        gpu.sync_point(|| {
+            let mut q_raw = vec![0u8; s.heads * s.head_dim * 4];
+            self.q.download(0, &mut q_raw)?;
+            let q_vals: Vec<f32> = q_raw
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            let mut k_rows = vec![vec![0.0f32; selected.len() * s.head_dim]; s.kv_heads];
+            let mut v_rows = vec![vec![0.0f32; selected.len() * s.head_dim]; s.kv_heads];
+            let mut raw = vec![0u8; row_bytes];
+            let mut dec = Vec::with_capacity(s.head_dim);
+            for kv_h in 0..s.kv_heads {
+                for (j, &p) in selected.iter().enumerate() {
+                    let off = kv_h * head_stride + p * row_bytes;
+                    k_cache.download(off, &mut raw)?;
+                    dec.clear();
+                    crate::tensor::dequant_into(kv_type_id, &raw, &mut dec)?;
+                    k_rows[kv_h][j * s.head_dim..(j + 1) * s.head_dim].copy_from_slice(&dec);
+                    v_cache.download(off, &mut raw)?;
+                    dec.clear();
+                    crate::tensor::dequant_into(kv_type_id, &raw, &mut dec)?;
+                    v_rows[kv_h][j * s.head_dim..(j + 1) * s.head_dim].copy_from_slice(&dec);
+                }
+            }
+            let mut attn_out = vec![0.0f32; s.heads * s.head_dim];
+            let mut scores = vec![0.0f32; selected.len()];
+            for h in 0..s.heads {
+                let kv_h = h / gqa;
+                let qh = &q_vals[h * s.head_dim..(h + 1) * s.head_dim];
+                let mut max_s = f32::NEG_INFINITY;
+                for j in 0..selected.len() {
+                    let kh = &k_rows[kv_h][j * s.head_dim..(j + 1) * s.head_dim];
+                    let mut dot = 0.0f32;
+                    for d in 0..s.head_dim {
+                        dot += qh[d] * kh[d];
+                    }
+                    let sc = dot * scale;
+                    scores[j] = sc;
+                    if sc > max_s {
+                        max_s = sc;
+                    }
+                }
+                let mut sum = 0.0f32;
+                for sc in &mut scores {
+                    *sc = (*sc - max_s).exp();
+                    sum += *sc;
+                }
+                let inv = 1.0f32 / sum;
+                let dst = &mut attn_out[h * s.head_dim..(h + 1) * s.head_dim];
+                for j in 0..selected.len() {
+                    let w = scores[j] * inv;
+                    let vh = &v_rows[kv_h][j * s.head_dim..(j + 1) * s.head_dim];
+                    for d in 0..s.head_dim {
+                        dst[d] += w * vh[d];
+                    }
+                }
+            }
+            self.attn.upload(0, &f32_bytes(&attn_out))?;
+            Ok(())
+        })?;
+        if let Some(gate) = &self.gate {
+            gpu.attn_gate_dev(&self.attn, gate, (s.heads * s.head_dim) as u32)?;
+        }
+        Ok(())
+    }
+
     fn decode(&self, gpu: &Qwen35Gpu, h: &MetalBuffer, proj: &MetalBuffer, pos: u32) -> Result<()> {
+        let qsa_sel = if let Some(qsa) = &self.qsa {
+            qsa.k_proj.gemv(gpu, h, &qsa.k_buf)?;
+            qsa.q_proj.gemv(gpu, h, &qsa.q_buf)?;
+            let (k_len, q_len) = (qsa.k_buf.len(), qsa.q_buf.len());
+            gpu.sync_point(|| {
+                let mut k_raw = vec![0u8; k_len];
+                let mut q_raw = vec![0u8; q_len];
+                qsa.k_buf.download(0, &mut k_raw)?;
+                qsa.q_buf.download(0, &mut q_raw)?;
+                let kf: Vec<f32> = k_raw
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                    .collect();
+                let qf: Vec<f32> = q_raw
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                    .collect();
+                Ok(qsa
+                    .state
+                    .borrow_mut()
+                    .record_and_select(pos as usize, &kf, &qf))
+            })?
+        } else {
+            None
+        };
         let q_dst = self.qg.as_ref().unwrap_or(&self.q);
         self.q_w.gemv(gpu, h, q_dst)?;
         self.k_w.gemv(gpu, h, &self.k)?;
         self.v_w.gemv(gpu, h, &self.v)?;
         self.apply_qkv_biases(gpu, q_dst, &self.k, &self.v, 1)?;
-        self.core(gpu, pos, 0)?;
+        if let Some(sel) = qsa_sel {
+            self.core_qsa_sparse(gpu, pos, 0, &sel)?;
+        } else {
+            self.core(gpu, pos, 0)?;
+        }
         self.o_w.gemv(gpu, &self.attn, proj)
     }
 
@@ -3184,11 +3635,46 @@ impl AttentionBlock {
         let spec = &self.spec;
         let nn = n as u32;
         let exact = mode.exact;
+        let qsa_sels: Option<Vec<Option<Vec<usize>>>> = if let Some(qsa) = &self.qsa {
+            qsa.k_proj.gemm(gpu, &s.h, &qsa.k_chunk, nn, exact)?;
+            qsa.q_proj.gemm(gpu, &s.h, &qsa.q_chunk, nn, exact)?;
+            let idx_d = spec.qsa.as_ref().unwrap().head_dim;
+            let idx_q = spec.qsa.as_ref().unwrap().n_head * idx_d;
+            gpu.sync_point(|| {
+                let mut k_raw = vec![0u8; n * idx_d * 4];
+                let mut q_raw = vec![0u8; n * idx_q * 4];
+                qsa.k_chunk.download(0, &mut k_raw)?;
+                qsa.q_chunk.download(0, &mut q_raw)?;
+                let kf: Vec<f32> = k_raw
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                    .collect();
+                let qf: Vec<f32> = q_raw
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                    .collect();
+                let mut st = qsa.state.borrow_mut();
+                let mut sels = Vec::with_capacity(n);
+                for i in 0..n {
+                    sels.push(st.record_and_select(
+                        pos0 as usize + i,
+                        &kf[i * idx_d..(i + 1) * idx_d],
+                        &qf[i * idx_q..(i + 1) * idx_q],
+                    ));
+                }
+                Ok(Some(sels))
+            })?
+        } else {
+            None
+        };
+        let any_sparse = qsa_sels
+            .as_ref()
+            .is_some_and(|v| v.iter().any(Option::is_some));
         self.q_w.gemm(gpu, &s.h, &s.a, nn, exact)?;
         self.k_w.gemm(gpu, &s.h, &s.b, nn, exact)?;
         self.v_w.gemm(gpu, &s.h, &s.c, nn, exact)?;
         self.apply_qkv_biases(gpu, &s.a, &s.b, &s.c, nn)?;
-        if mode.chunk_core {
+        if mode.chunk_core && !any_sparse {
             self.core_chunk(gpu, s, n, pos0, slot)?;
             return self.o_w.gemm(gpu, &s.e, &s.proj, nn, exact);
         }
@@ -3200,7 +3686,11 @@ impl AttentionBlock {
             ctx.copy_f32(&s.a, (i * qgw) as u32, q_dst, 0, qgw as u32)?;
             ctx.copy_f32(&s.b, (i * kvw) as u32, &self.k, 0, kvw as u32)?;
             ctx.copy_f32(&s.c, (i * kvw) as u32, &self.v, 0, kvw as u32)?;
-            self.core(gpu, pos0 + i as u32, slot)?;
+            if let Some(sel) = qsa_sels.as_ref().and_then(|v| v[i].as_deref()) {
+                self.core_qsa_sparse(gpu, pos0 + i as u32, slot, sel)?;
+            } else {
+                self.core(gpu, pos0 + i as u32, slot)?;
+            }
             ctx.copy_f32(&self.attn, 0, &s.e, (i * aw) as u32, aw as u32)?;
         }
         self.o_w.gemm(gpu, &s.e, &s.proj, nn, exact)
@@ -3647,12 +4137,405 @@ enum Mixer {
     Attention(Box<AttentionBlock>),
 }
 
-/// One layer: `x += mixer(norm(x)); x += ffn(norm(x))`.
+/// Shared GPU scratch for Hyper-Connections (`qwen4exp`, `hc_count > 1`):
+/// holds the multi-stream residual `[prefill_batch, hc, hidden]` and mixer
+/// intermediates. Allocated once per model (`None` for standard `hc_count == 1`).
+struct HcScratch {
+    res_hc: MetalBuffer,
+    xn: MetalBuffer,
+    lo_inj: MetalBuffer,
+    lo: MetalBuffer,
+    inj: MetalBuffer,
+    gate: MetalBuffer,
+}
+
+impl HcScratch {
+    fn max_low_rank(graph: &ModelGraph) -> usize {
+        let mut max_lr = graph.hc_head.as_ref().map_or(0, |h| h.low_rank);
+        for l in &graph.layers {
+            if let Some(h) = &l.hc_attn {
+                max_lr = max_lr.max(h.low_rank);
+            }
+            if let Some(h) = &l.hc_ffn {
+                max_lr = max_lr.max(h.low_rank);
+            }
+        }
+        max_lr.max(1)
+    }
+
+    fn plan(graph: &ModelGraph, prefill_batch: usize, p: &mut Plan) {
+        if graph.hc_count <= 1 {
+            return;
+        }
+        let hc = graph.hc_count;
+        let hc_dim = hc * graph.hidden;
+        let lr = Self::max_low_rank(graph);
+        p.scratch_f32(prefill_batch * hc_dim); // res_hc
+        p.scratch_f32(prefill_batch * hc_dim); // xn
+        p.scratch_f32(prefill_batch * (lr + hc)); // lo_inj
+        p.scratch_f32(prefill_batch * lr); // lo
+        p.scratch_f32(prefill_batch * hc); // inj
+        p.scratch_f32(prefill_batch * hc_dim); // gate
+    }
+
+    fn load(gpu: &Qwen35Gpu, graph: &ModelGraph, prefill_batch: usize) -> Result<Option<Self>> {
+        if graph.hc_count <= 1 {
+            return Ok(None);
+        }
+        let hc = graph.hc_count;
+        let hc_dim = hc * graph.hidden;
+        let lr = Self::max_low_rank(graph);
+        Ok(Some(Self {
+            res_hc: zeros(gpu, prefill_batch * hc_dim)?,
+            xn: zeros(gpu, prefill_batch * hc_dim)?,
+            lo_inj: zeros(gpu, prefill_batch * (lr + hc))?,
+            lo: zeros(gpu, prefill_batch * lr)?,
+            inj: zeros(gpu, prefill_batch * hc)?,
+            gate: zeros(gpu, prefill_batch * hc_dim)?,
+        }))
+    }
+}
+
+enum HyperConnDown {
+    Split {
+        down: Matrix,
+        inject: Option<Matrix>,
+    },
+    Merged(Matrix),
+}
+
+/// Hyper-Connections pre-mixer and post-combiner (`qwen4exp`):
+/// replaces pre/post/output RMSNorms with a low-rank gated stream mixer over
+/// `hc` parallel residual streams (`llama_model_qwen4exp::graph::build_hc_mix`
+/// and `build_hc_combine`).
+struct HyperConnBlock {
+    norm: MetalBuffer,
+    down: HyperConnDown,
+    up: Matrix,
+    hc: usize,
+    hidden: usize,
+    low_rank: usize,
+}
+
+impl HyperConnBlock {
+    fn plan(spec: &HyperConnSpec, src: &dyn WeightSource, p: &mut Plan) -> Result<()> {
+        p.weights_f32(vector_len(src, spec.norm)?);
+        match spec.down {
+            HyperConnDownSpec::Split { down, inject } => {
+                p.weights += Matrix::plan(src, down)?;
+                if let Some(inj) = inject {
+                    p.weights += Matrix::plan(src, inj)?;
+                }
+            }
+            HyperConnDownSpec::Merged(m) => {
+                p.weights += Matrix::plan(src, m)?;
+            }
+        }
+        p.weights += Matrix::plan(src, spec.up)?;
+        Ok(())
+    }
+
+    fn load(
+        gpu: &Qwen35Gpu,
+        src: &dyn WeightSource,
+        spec: &HyperConnSpec,
+        hidden: usize,
+    ) -> Result<Self> {
+        let down = match spec.down {
+            HyperConnDownSpec::Split { down, inject } => HyperConnDown::Split {
+                down: Matrix::load(gpu, src, down)?,
+                inject: inject.map(|t| Matrix::load(gpu, src, t)).transpose()?,
+            },
+            HyperConnDownSpec::Merged(m) => HyperConnDown::Merged(Matrix::load(gpu, src, m)?),
+        };
+        Ok(Self {
+            norm: vector(gpu, src, spec.norm)?,
+            down,
+            up: Matrix::load(gpu, src, spec.up)?,
+            hc: spec.hc_count,
+            hidden,
+            low_rank: spec.low_rank,
+        })
+    }
+
+    /// Mix `hc_s.res_hc` (`[n, hc, hidden]`) into `out` (`[n, hidden]`) and write
+    /// scatter weights into `hc_s.inj` (`[n, hc]`, when this block has `inject`).
+    fn mix(
+        &self,
+        gpu: &Qwen35Gpu,
+        hc_s: &HcScratch,
+        out: &MetalBuffer,
+        n: usize,
+        eps: f32,
+        exact: bool,
+    ) -> Result<()> {
+        let ctx = gpu.context();
+        let nn = n as u32;
+        let hc = self.hc;
+        let lr = self.low_rank;
+        let inv_hc = 1.0f32 / hc as f32;
+        ctx.grouped_rmsnorm_f32(
+            &hc_s.res_hc,
+            &self.norm,
+            &hc_s.xn,
+            nn,
+            hc as u32,
+            self.hidden as u32,
+            eps,
+        )?;
+        match &self.down {
+            HyperConnDown::Merged(mat) => {
+                if n == 1 {
+                    mat.gemv(gpu, &hc_s.xn, &hc_s.lo_inj)?;
+                } else {
+                    mat.gemm(gpu, &hc_s.xn, &hc_s.lo_inj, nn, exact)?;
+                }
+                let row_w = lr + hc;
+                ctx.f32_scale(&hc_s.lo_inj, &hc_s.lo_inj, inv_hc, (n * row_w) as u32)?;
+                for i in 0..n {
+                    ctx.copy_f32(
+                        &hc_s.lo_inj,
+                        (i * row_w) as u32,
+                        &hc_s.lo,
+                        (i * lr) as u32,
+                        lr as u32,
+                    )?;
+                    ctx.copy_f32(
+                        &hc_s.lo_inj,
+                        (i * row_w + lr) as u32,
+                        &hc_s.inj,
+                        (i * hc) as u32,
+                        hc as u32,
+                    )?;
+                }
+            }
+            HyperConnDown::Split { down, inject } => {
+                if n == 1 {
+                    down.gemv(gpu, &hc_s.xn, &hc_s.lo)?;
+                } else {
+                    down.gemm(gpu, &hc_s.xn, &hc_s.lo, nn, exact)?;
+                }
+                ctx.f32_scale(&hc_s.lo, &hc_s.lo, inv_hc, (n * lr) as u32)?;
+                if let Some(inj_mat) = inject {
+                    if n == 1 {
+                        inj_mat.gemv(gpu, &hc_s.xn, &hc_s.inj)?;
+                    } else {
+                        inj_mat.gemm(gpu, &hc_s.xn, &hc_s.inj, nn, exact)?;
+                    }
+                    ctx.f32_scale(&hc_s.inj, &hc_s.inj, inv_hc, (n * hc) as u32)?;
+                }
+            }
+        }
+        ctx.silu_f32(&hc_s.lo, (n * lr) as u32)?;
+        if n == 1 {
+            self.up.gemv(gpu, &hc_s.lo, &hc_s.gate)?;
+        } else {
+            self.up.gemm(gpu, &hc_s.lo, &hc_s.gate, nn, exact)?;
+        }
+        ctx.hc_pre_gated_f32(&hc_s.xn, &hc_s.gate, out, nn, hc as u32, self.hidden as u32)
+    }
+
+    /// Scatter `block_out` (`[n, hidden]`) into `hc_s.res_hc` (`[n, hc, hidden]`):
+    /// `res_hc[t, c, d] += (2 * sigmoid(inj[t, c])) * block_out[t, d]`.
+    fn combine(
+        &self,
+        gpu: &Qwen35Gpu,
+        hc_s: &HcScratch,
+        block_out: &MetalBuffer,
+        n: usize,
+    ) -> Result<()> {
+        gpu.context().hc_post_combine_f32(
+            &hc_s.res_hc,
+            block_out,
+            &hc_s.inj,
+            n as u32,
+            self.hc as u32,
+            self.hidden as u32,
+        )
+    }
+}
+
+/// Off-GPU Per-Layer N-Gram Embedding (PLE / Engram) block (`qwen4exp`):
+/// keeps `per_layer_token_embd.weight` 100% off-GPU (`TensorClass::HostStreamed`),
+/// lazily reads only the active token's `ple_n_heads` rows from the verified
+/// `WeightSource`, projects `ple_key`/`ple_value` + grouped norms on Metal, and
+/// runs exact signed-sqrt sigmoid gating + dilated causal conv1d + residual add.
+struct PleBlock {
+    spec: PleSpec,
+    hc: usize,
+    hidden: usize,
+    table_scale: Option<f32>,
+    key: Matrix,
+    value: Matrix,
+    norm_key: MetalBuffer,
+    norm_query: MetalBuffer,
+    norm_conv_w: Vec<f32>,
+    emb_buf: MetalBuffer,
+    key_buf: MetalBuffer,
+    key_norm_buf: MetalBuffer,
+    query_norm_buf: MetalBuffer,
+    val_buf: MetalBuffer,
+    conv_state: std::cell::RefCell<PleConvState>,
+}
+
+impl PleBlock {
+    fn plan(
+        spec: &PleSpec,
+        graph: &ModelGraph,
+        src: &dyn WeightSource,
+        prefill_batch: usize,
+        p: &mut Plan,
+    ) -> Result<()> {
+        // NOTE: `spec.table` (`per_layer_token_embd.weight`) is intentionally
+        // NOT priced on the GPU: it is `TensorClass::HostStreamed` (zero VRAM).
+        p.weights += Matrix::plan(src, spec.key)? + Matrix::plan(src, spec.value)?;
+        p.weights_f32(vector_len(src, spec.norm_key)?);
+        p.weights_f32(vector_len(src, spec.norm_query)?);
+        let n_heads = (spec.ngram_size - 1) * spec.heads_per_ngram;
+        let hc_dim = graph.hc_count * graph.hidden;
+        p.scratch_f32(prefill_batch * n_heads * spec.head_dim); // emb_buf
+        p.scratch_f32(prefill_batch * hc_dim); // key_buf
+        p.scratch_f32(prefill_batch * hc_dim); // key_norm_buf
+        p.scratch_f32(prefill_batch * hc_dim); // query_norm_buf
+        p.scratch_f32(prefill_batch * graph.hidden); // val_buf
+        Ok(())
+    }
+
+    fn load(
+        gpu: &Qwen35Gpu,
+        src: &dyn WeightSource,
+        spec: &PleSpec,
+        graph: &ModelGraph,
+        prefill_batch: usize,
+    ) -> Result<Self> {
+        let table_scale = match spec.table_scale {
+            Some(t) => {
+                let vals = src.read_vector(t.index)?;
+                if vals.is_empty() || !vals[0].is_finite() {
+                    return Err(ChineError::new(
+                        ErrorCode::InvalidArtifact,
+                        "per_layer_token_embd.scale must contain a finite F32 scalar",
+                    ));
+                }
+                Some(vals[0])
+            }
+            None => None,
+        };
+        let norm_conv_w = src.read_vector(spec.norm_conv.index)?;
+        let conv_w = src.read_vector(spec.conv1d.index)?;
+        let n_heads = (spec.ngram_size - 1) * spec.heads_per_ngram;
+        let hc_dim = graph.hc_count * graph.hidden;
+        Ok(Self {
+            spec: spec.clone(),
+            hc: graph.hc_count,
+            hidden: graph.hidden,
+            table_scale,
+            key: Matrix::load(gpu, src, spec.key)?,
+            value: Matrix::load(gpu, src, spec.value)?,
+            norm_key: vector(gpu, src, spec.norm_key)?,
+            norm_query: vector(gpu, src, spec.norm_query)?,
+            norm_conv_w,
+            emb_buf: zeros(gpu, prefill_batch * n_heads * spec.head_dim)?,
+            key_buf: zeros(gpu, prefill_batch * hc_dim)?,
+            key_norm_buf: zeros(gpu, prefill_batch * hc_dim)?,
+            query_norm_buf: zeros(gpu, prefill_batch * hc_dim)?,
+            val_buf: zeros(gpu, prefill_batch * graph.hidden)?,
+            conv_state: std::cell::RefCell::new(PleConvState::new(
+                graph.hc_count,
+                graph.hidden,
+                spec.conv_kernel,
+                spec.ngram_size,
+                conv_w,
+            )),
+        })
+    }
+
+    fn reset(&self) {
+        self.conv_state.borrow_mut().reset();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run(
+        &self,
+        gpu: &Qwen35Gpu,
+        src: &dyn WeightSource,
+        hc_s: &HcScratch,
+        tokens: &[u32],
+        start_pos: usize,
+        n: usize,
+        eps: f32,
+        exact: bool,
+    ) -> Result<()> {
+        let emb_vals =
+            qwen4::read_ple_embeddings(&self.spec, src, self.table_scale, tokens, start_pos, n)?;
+        gpu.sync_point(|| self.emb_buf.upload(0, &f32_bytes(&emb_vals)))?;
+        let ctx = gpu.context();
+        let nn = n as u32;
+        if n == 1 {
+            self.key.gemv(gpu, &self.emb_buf, &self.key_buf)?;
+            self.value.gemv(gpu, &self.emb_buf, &self.val_buf)?;
+        } else {
+            self.key
+                .gemm(gpu, &self.emb_buf, &self.key_buf, nn, exact)?;
+            self.value
+                .gemm(gpu, &self.emb_buf, &self.val_buf, nn, exact)?;
+        }
+        ctx.grouped_rmsnorm_f32(
+            &self.key_buf,
+            &self.norm_key,
+            &self.key_norm_buf,
+            nn,
+            self.hc as u32,
+            self.hidden as u32,
+            eps,
+        )?;
+        ctx.grouped_rmsnorm_f32(
+            &hc_s.res_hc,
+            &self.norm_query,
+            &self.query_norm_buf,
+            nn,
+            self.hc as u32,
+            self.hidden as u32,
+            eps,
+        )?;
+        let hc_dim = self.hc * self.hidden;
+        gpu.sync_point(|| {
+            let mut key_b = vec![0u8; n * hc_dim * 4];
+            let mut query_b = vec![0u8; n * hc_dim * 4];
+            let mut val_b = vec![0u8; n * self.hidden * 4];
+            let mut res_b = vec![0u8; n * hc_dim * 4];
+            self.key_norm_buf.download(0, &mut key_b)?;
+            self.query_norm_buf.download(0, &mut query_b)?;
+            self.val_buf.download(0, &mut val_b)?;
+            hc_s.res_hc.download(0, &mut res_b)?;
+            let key_normed = bytes_f32(&key_b);
+            let query_normed = bytes_f32(&query_b);
+            let value = bytes_f32(&val_b);
+            let mut res_hc = bytes_f32(&res_b);
+            self.conv_state.borrow_mut().apply_chunk(
+                n,
+                eps,
+                &key_normed,
+                &query_normed,
+                &value,
+                &self.norm_conv_w,
+                &mut res_hc,
+            );
+            hc_s.res_hc.upload(0, &f32_bytes(&res_hc))
+        })
+    }
+}
+
+/// One layer: `x += mixer(norm(x)); x += ffn(norm(x))` (or Hyper-Connections
+/// `res_hc = combine(res_hc, mixer(mix(res_hc))); ...` when `hc_attn`/`hc_ffn`
+/// are present).
 struct Layer {
-    pre_norm: MetalBuffer,
+    pre_norm: Option<MetalBuffer>,
+    hc_attn: Option<Box<HyperConnBlock>>,
     /// RMS norm on the mixer output before its residual add.
     mixer_out_norm: Option<MetalBuffer>,
-    post_norm: MetalBuffer,
+    post_norm: Option<MetalBuffer>,
+    hc_ffn: Option<Box<HyperConnBlock>>,
     h: MetalBuffer,
     h2: MetalBuffer,
     proj: MetalBuffer,
@@ -3664,6 +4547,10 @@ struct Layer {
 }
 
 impl Layer {
+    fn has_qsa(&self) -> bool {
+        matches!(&self.mixer, Mixer::Attention(a) if a.qsa.is_some())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn plan(
         spec: &super::graph::LayerSpec,
@@ -3674,19 +4561,38 @@ impl Layer {
         resident: bool,
         p: &mut Plan,
     ) -> Result<()> {
-        p.weights_f32(vector_len(src, spec.pre_norm)?);
-        p.weights_f32(vector_len(src, spec.post_norm)?);
+        if let Some(n) = spec.pre_norm {
+            p.weights_f32(vector_len(src, n)?);
+        }
+        if let Some(hc) = &spec.hc_attn {
+            HyperConnBlock::plan(hc, src, p)?;
+        }
+        if let Some(n) = spec.post_norm {
+            p.weights_f32(vector_len(src, n)?);
+        }
+        if let Some(hc) = &spec.hc_ffn {
+            HyperConnBlock::plan(hc, src, p)?;
+        }
         if let Some(n) = spec.mixer_out_norm {
             p.weights_f32(vector_len(src, n)?);
         }
         p.scratch_f32(graph.hidden); // h
         p.scratch_f32(graph.hidden); // h2
         p.scratch_f32(graph.hidden); // proj
+        let prefill_batch =
+            PrefillWidths::of(graph, capacity).prefill_batch_capped(opts.max_prefill_batch);
         match &spec.mixer {
             MixerSpec::GatedDeltaNet(g) => GdnBlock::plan(g, src, opts, resident, p)?,
-            MixerSpec::Attention(a) => {
-                AttentionBlock::plan(a, src, capacity, opts.kv, opts.decode_slots, resident, p)?
-            }
+            MixerSpec::Attention(a) => AttentionBlock::plan(
+                a,
+                src,
+                capacity,
+                opts.kv,
+                opts.decode_slots,
+                prefill_batch,
+                resident,
+                p,
+            )?,
         }
         Ffn::plan(
             &spec.ffn,
@@ -3711,6 +4617,8 @@ impl Layer {
         pool: Option<&LayerMatrixPool>,
     ) -> Result<Self> {
         let mut streamed_uploads = Vec::new();
+        let prefill_batch =
+            PrefillWidths::of(graph, capacity).prefill_batch_capped(opts.max_prefill_batch);
         let mixer = match &spec.mixer {
             MixerSpec::GatedDeltaNet(g) => Mixer::Gdn(Box::new(GdnBlock::load(
                 gpu,
@@ -3728,6 +4636,7 @@ impl Layer {
                 capacity,
                 opts.kv,
                 opts.decode_slots,
+                prefill_batch,
                 pool.map(|lp| (lp, &mut streamed_uploads)),
             )?)),
         };
@@ -3743,12 +4652,24 @@ impl Layer {
             pool.map(|lp| (lp, &mut streamed_uploads)),
         )?;
         Ok(Self {
-            pre_norm: vector(gpu, src, spec.pre_norm)?,
+            pre_norm: spec.pre_norm.map(|n| vector(gpu, src, n)).transpose()?,
+            hc_attn: spec
+                .hc_attn
+                .as_ref()
+                .map(|h| HyperConnBlock::load(gpu, src, h, graph.hidden))
+                .transpose()?
+                .map(Box::new),
             mixer_out_norm: spec
                 .mixer_out_norm
                 .map(|n| vector(gpu, src, n))
                 .transpose()?,
-            post_norm: vector(gpu, src, spec.post_norm)?,
+            post_norm: spec.post_norm.map(|n| vector(gpu, src, n)).transpose()?,
+            hc_ffn: spec
+                .hc_ffn
+                .as_ref()
+                .map(|h| HyperConnBlock::load(gpu, src, h, graph.hidden))
+                .transpose()?
+                .map(Box::new),
             h: zeros(gpu, graph.hidden)?,
             h2: zeros(gpu, graph.hidden)?,
             proj: zeros(gpu, graph.hidden)?,
@@ -3824,17 +4745,37 @@ impl Layer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn decode(
         &self,
         gpu: &Qwen35Gpu,
         x: &MetalBuffer,
+        hc: Option<&HcScratch>,
         pos: u32,
         hidden: usize,
         eps: f32,
         expert_cache: Option<(&ExpertCachePool, &dyn WeightSource)>,
     ) -> Result<()> {
         let ctx = gpu.context();
-        ctx.rmsnorm(x, &self.pre_norm, &self.h, 1, hidden as u32, eps)?;
+        if let (Some(hc_attn), Some(hc_ffn), Some(hc_s)) = (&self.hc_attn, &self.hc_ffn, hc) {
+            hc_attn.mix(gpu, hc_s, &self.h, 1, eps, true)?;
+            match &self.mixer {
+                Mixer::Gdn(b) => b.decode(gpu, &self.h, &self.proj)?,
+                Mixer::Attention(b) => b.decode(gpu, &self.h, &self.proj, pos)?,
+            }
+            hc_attn.combine(gpu, hc_s, &self.proj, 1)?;
+            hc_ffn.mix(gpu, hc_s, &self.h2, 1, eps, true)?;
+            ctx.f32_scale(x, x, 0.0, hidden as u32)?;
+            self.ffn.decode(gpu, &self.h2, x, hidden, expert_cache)?;
+            return hc_ffn.combine(gpu, hc_s, x, 1);
+        }
+        let pre_norm = self.pre_norm.as_ref().ok_or_else(|| {
+            ChineError::new(ErrorCode::Internal, "layer missing pre_norm and hc_attn")
+        })?;
+        let post_norm = self.post_norm.as_ref().ok_or_else(|| {
+            ChineError::new(ErrorCode::Internal, "layer missing post_norm and hc_ffn")
+        })?;
+        ctx.rmsnorm(x, pre_norm, &self.h, 1, hidden as u32, eps)?;
         match &self.mixer {
             Mixer::Gdn(b) => b.decode(gpu, &self.h, &self.proj)?,
             Mixer::Attention(b) => b.decode(gpu, &self.h, &self.proj, pos)?,
@@ -3853,7 +4794,7 @@ impl Layer {
             ctx.rmsnorm(&self.proj, w, &self.proj, 1, hidden as u32, eps)?;
         }
         ctx.f32_axpy(&self.proj, x, 1.0, hidden as u32)?;
-        ctx.rmsnorm(x, &self.post_norm, &self.h2, 1, hidden as u32, eps)?;
+        ctx.rmsnorm(x, post_norm, &self.h2, 1, hidden as u32, eps)?;
         self.ffn.decode(gpu, &self.h2, x, hidden, expert_cache)
     }
 
@@ -3862,6 +4803,7 @@ impl Layer {
         &self,
         gpu: &Qwen35Gpu,
         s: &PrefillScratch,
+        hc: Option<&HcScratch>,
         n: usize,
         pos0: u32,
         slot: u32,
@@ -3872,7 +4814,26 @@ impl Layer {
     ) -> Result<()> {
         let ctx = gpu.context();
         let nn = n as u32;
-        ctx.rmsnorm(&s.x, &self.pre_norm, &s.h, nn, hidden as u32, eps)?;
+        if let (Some(hc_attn), Some(hc_ffn), Some(hc_s)) = (&self.hc_attn, &self.hc_ffn, hc) {
+            hc_attn.mix(gpu, hc_s, &s.h, n, eps, mode.exact)?;
+            match &self.mixer {
+                Mixer::Gdn(b) => b.prefill(gpu, s, n, slot, mode)?,
+                Mixer::Attention(b) => b.prefill(gpu, s, n, pos0, slot, mode)?,
+            }
+            hc_attn.combine(gpu, hc_s, &s.proj, n)?;
+            hc_ffn.mix(gpu, hc_s, &s.h2, n, eps, mode.exact)?;
+            ctx.f32_scale(&s.x, &s.x, 0.0, (n * hidden) as u32)?;
+            self.ffn
+                .prefill(gpu, s, n, hidden, mode.exact, expert_cache)?;
+            return hc_ffn.combine(gpu, hc_s, &s.x, n);
+        }
+        let pre_norm = self.pre_norm.as_ref().ok_or_else(|| {
+            ChineError::new(ErrorCode::Internal, "layer missing pre_norm and hc_attn")
+        })?;
+        let post_norm = self.post_norm.as_ref().ok_or_else(|| {
+            ChineError::new(ErrorCode::Internal, "layer missing post_norm and hc_ffn")
+        })?;
+        ctx.rmsnorm(&s.x, pre_norm, &s.h, nn, hidden as u32, eps)?;
         match &self.mixer {
             Mixer::Gdn(b) => b.prefill(gpu, s, n, slot, mode)?,
             Mixer::Attention(b) => b.prefill(gpu, s, n, pos0, slot, mode)?,
@@ -3883,7 +4844,7 @@ impl Layer {
         } else {
             ctx.f32_axpy(&s.proj, &s.x, 1.0, (n * hidden) as u32)?;
         }
-        ctx.rmsnorm(&s.x, &self.post_norm, &s.h2, nn, hidden as u32, eps)?;
+        ctx.rmsnorm(&s.x, post_norm, &s.h2, nn, hidden as u32, eps)?;
         self.ffn
             .prefill(gpu, s, n, hidden, mode.exact, expert_cache)
     }
@@ -3900,6 +4861,7 @@ impl Layer {
         &self,
         gpu: &Qwen35Gpu,
         s: &PrefillScratch,
+        hc: Option<&HcScratch>,
         positions: &[u32],
         slots: &[u32],
         hidden: usize,
@@ -3908,8 +4870,27 @@ impl Layer {
         expert_cache: Option<(&ExpertCachePool, &dyn WeightSource)>,
     ) -> Result<()> {
         let ctx = gpu.context();
-        let nn = slots.len() as u32;
-        ctx.rmsnorm(&s.x, &self.pre_norm, &s.h, nn, hidden as u32, eps)?;
+        let n = slots.len();
+        let nn = n as u32;
+        if let (Some(hc_attn), Some(hc_ffn), Some(hc_s)) = (&self.hc_attn, &self.hc_ffn, hc) {
+            hc_attn.mix(gpu, hc_s, &s.h, n, eps, exact)?;
+            match &self.mixer {
+                Mixer::Gdn(b) => b.decode_batch(gpu, s, slots, exact)?,
+                Mixer::Attention(b) => b.decode_batch(gpu, s, positions, slots, exact)?,
+            }
+            hc_attn.combine(gpu, hc_s, &s.proj, n)?;
+            hc_ffn.mix(gpu, hc_s, &s.h2, n, eps, exact)?;
+            ctx.f32_scale(&s.x, &s.x, 0.0, (n * hidden) as u32)?;
+            self.ffn.prefill(gpu, s, n, hidden, exact, expert_cache)?;
+            return hc_ffn.combine(gpu, hc_s, &s.x, n);
+        }
+        let pre_norm = self.pre_norm.as_ref().ok_or_else(|| {
+            ChineError::new(ErrorCode::Internal, "layer missing pre_norm and hc_attn")
+        })?;
+        let post_norm = self.post_norm.as_ref().ok_or_else(|| {
+            ChineError::new(ErrorCode::Internal, "layer missing post_norm and hc_ffn")
+        })?;
+        ctx.rmsnorm(&s.x, pre_norm, &s.h, nn, hidden as u32, eps)?;
         match &self.mixer {
             Mixer::Gdn(b) => b.decode_batch(gpu, s, slots, exact)?,
             Mixer::Attention(b) => b.decode_batch(gpu, s, positions, slots, exact)?,
@@ -3917,11 +4898,10 @@ impl Layer {
         if let Some(w) = &self.mixer_out_norm {
             ctx.norm_add(&s.proj, w, &s.x, &s.x, nn, hidden as u32, eps)?;
         } else {
-            ctx.f32_axpy(&s.proj, &s.x, 1.0, (slots.len() * hidden) as u32)?;
+            ctx.f32_axpy(&s.proj, &s.x, 1.0, (n * hidden) as u32)?;
         }
-        ctx.rmsnorm(&s.x, &self.post_norm, &s.h2, nn, hidden as u32, eps)?;
-        self.ffn
-            .prefill(gpu, s, slots.len(), hidden, exact, expert_cache)
+        ctx.rmsnorm(&s.x, post_norm, &s.h2, nn, hidden as u32, eps)?;
+        self.ffn.prefill(gpu, s, n, hidden, exact, expert_cache)
     }
 }
 
@@ -4092,6 +5072,7 @@ impl MtpHead {
         self.layer.prefill(
             gpu,
             s,
+            None,
             m,
             pos0,
             0,
@@ -4331,7 +5312,18 @@ pub fn alloc_plan_with(
     if graph.head != graph.embedding {
         p.weights += Matrix::plan(src, graph.head)?;
     }
-    p.weights_f32(vector_len(src, graph.final_norm)?);
+    if let Some(norm) = graph.final_norm {
+        p.weights_f32(vector_len(src, norm)?);
+    }
+    if let Some(hc_head) = &graph.hc_head {
+        HyperConnBlock::plan(hc_head, src, &mut p)?;
+    }
+    let prefill_batch =
+        PrefillWidths::of(graph, capacity).prefill_batch_capped(opts.max_prefill_batch);
+    HcScratch::plan(graph, prefill_batch, &mut p);
+    if let Some(ple) = &graph.ple {
+        PleBlock::plan(ple, graph, src, prefill_batch, &mut p)?;
+    }
     p.scratch_f32(graph.hidden); // x
     p.scratch_f32(graph.hidden); // h
     p.scratch_f32(graph.vocab); // logits
@@ -4383,7 +5375,17 @@ pub struct EngineModel {
     embedding: Matrix,
     /// `None` when the head is tied to the embedding.
     head: Option<Matrix>,
-    final_norm: MetalBuffer,
+    final_norm: Option<MetalBuffer>,
+    /// Final Hyper-Connections mixer replacing `final_norm` on `qwen4exp`.
+    hc_head: Option<Box<HyperConnBlock>>,
+    /// Shared Hyper-Connections multi-stream residual and scratch (`hc_count > 1`).
+    hc_scratch: Option<HcScratch>,
+    /// Optional off-GPU Per-Layer N-Gram Embedding block (`qwen4exp`).
+    ple: Option<Box<PleBlock>>,
+    /// Sequence tokens observed by slot 0 so `PleBlock` can hash n-grams with EOS resets.
+    ple_tokens: std::cell::RefCell<Vec<u32>>,
+    /// True if any layer uses QSA or the graph uses PLE (disables host-RAM prefix snapshotting).
+    has_qsa_or_ple: bool,
     x: MetalBuffer,
     h: MetalBuffer,
     logits_buf: MetalBuffer,
@@ -4671,19 +5673,22 @@ impl EngineModel {
             .resident_layers
             .unwrap_or(graph.layers.len())
             .min(graph.layers.len());
-        if res_layers < graph.layers.len() || opts.expert_cache_bytes.is_some() {
+        if res_layers < graph.layers.len()
+            || opts.expert_cache_bytes.is_some()
+            || graph.ple.is_some()
+        {
             return Err(ChineError::new(
                 ErrorCode::InvalidPlan,
-                "streamed GPU residency requires load_with_streamed with an owned verified WeightSource",
+                "streamed GPU residency or host-streamed PLE tables require load_with_streamed with an owned verified WeightSource",
             ));
         }
         Self::load_inner(gpu, graph, src, capacity, admitted_gpu_bytes, opts)
     }
 
     /// [`Self::load_with`] supporting partial GPU residency (`StreamedDense`,
-    /// ADR-014 item 7) and expert-level streaming (`StreamedMoe`): retains
-    /// `source` to supply verified artifact reads for streamed layers or
-    /// streamed MoE experts.
+    /// ADR-014 item 7), expert-level streaming (`StreamedMoe`), and off-GPU
+    /// PLE n-gram tables (`qwen4exp`): retains `source` to supply verified
+    /// artifact reads on demand.
     pub fn load_with_streamed(
         gpu: Qwen35Gpu,
         graph: ModelGraph,
@@ -4700,7 +5705,10 @@ impl EngineModel {
             admitted_gpu_bytes,
             opts,
         )?;
-        if model.resident_layers < model.layers.len() || model.expert_cache.is_some() {
+        if model.resident_layers < model.layers.len()
+            || model.expert_cache.is_some()
+            || model.ple.is_some()
+        {
             model.stream_source = Some(source);
         }
         Ok(model)
@@ -4769,7 +5777,22 @@ impl EngineModel {
         } else {
             None
         };
-        let final_norm = vector(&gpu, src, graph.final_norm)?;
+        let prefill_batch =
+            PrefillWidths::of(&graph, capacity).prefill_batch_capped(opts.max_prefill_batch);
+        let final_norm = graph.final_norm.map(|t| vector(&gpu, src, t)).transpose()?;
+        let hc_head = graph
+            .hc_head
+            .as_ref()
+            .map(|h| HyperConnBlock::load(&gpu, src, h, graph.hidden))
+            .transpose()?
+            .map(Box::new);
+        let hc_scratch = HcScratch::load(&gpu, &graph, prefill_batch)?;
+        let ple = graph
+            .ple
+            .as_ref()
+            .map(|p| PleBlock::load(&gpu, src, p, &graph, prefill_batch))
+            .transpose()?
+            .map(Box::new);
         let x = zeros(&gpu, graph.hidden)?;
         let h = zeros(&gpu, graph.hidden)?;
         let logits_buf = zeros(&gpu, graph.vocab)?;
@@ -4786,8 +5809,6 @@ impl EngineModel {
         } else {
             None
         };
-        let prefill_batch =
-            PrefillWidths::of(&graph, capacity).prefill_batch_capped(opts.max_prefill_batch);
         let prefill = PrefillScratch::load(&gpu, &graph, capacity, opts.max_prefill_batch)?;
         let mtp = if opts.mtp {
             Some(MtpHead::load(
@@ -4810,12 +5831,18 @@ impl EngineModel {
             None
         };
         let has_gdn = layers.iter().any(|l| matches!(l.mixer, Mixer::Gdn(_)));
+        let has_qsa_or_ple = ple.is_some() || layers.iter().any(Layer::has_qsa);
         Ok(Self {
             gpu,
             layers,
             embedding,
             head,
             final_norm,
+            hc_head,
+            hc_scratch,
+            ple,
+            ple_tokens: Default::default(),
+            has_qsa_or_ple,
             x,
             h,
             logits_buf,
@@ -4855,6 +5882,127 @@ impl EngineModel {
 
     pub fn prefill_batch(&self) -> usize {
         self.prefill_batch
+    }
+
+    /// Whether device-side pipelined greedy decoding (`GreedyInput::Previous`)
+    /// is valid for this model. Disabled when the graph uses off-GPU PLE n-gram
+    /// hashing, which reads the host token ID before the PLE layer executes.
+    pub fn can_pipeline_greedy(&self) -> bool {
+        self.ple.is_none()
+    }
+
+    /// Broadcast `[n, hidden]` embedded rows into `hc_scratch.res_hc` (`[n, hc, hidden]`)
+    /// when this graph uses Hyper-Connections (`hc_count > 1`). No-op otherwise.
+    fn init_hc_from(&self, src: &MetalBuffer, n: usize) -> Result<()> {
+        let Some(hc_s) = &self.hc_scratch else {
+            return Ok(());
+        };
+        let ctx = self.gpu.context();
+        let hc = self.graph.hc_count;
+        let hidden = self.graph.hidden;
+        for t in 0..n {
+            let s_off = (t * hidden) as u32;
+            for c in 0..hc {
+                let d_off = ((t * hc + c) * hidden) as u32;
+                ctx.copy_f32(src, s_off, &hc_s.res_hc, d_off, hidden as u32)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Run the off-GPU Per-Layer N-Gram Embedding (PLE) block if `layer_idx` is
+    /// its target layer (`qwen4exp`). No-op on all other layers/architectures.
+    fn run_ple_if_layer(
+        &self,
+        layer_idx: usize,
+        tokens: &[u32],
+        start_pos: usize,
+        n: usize,
+        exact: bool,
+    ) -> Result<()> {
+        let Some(ple) = &self.ple else {
+            return Ok(());
+        };
+        if ple.spec.layer_idx != layer_idx {
+            return Ok(());
+        }
+        let hc_s = self.hc_scratch.as_ref().ok_or_else(|| {
+            ChineError::new(
+                ErrorCode::Internal,
+                "PLE layer executed without Hyper-Connections scratch",
+            )
+        })?;
+        let src = self.stream_source.as_deref().ok_or_else(|| {
+            ChineError::new(
+                ErrorCode::Internal,
+                "PLE layer executed without a retained verified WeightSource",
+            )
+        })?;
+        ple.run(
+            &self.gpu,
+            src,
+            hc_s,
+            tokens,
+            start_pos,
+            n,
+            self.graph.eps,
+            exact,
+        )
+    }
+
+    /// Apply final output normalization (or `hc_head` Hyper-Connections mixer)
+    /// for a single row (`last_row_in_hc` selects which token row of `res_hc`
+    /// to collapse when `hc_head` is active; 0 for decode, `n - 1` for prefill).
+    fn apply_final_norm_single(
+        &self,
+        src_x: &MetalBuffer,
+        dst_h: &MetalBuffer,
+        last_row_in_hc: usize,
+    ) -> Result<()> {
+        let ctx = self.gpu.context();
+        let (hidden, eps) = (self.graph.hidden, self.graph.eps);
+        if let (Some(hc_head), Some(hc_s)) = (&self.hc_head, &self.hc_scratch) {
+            if last_row_in_hc > 0 {
+                let hc_dim = self.graph.hc_count * hidden;
+                ctx.copy_f32(
+                    &hc_s.res_hc,
+                    (last_row_in_hc * hc_dim) as u32,
+                    &hc_s.res_hc,
+                    0,
+                    hc_dim as u32,
+                )?;
+            }
+            return hc_head.mix(&self.gpu, hc_s, dst_h, 1, eps, true);
+        }
+        let norm = self.final_norm.as_ref().ok_or_else(|| {
+            ChineError::new(
+                ErrorCode::Internal,
+                "model missing both final_norm and hc_head",
+            )
+        })?;
+        ctx.rmsnorm(src_x, norm, dst_h, 1, hidden as u32, eps)
+    }
+
+    /// Apply final output normalization (or `hc_head`) over `n` rows.
+    fn apply_final_norm_batch(
+        &self,
+        src_x: &MetalBuffer,
+        dst_h: &MetalBuffer,
+        n: usize,
+        exact: bool,
+    ) -> Result<()> {
+        let ctx = self.gpu.context();
+        let (hidden, eps) = (self.graph.hidden, self.graph.eps);
+        if let (Some(hc_head), Some(hc_s)) = (&self.hc_head, &self.hc_scratch) {
+            return hc_head.mix(&self.gpu, hc_s, dst_h, n, eps, exact);
+        }
+        let norm = self.final_norm.as_ref().ok_or_else(|| {
+            ChineError::new(
+                ErrorCode::Internal,
+                "model missing both final_norm and hc_head",
+            )
+        })?;
+        ctx.rmsnorm(src_x, norm, dst_h, n as u32, hidden as u32, eps)
     }
 
     /// Number of leading layers kept permanently resident on the GPU
@@ -5049,6 +6197,10 @@ impl EngineModel {
         for layer in &self.layers {
             layer.reset()?;
         }
+        if let Some(ple) = &self.ple {
+            ple.reset();
+        }
+        self.ple_tokens.borrow_mut().clear();
         if let Some(mtp) = &self.mtp {
             mtp.layer.reset()?;
         }
@@ -5080,7 +6232,7 @@ impl EngineModel {
     ///
     /// Otherwise the session is reset and `0` is returned.
     pub fn begin_request(&self, prompt: &[u32]) -> Result<usize> {
-        if !self.prefix_cache || prompt.is_empty() {
+        if !self.prefix_cache || self.has_qsa_or_ple || prompt.is_empty() {
             self.reset()?;
             return Ok(0);
         }
@@ -5344,6 +6496,7 @@ impl EngineModel {
                         .row_into(&self.gpu, tok, &s.x, j as u32 * hh)?;
                 }
                 self.scale_embeddings(&s.x, nn * hh)?;
+                self.init_hc_from(&s.x, nn as usize)?;
                 let mode = ChunkMode {
                     chunk_core: true,
                     exact: true,
@@ -5355,6 +6508,7 @@ impl EngineModel {
                     layer.prefill(
                         &self.gpu,
                         s,
+                        self.hc_scratch.as_ref(),
                         nn as usize,
                         p as u32,
                         0,
@@ -5364,7 +6518,7 @@ impl EngineModel {
                         expert_ctx,
                     )?;
                 }
-                ctx.rmsnorm(&s.x, &self.final_norm, &s.h, nn, hh, eps)?;
+                self.apply_final_norm_batch(&s.x, &s.h, nn as usize, true)?;
                 self.head().gemm(&self.gpu, &s.h, verify_logits, nn, true)?;
                 for r in 0..nn {
                     ctx.argmax_f32_off(
@@ -5496,12 +6650,18 @@ impl EngineModel {
                         .row_into(&self.gpu, *t, &mtp.e, (r * hidden) as u32)?;
                 }
                 ctx.copy_f32(&mtp.hid, 0, &mtp.hin, 0, m as u32 * hh)?;
+                let main_final_norm = self.final_norm.as_ref().ok_or_else(|| {
+                    ChineError::new(
+                        ErrorCode::UnsupportedArchitecture,
+                        "MTP speculation requires a standard final_norm (qwen4exp MTP not yet wired)",
+                    )
+                })?;
                 mtp.rows(
                     &self.gpu,
                     s,
                     m,
                     (p - m) as u32,
-                    &self.final_norm,
+                    main_final_norm,
                     conv,
                     hidden,
                     eps,
@@ -5543,7 +6703,7 @@ impl EngineModel {
                         s,
                         1,
                         (p + j - 1) as u32,
-                        &self.final_norm,
+                        main_final_norm,
                         conv,
                         hidden,
                         eps,
@@ -5592,6 +6752,7 @@ impl EngineModel {
                     layer.prefill(
                         &self.gpu,
                         s,
+                        self.hc_scratch.as_ref(),
                         nn as usize,
                         p as u32,
                         0,
@@ -5601,7 +6762,7 @@ impl EngineModel {
                         expert_ctx,
                     )?;
                 }
-                ctx.rmsnorm(&s.x, &self.final_norm, &s.h, nn, hh, eps)?;
+                self.apply_final_norm_batch(&s.x, &s.h, nn as usize, true)?;
                 self.head().gemm(&self.gpu, &s.h, &mtp.logits, nn, true)?;
                 for r in 0..nn {
                     ctx.argmax_f32_off(
@@ -5823,6 +6984,13 @@ impl EngineModel {
             let pos = match input {
                 GreedyInput::Token(t) => self.check_tokens(&[t])?,
                 GreedyInput::Previous(prev) => {
+                    if self.ple.is_some() {
+                        return Err(ChineError::new(
+                            ErrorCode::InvalidRequest,
+                            "pipelined GreedyInput::Previous is unsupported on models with off-GPU PLE n-gram tables",
+                        )
+                        .with_action("Check model.can_pipeline_greedy() and submit explicit tokens."));
+                    }
                     let pos = self.check_tokens(&[])?;
                     if pos == 0 || prev.slot != token_slot(pos - 1) {
                         return Err(ChineError::new(
@@ -5842,6 +7010,16 @@ impl EngineModel {
                     pos
                 }
             };
+            let ple_tokens_snapshot = if self.ple.is_some() {
+                let mut pt = self.ple_tokens.borrow_mut();
+                pt.truncate(pos);
+                if let GreedyInput::Token(t) = input {
+                    pt.push(t);
+                }
+                Some(pt.clone())
+            } else {
+                None
+            };
             let (hidden, eps) = (self.graph.hidden, self.graph.eps);
             let slot = token_slot(pos);
             let encode = || -> Result<()> {
@@ -5855,19 +7033,24 @@ impl EngineModel {
                     )?,
                 }
                 self.scale_embeddings(&self.x, hidden as u32)?;
+                self.init_hc_from(&self.x, 1)?;
                 let expert_ctx = self.expert_ctx()?;
-                for layer in &self.layers {
+                for (l, layer) in self.layers.iter().enumerate() {
+                    if let Some(pt) = &ple_tokens_snapshot {
+                        self.run_ple_if_layer(l, pt, pos, 1, true)?;
+                    }
                     self.prepare_layer(layer)?;
-                    layer.decode(&self.gpu, &self.x, pos as u32, hidden, eps, expert_ctx)?;
+                    layer.decode(
+                        &self.gpu,
+                        &self.x,
+                        self.hc_scratch.as_ref(),
+                        pos as u32,
+                        hidden,
+                        eps,
+                        expert_ctx,
+                    )?;
                 }
-                self.gpu.context().rmsnorm(
-                    &self.x,
-                    &self.final_norm,
-                    &self.h,
-                    1,
-                    hidden as u32,
-                    eps,
-                )?;
+                self.apply_final_norm_single(&self.x, &self.h, 0)?;
                 self.head().gemv(&self.gpu, &self.h, &self.logits_buf)?;
                 self.encode_argmax(slot)
             };
@@ -5942,26 +7125,39 @@ impl EngineModel {
         self.mtp_pending.borrow_mut().clear();
         let result = (|| {
             let pos = self.check_tokens(&[token])?;
+            let ple_tokens_snapshot = if self.ple.is_some() {
+                let mut pt = self.ple_tokens.borrow_mut();
+                pt.truncate(pos);
+                pt.push(token);
+                Some(pt.clone())
+            } else {
+                None
+            };
             let (hidden, eps) = (self.graph.hidden, self.graph.eps);
             let greedy = matches!(out, Out::Greedy(_));
             let mut encode = || -> Result<()> {
                 self.embedding.row_into(&self.gpu, token, &self.x, 0)?;
                 self.scale_embeddings(&self.x, hidden as u32)?;
+                self.init_hc_from(&self.x, 1)?;
                 on_stage(Stage::Embedding, &self.x)?;
                 let expert_ctx = self.expert_ctx()?;
                 for (l, layer) in self.layers.iter().enumerate() {
+                    if let Some(pt) = &ple_tokens_snapshot {
+                        self.run_ple_if_layer(l, pt, pos, 1, true)?;
+                    }
                     self.prepare_layer(layer)?;
-                    layer.decode(&self.gpu, &self.x, pos as u32, hidden, eps, expert_ctx)?;
+                    layer.decode(
+                        &self.gpu,
+                        &self.x,
+                        self.hc_scratch.as_ref(),
+                        pos as u32,
+                        hidden,
+                        eps,
+                        expert_ctx,
+                    )?;
                     on_stage(Stage::Layer(l), &self.x)?;
                 }
-                self.gpu.context().rmsnorm(
-                    &self.x,
-                    &self.final_norm,
-                    &self.h,
-                    1,
-                    hidden as u32,
-                    eps,
-                )?;
+                self.apply_final_norm_single(&self.x, &self.h, 0)?;
                 self.head().gemv(&self.gpu, &self.h, &self.logits_buf)?;
                 if greedy {
                     self.encode_argmax(token_slot(pos))?;
@@ -6148,12 +7344,14 @@ impl EngineModel {
                         .row_into(&self.gpu, *token, &s.x, (i * hidden) as u32)?;
                 }
                 self.scale_embeddings(&s.x, (n * hidden) as u32)?;
+                self.init_hc_from(&s.x, n)?;
                 let expert_ctx = self.expert_ctx()?;
                 for layer in &self.layers {
                     self.prepare_layer(layer)?;
                     layer.decode_batch(
                         &self.gpu,
                         s,
+                        self.hc_scratch.as_ref(),
                         &positions,
                         slots,
                         hidden,
@@ -6163,8 +7361,7 @@ impl EngineModel {
                     )?;
                 }
                 let ctx = self.gpu.context();
-                let hh = hidden as u32;
-                ctx.rmsnorm(&s.x, &self.final_norm, &s.h, n as u32, hh, eps)?;
+                self.apply_final_norm_batch(&s.x, &s.h, n, batch_exact)?;
                 self.head()
                     .gemm(&self.gpu, &s.h, batch_logits, n as u32, batch_exact)?;
                 for (i, &slot) in slots.iter().enumerate() {
@@ -6252,6 +7449,14 @@ impl EngineModel {
                 }
                 slot == 0 && matches!(&p.planned, Some(t) if t.len() == p.matched)
             };
+            let ple_tokens_snapshot = if self.ple.is_some() {
+                let mut pt = self.ple_tokens.borrow_mut();
+                pt.truncate(pos);
+                pt.extend_from_slice(tokens);
+                Some(pt.clone())
+            } else {
+                None
+            };
             self.bound_prefill_in_flight();
             let s = &self.prefill;
             let encode = || -> Result<()> {
@@ -6260,11 +7465,24 @@ impl EngineModel {
                         .row_into(&self.gpu, *token, &s.x, (i * hidden) as u32)?;
                 }
                 self.scale_embeddings(&s.x, (n * hidden) as u32)?;
+                self.init_hc_from(&s.x, n)?;
                 let expert_ctx = self.expert_ctx()?;
-                for layer in &self.layers {
+                for (l, layer) in self.layers.iter().enumerate() {
+                    if let Some(pt) = &ple_tokens_snapshot {
+                        self.run_ple_if_layer(l, pt, pos, n, mode.exact)?;
+                    }
                     self.prepare_layer(layer)?;
                     layer.prefill(
-                        &self.gpu, s, n, pos as u32, slot, hidden, eps, mode, expert_ctx,
+                        &self.gpu,
+                        s,
+                        self.hc_scratch.as_ref(),
+                        n,
+                        pos as u32,
+                        slot,
+                        hidden,
+                        eps,
+                        mode,
+                        expert_ctx,
                     )?;
                 }
                 let ctx = self.gpu.context();
@@ -6304,8 +7522,10 @@ impl EngineModel {
                     self.mtp_snapshot(true)?;
                 }
                 if want_logits {
-                    ctx.copy_f32(&s.x, ((n - 1) * hidden) as u32, &self.x, 0, hh)?;
-                    ctx.rmsnorm(&self.x, &self.final_norm, &self.h, 1, hh, eps)?;
+                    if self.hc_head.is_none() {
+                        ctx.copy_f32(&s.x, ((n - 1) * hidden) as u32, &self.x, 0, hh)?;
+                    }
+                    self.apply_final_norm_single(&self.x, &self.h, n - 1)?;
                     self.head().gemv(&self.gpu, &self.h, &self.logits_buf)?;
                     if greedy {
                         self.encode_argmax(token_slot(pos + n - 1))?;
@@ -6313,12 +7533,18 @@ impl EngineModel {
                 }
                 if let Some((mtp, m, mpos)) = mtp_rows {
                     if m > 0 {
+                        let main_final_norm = self.final_norm.as_ref().ok_or_else(|| {
+                            ChineError::new(
+                                ErrorCode::UnsupportedArchitecture,
+                                "MTP speculation requires a standard final_norm",
+                            )
+                        })?;
                         mtp.rows(
                             &self.gpu,
                             s,
                             m,
                             mpos as u32,
-                            &self.final_norm,
+                            main_final_norm,
                             self.mtp_convention.get(),
                             hidden,
                             eps,
@@ -6428,17 +7654,30 @@ impl EngineModel {
                             .row_into(&self.gpu, *token, &s.x, (i * hidden) as u32)?;
                     }
                     self.scale_embeddings(&s.x, (n * hidden) as u32)?;
+                    self.init_hc_from(&s.x, n)?;
                     let expert_ctx = self.expert_ctx()?;
-                    for layer in &self.layers {
+                    for (l, layer) in self.layers.iter().enumerate() {
+                        self.run_ple_if_layer(l, tokens, pos, n, mode.exact)?;
                         self.prepare_layer(layer)?;
                         layer.prefill(
-                            &self.gpu, s, n, pos as u32, 0, hidden, eps, mode, expert_ctx,
+                            &self.gpu,
+                            s,
+                            self.hc_scratch.as_ref(),
+                            n,
+                            pos as u32,
+                            0,
+                            hidden,
+                            eps,
+                            mode,
+                            expert_ctx,
                         )?;
                     }
                     if is_last {
-                        let ctx = self.gpu.context();
-                        ctx.copy_f32(&s.x, ((n - 1) * hidden) as u32, &self.x, 0, hh)?;
-                        ctx.rmsnorm(&self.x, &self.final_norm, &self.h, 1, hh, eps)?;
+                        if self.hc_head.is_none() {
+                            let ctx = self.gpu.context();
+                            ctx.copy_f32(&s.x, ((n - 1) * hidden) as u32, &self.x, 0, hh)?;
+                        }
+                        self.apply_final_norm_single(&self.x, &self.h, n - 1)?;
                     }
                     Ok(())
                 };
@@ -11381,14 +12620,14 @@ mod lookup_tests {
 
         let (emb_w, _, emb_cols) = read_mat(graph.embedding);
         let (head_w, head_rows, head_cols) = read_mat(graph.head);
-        let final_norm = src.read_vector(graph.final_norm.index).unwrap();
+        let final_norm = src.read_vector(graph.final_norm.unwrap().index).unwrap();
         let mut kv_k: Vec<Vec<Vec<f32>>> = vec![Vec::new(); graph.layers.len()];
         let mut kv_v: Vec<Vec<Vec<f32>>> = vec![Vec::new(); graph.layers.len()];
         let mut cpu_logits = Vec::new();
         for (pos, &tok) in tokens.iter().enumerate() {
             let mut x = emb_w[tok as usize * emb_cols..(tok as usize + 1) * emb_cols].to_vec();
             for (li, layer) in graph.layers.iter().enumerate() {
-                let pre = src.read_vector(layer.pre_norm.index).unwrap();
+                let pre = src.read_vector(layer.pre_norm.unwrap().index).unwrap();
                 let h = rmsnorm(&x, &pre, graph.eps);
                 let MixerSpec::Attention(a) = &layer.mixer else {
                     unreachable!();
@@ -11454,7 +12693,7 @@ mod lookup_tests {
                 for (xi, pi) in x.iter_mut().zip(&proj) {
                     *xi += *pi;
                 }
-                let post = src.read_vector(layer.post_norm.index).unwrap();
+                let post = src.read_vector(layer.post_norm.unwrap().index).unwrap();
                 let h2 = rmsnorm(&x, &post, graph.eps);
                 let FfnSpec::SwiGlu { gate, up, down, .. } = &layer.ffn else {
                     unreachable!();
@@ -11883,6 +13122,645 @@ mod lookup_tests {
                 assert!(
                     diff < 1e-5,
                     "qwen35moe StreamedMoe {kv:?} slots={wanted_slots} vs Resident max_diff={diff}"
+                );
+            }
+        }
+    }
+
+    /// Independent scalar CPU oracle + Metal verification for `qwen4exp`
+    /// (Qwen 3.8 / Qwen 4): proves exact numerical agreement (`< 1e-4`) across
+    /// Hyper-Connections (merged & split), grouped GDN (`dt_rank=4, groups=2`,
+    /// tiled `iv1 % groups`, sigmoid output gate, merged & split projections),
+    /// QSA block-pooled sparse attention (actively masking past `top_k=4` over
+    /// a 10-token sequence), off-GPU host-streamed `F8_E4M3` PLE n-gram table
+    /// with EOS window reset, MoE (merged `ffn_gate_up_exps` & split) + sigmoid
+    /// shared expert, chunked prefill vs sequential decode across F16/Q8_0 KV,
+    /// and `StreamedMoe` vs `Resident` with exact `ledger == plan`.
+    #[test]
+    fn qwen4exp_hc_gdn_qsa_ple_moe_matches_cpu_oracle_and_streamed_moe() {
+        if !gpu_or_skip() {
+            return;
+        }
+        let cfg = SyntheticConfig::tiny_qwen4exp();
+        let bytes = chine_manifest::testing::synthetic_qwen3_bytes(&cfg);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("q4exp.gguf");
+        std::fs::write(&path, &bytes).unwrap();
+        let insp =
+            chine_manifest::gguf::inspect(&path, &chine_manifest::gguf::Limits::default()).unwrap();
+        let graph = crate::engine::adapters::qwen4exp(&insp).unwrap();
+        assert_eq!(graph.architecture, "qwen4exp");
+        assert_eq!(graph.hc_count, 2);
+        assert!(graph.final_norm.is_none());
+        assert!(graph.hc_head.is_some());
+        assert!(graph.ple.is_some());
+
+        let file = std::fs::File::open(&path).unwrap();
+        let src = super::super::GgufWeights::with_inspection(&file, &insp).unwrap();
+        let capacity = 32usize;
+        // 10 tokens including EOS=2 at pos 4: exercises PLE EOS window reset AND
+        // QSA sparse top-K block masking (top_k=4, compress_ratio=2 -> active for pos >= 4).
+        let tokens = vec![7u32, 13, 29, 41, 2, 19, 53, 61, 83, 97];
+
+        // --- Independent scalar CPU oracle for qwen4exp ---
+        let read_mat = |t: Tensor| -> (Vec<f32>, usize, usize) {
+            let (in_d, out_d) = src.tensor_dims(t.index).unwrap();
+            let v = src.read_vector(t.index).unwrap();
+            (v, out_d as usize, in_d as usize)
+        };
+        let matvec = |w: &[f32], rows: usize, cols: usize, x: &[f32]| -> Vec<f32> {
+            let mut y = vec![0.0f32; rows];
+            for (r, yr) in y.iter_mut().enumerate() {
+                let row = &w[r * cols..(r + 1) * cols];
+                *yr = row.iter().zip(x).map(|(a, b)| a * b).sum();
+            }
+            y
+        };
+        let rmsnorm = |x: &[f32], w: &[f32], eps: f32| -> Vec<f32> {
+            let ms: f32 = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+            let inv = 1.0f32 / (ms + eps).sqrt();
+            x.iter().zip(w).map(|(a, b)| a * inv * b).collect()
+        };
+        let grouped_rmsnorm =
+            |x: &[f32], w: &[f32], hc: usize, hidden: usize, eps: f32| -> Vec<f32> {
+                let mut out = vec![0.0f32; hc * hidden];
+                for c in 0..hc {
+                    let off = c * hidden;
+                    let s = rmsnorm(&x[off..off + hidden], &w[off..off + hidden], eps);
+                    out[off..off + hidden].copy_from_slice(&s);
+                }
+                out
+            };
+        let sigmoid = |v: f32| -> f32 { 1.0f32 / (1.0f32 + (-v).exp()) };
+        let silu = |v: f32| -> f32 { v * sigmoid(v) };
+        let hc_mix_cpu = |res_hc: &[f32],
+                          spec: &HyperConnSpec,
+                          hidden: usize,
+                          eps: f32|
+         -> (Vec<f32>, Vec<f32>) {
+            let hc = spec.hc_count;
+            let lr = spec.low_rank;
+            let norm_w = src.read_vector(spec.norm.index).unwrap();
+            let xn = grouped_rmsnorm(res_hc, &norm_w, hc, hidden, eps);
+            let inv_hc = 1.0f32 / hc as f32;
+            let (mut lo, inj) = match spec.down {
+                HyperConnDownSpec::Merged(m) => {
+                    let (w, r, c) = read_mat(m);
+                    let mut both = matvec(&w, r, c, &xn);
+                    for v in &mut both {
+                        *v *= inv_hc;
+                    }
+                    (both[..lr].to_vec(), both[lr..lr + hc].to_vec())
+                }
+                HyperConnDownSpec::Split { down, inject } => {
+                    let (dw, dr, dc) = read_mat(down);
+                    let mut lo = matvec(&dw, dr, dc, &xn);
+                    for v in &mut lo {
+                        *v *= inv_hc;
+                    }
+                    let inj = match inject {
+                        Some(im) => {
+                            let (iw, ir, ic) = read_mat(im);
+                            let mut iv = matvec(&iw, ir, ic, &xn);
+                            for v in &mut iv {
+                                *v *= inv_hc;
+                            }
+                            iv
+                        }
+                        None => Vec::new(),
+                    };
+                    (lo, inj)
+                }
+            };
+            for v in &mut lo {
+                *v = silu(*v);
+            }
+            let (uw, ur, uc) = read_mat(spec.up);
+            let gate = matvec(&uw, ur, uc, &lo);
+            let mut mixed = vec![0.0f32; hidden];
+            for (d, m_d) in mixed.iter_mut().enumerate().take(hidden) {
+                let mut acc = 0.0f32;
+                for c in 0..hc {
+                    let idx = c * hidden + d;
+                    acc += xn[idx] * sigmoid(gate[idx]);
+                }
+                *m_d = acc * inv_hc;
+            }
+            (mixed, inj)
+        };
+        let hc_combine_cpu =
+            |res_hc: &mut [f32], block_out: &[f32], inj: &[f32], hc: usize, hidden: usize| {
+                for (c, &inj_c) in inj.iter().enumerate().take(hc) {
+                    let w = 2.0f32 * sigmoid(inj_c);
+                    let off = c * hidden;
+                    for d in 0..hidden {
+                        res_hc[off + d] += w * block_out[d];
+                    }
+                }
+            };
+
+        let hidden = graph.hidden;
+        let hc = graph.hc_count;
+        let eps = graph.eps;
+        let (emb_w, _, emb_cols) = read_mat(graph.embedding);
+        let (head_w, head_rows, head_cols) = read_mat(graph.head);
+        let ple_spec = graph.ple.as_ref().unwrap();
+        let ple_scale = ple_spec
+            .table_scale
+            .map(|t| src.read_vector(t.index).unwrap()[0]);
+        let mut ple_conv = PleConvState::new(
+            hc,
+            hidden,
+            ple_spec.conv_kernel,
+            ple_spec.ngram_size,
+            src.read_vector(ple_spec.conv1d.index).unwrap(),
+        );
+        let ple_norm_key = src.read_vector(ple_spec.norm_key.index).unwrap();
+        let ple_norm_query = src.read_vector(ple_spec.norm_query.index).unwrap();
+        let ple_norm_conv = src.read_vector(ple_spec.norm_conv.index).unwrap();
+        let (ple_kw, ple_kr, ple_kc) = read_mat(ple_spec.key);
+        let (ple_vw, ple_vr, ple_vc) = read_mat(ple_spec.value);
+
+        // Stateful GDN + Attention/QSA CPU states per layer.
+        let mut gdn_hist: Vec<Vec<f32>> = vec![Vec::new(); graph.layers.len()];
+        let mut gdn_state: Vec<Vec<f32>> = vec![Vec::new(); graph.layers.len()];
+        let mut kv_k: Vec<Vec<Vec<f32>>> = vec![Vec::new(); graph.layers.len()];
+        let mut kv_v: Vec<Vec<Vec<f32>>> = vec![Vec::new(); graph.layers.len()];
+        let mut qsa_states: Vec<Option<QsaIndexerState>> =
+            (0..graph.layers.len()).map(|_| None).collect();
+        for (l, layer) in graph.layers.iter().enumerate() {
+            match &layer.mixer {
+                MixerSpec::GatedDeltaNet(g) => {
+                    gdn_hist[l] = vec![0.0f32; (g.conv_kernel - 1) * g.channels];
+                    gdn_state[l] = vec![0.0f32; g.dt_rank * g.state_size * g.head_v];
+                }
+                MixerSpec::Attention(a) => {
+                    if let Some(q) = &a.qsa {
+                        qsa_states[l] = Some(QsaIndexerState::new(
+                            capacity,
+                            q.n_head,
+                            q.head_dim,
+                            q.top_k,
+                            q.compress_ratio,
+                            a.rope_dims,
+                            a.rope_base,
+                            eps,
+                            src.read_vector(q.q_norm.index).unwrap(),
+                            src.read_vector(q.k_norm.index).unwrap(),
+                        ));
+                    }
+                }
+            }
+        }
+
+        let mut cpu_all_logits: Vec<Vec<f32>> = Vec::new();
+        for (pos, &tok) in tokens.iter().enumerate() {
+            let e_row = &emb_w[tok as usize * emb_cols..(tok as usize + 1) * emb_cols];
+            let mut res_hc = vec![0.0f32; hc * hidden];
+            for c in 0..hc {
+                res_hc[c * hidden..(c + 1) * hidden].copy_from_slice(e_row);
+            }
+            for (l, layer) in graph.layers.iter().enumerate() {
+                if l == ple_spec.layer_idx {
+                    let ple_emb =
+                        qwen4::read_ple_embeddings(ple_spec, &src, ple_scale, &tokens, pos, 1)
+                            .unwrap();
+                    let k_raw = matvec(&ple_kw, ple_kr, ple_kc, &ple_emb);
+                    let v_raw = matvec(&ple_vw, ple_vr, ple_vc, &ple_emb);
+                    let kn = grouped_rmsnorm(&k_raw, &ple_norm_key, hc, hidden, eps);
+                    let qn = grouped_rmsnorm(&res_hc, &ple_norm_query, hc, hidden, eps);
+                    ple_conv.apply_chunk(1, eps, &kn, &qn, &v_raw, &ple_norm_conv, &mut res_hc);
+                }
+                let (h, attn_inj) =
+                    hc_mix_cpu(&res_hc, layer.hc_attn.as_ref().unwrap(), hidden, eps);
+                let proj = match &layer.mixer {
+                    MixerSpec::GatedDeltaNet(g) => {
+                        let (qkv, z) = if let Some(m) = g.qkv_z {
+                            let (w, r, c) = read_mat(m);
+                            let both = matvec(&w, r, c, &h);
+                            (both[..g.channels].to_vec(), both[g.channels..].to_vec())
+                        } else {
+                            let (qw, qr, qc) = read_mat(g.qkv);
+                            let (zw, zr, zc) = read_mat(g.z);
+                            (matvec(&qw, qr, qc, &h), matvec(&zw, zr, zc, &h))
+                        };
+                        let (beta_raw, alpha_raw) = if let Some(m) = g.beta_alpha {
+                            let (w, r, c) = read_mat(m);
+                            let both = matvec(&w, r, c, &h);
+                            (both[..g.dt_rank].to_vec(), both[g.dt_rank..].to_vec())
+                        } else {
+                            let (bw, br, bc) = read_mat(g.beta);
+                            let (aw, ar, ac) = read_mat(g.alpha);
+                            (matvec(&bw, br, bc, &h), matvec(&aw, ar, ac, &h))
+                        };
+                        // Conv1d + SiLU.
+                        let conv_w = src.read_vector(g.conv1d.index).unwrap();
+                        let ch = g.channels;
+                        let k = g.conv_kernel;
+                        let mut conv_y = vec![0.0f32; ch];
+                        for c in 0..ch {
+                            let mut acc = 0.0f32;
+                            for j in 0..(k - 1) {
+                                acc += conv_w[c * k + j] * gdn_hist[l][j * ch + c];
+                            }
+                            acc += conv_w[c * k + (k - 1)] * qkv[c];
+                            conv_y[c] = silu(acc);
+                        }
+                        for j in 0..(k - 2) {
+                            let next = gdn_hist[l][(j + 1) * ch..(j + 2) * ch].to_vec();
+                            gdn_hist[l][j * ch..(j + 1) * ch].copy_from_slice(&next);
+                        }
+                        if k >= 2 {
+                            gdn_hist[l][(k - 2) * ch..(k - 1) * ch].copy_from_slice(&qkv);
+                        }
+                        // Split + tiled iv1 % groups + L2 norm.
+                        let key_dim = g.groups * g.state_size;
+                        let s_dim = g.state_size;
+                        let hv = g.head_v;
+                        let ssm_a = src.read_vector(g.ssm_a.index).unwrap();
+                        let ssm_dt = src.read_vector(g.ssm_dt.index).unwrap();
+                        let ssm_norm = src.read_vector(g.ssm_norm.index).unwrap();
+                        let q_scale = 1.0f32 / (s_dim as f32).sqrt();
+                        let mut gated_out = vec![0.0f32; g.dt_rank * hv];
+                        for head in 0..g.dt_rank {
+                            let g_head = head % g.groups;
+                            let mut qh = conv_y[g_head * s_dim..(g_head + 1) * s_dim].to_vec();
+                            let mut kh = conv_y
+                                [key_dim + g_head * s_dim..key_dim + (g_head + 1) * s_dim]
+                                .to_vec();
+                            let qn = 1.0f32 / (qh.iter().map(|v| v * v).sum::<f32>() + eps).sqrt();
+                            let kn = 1.0f32 / (kh.iter().map(|v| v * v).sum::<f32>() + eps).sqrt();
+                            for v in &mut qh {
+                                *v *= qn;
+                            }
+                            for v in &mut kh {
+                                *v *= kn;
+                            }
+                            let vh =
+                                &conv_y[2 * key_dim + head * hv..2 * key_dim + (head + 1) * hv];
+                            let beta = sigmoid(beta_raw[head]);
+                            let a_bias = alpha_raw[head] + ssm_dt[head];
+                            let softplus = if a_bias > 20.0 {
+                                a_bias
+                            } else {
+                                (1.0f32 + a_bias.exp()).ln()
+                            };
+                            let decay = (ssm_a[head] * softplus).exp();
+                            let st = &mut gdn_state[l][head * s_dim * hv..(head + 1) * s_dim * hv];
+                            // Decay state: S *= exp(g)
+                            for v in st.iter_mut() {
+                                *v *= decay;
+                            }
+                            // pred[v] = sum_k S[k, v] * k[k] (note state layout [v, k] or [k, v] — symmetric square S[j*s_dim + i])
+                            let mut o_head = vec![0.0f32; hv];
+                            for vi in 0..hv {
+                                let mut pred = 0.0f32;
+                                for ki in 0..s_dim {
+                                    pred += st[vi * s_dim + ki] * kh[ki];
+                                }
+                                let delta = (vh[vi] - pred) * beta;
+                                let mut out_v = 0.0f32;
+                                for ki in 0..s_dim {
+                                    st[vi * s_dim + ki] += delta * kh[ki];
+                                    out_v += st[vi * s_dim + ki] * (qh[ki] * q_scale);
+                                }
+                                o_head[vi] = out_v;
+                            }
+                            let normed = rmsnorm(&o_head, &ssm_norm, eps);
+                            let zh = &z[head * hv..(head + 1) * hv];
+                            for vi in 0..hv {
+                                gated_out[head * hv + vi] = normed[vi] * sigmoid(zh[vi]);
+                            }
+                        }
+                        let (ow, or, oc) = read_mat(g.out);
+                        matvec(&ow, or, oc, &gated_out)
+                    }
+                    MixerSpec::Attention(a) => {
+                        let (qw, qr, qc) = read_mat(a.q);
+                        let (kw, kr, kc) = read_mat(a.k);
+                        let (vw, vr, vc) = read_mat(a.v);
+                        let (ow, or, oc) = read_mat(a.o);
+                        let qg = matvec(&qw, qr, qc, &h);
+                        let mut q = vec![0.0f32; a.heads * a.head_dim];
+                        let mut gate = vec![0.0f32; a.heads * a.head_dim];
+                        for hd_i in 0..a.heads {
+                            q[hd_i * a.head_dim..(hd_i + 1) * a.head_dim].copy_from_slice(
+                                &qg[hd_i * 2 * a.head_dim..(hd_i * 2 + 1) * a.head_dim],
+                            );
+                            gate[hd_i * a.head_dim..(hd_i + 1) * a.head_dim].copy_from_slice(
+                                &qg[(hd_i * 2 + 1) * a.head_dim..(hd_i + 1) * 2 * a.head_dim],
+                            );
+                        }
+                        let mut k = matvec(&kw, kr, kc, &h);
+                        let v = matvec(&vw, vr, vc, &h);
+                        let qn_w = src.read_vector(a.q_norm.unwrap().index).unwrap();
+                        let kn_w = src.read_vector(a.k_norm.unwrap().index).unwrap();
+                        for hd_i in 0..a.heads {
+                            let s =
+                                rmsnorm(&q[hd_i * a.head_dim..(hd_i + 1) * a.head_dim], &qn_w, eps);
+                            q[hd_i * a.head_dim..(hd_i + 1) * a.head_dim].copy_from_slice(&s);
+                        }
+                        for hd_i in 0..a.kv_heads {
+                            let s =
+                                rmsnorm(&k[hd_i * a.head_dim..(hd_i + 1) * a.head_dim], &kn_w, eps);
+                            k[hd_i * a.head_dim..(hd_i + 1) * a.head_dim].copy_from_slice(&s);
+                        }
+                        let inv_freq =
+                            crate::qwen35_ops::rope_inv_freq_partial(a.rope_dims, a.rope_base);
+                        qwen4::rope_partial_neox(
+                            &mut q,
+                            a.heads,
+                            a.head_dim,
+                            a.rope_dims,
+                            &inv_freq,
+                            pos,
+                        );
+                        qwen4::rope_partial_neox(
+                            &mut k,
+                            a.kv_heads,
+                            a.head_dim,
+                            a.rope_dims,
+                            &inv_freq,
+                            pos,
+                        );
+                        kv_k[l].push(k);
+                        kv_v[l].push(v);
+
+                        let selected: Vec<usize> =
+                            if let (Some(qspec), Some(qst)) = (&a.qsa, &mut qsa_states[l]) {
+                                let (iqw, iqr, iqc) = read_mat(qspec.q_proj);
+                                let (ikw, ikr, ikc) = read_mat(qspec.k_proj);
+                                let q_raw = matvec(&iqw, iqr, iqc, &h);
+                                let k_raw = matvec(&ikw, ikr, ikc, &h);
+                                qst.record_and_select(pos, &k_raw, &q_raw)
+                                    .unwrap_or_else(|| (0..=pos).collect())
+                            } else {
+                                (0..=pos).collect()
+                            };
+                        if pos >= 5 {
+                            // Verify QSA actively pruned blocks once n_full > top_k / r (pos >= 5)!
+                            assert!(
+                                selected.len() < pos + 1,
+                                "QSA should prune blocks at pos={pos}, kept {}",
+                                selected.len()
+                            );
+                        }
+                        let group = a.heads / a.kv_heads;
+                        let scale = 1.0f32 / (a.head_dim as f32).sqrt();
+                        let mut attn_out = vec![0.0f32; a.heads * a.head_dim];
+                        for hd_i in 0..a.heads {
+                            let kvh = hd_i / group;
+                            let qh = &q[hd_i * a.head_dim..(hd_i + 1) * a.head_dim];
+                            let mut scores = Vec::with_capacity(selected.len());
+                            let mut max_s = f32::NEG_INFINITY;
+                            for &t in &selected {
+                                let kh = &kv_k[l][t][kvh * a.head_dim..(kvh + 1) * a.head_dim];
+                                let s: f32 =
+                                    qh.iter().zip(kh).map(|(x, y)| x * y).sum::<f32>() * scale;
+                                max_s = max_s.max(s);
+                                scores.push(s);
+                            }
+                            let mut sum = 0.0f32;
+                            for s in &mut scores {
+                                *s = (*s - max_s).exp();
+                                sum += *s;
+                            }
+                            for (&t, &w) in selected.iter().zip(&scores) {
+                                let p = w / sum;
+                                let vh = &kv_v[l][t][kvh * a.head_dim..(kvh + 1) * a.head_dim];
+                                for d in 0..a.head_dim {
+                                    attn_out[hd_i * a.head_dim + d] += p * vh[d];
+                                }
+                            }
+                        }
+                        for (a_v, &g_v) in attn_out.iter_mut().zip(&gate) {
+                            *a_v *= sigmoid(g_v);
+                        }
+                        matvec(&ow, or, oc, &attn_out)
+                    }
+                };
+                hc_combine_cpu(&mut res_hc, &proj, &attn_inj, hc, hidden);
+
+                let (h2, ffn_inj) =
+                    hc_mix_cpu(&res_hc, layer.hc_ffn.as_ref().unwrap(), hidden, eps);
+                let FfnSpec::Moe {
+                    router,
+                    gate_up,
+                    down_exps,
+                    expert_count,
+                    expert_used,
+                    width,
+                    norm_topk_prob,
+                    shared,
+                } = &layer.ffn
+                else {
+                    unreachable!();
+                };
+                let (rw, rr, rc) = read_mat(*router);
+                let r_logits = matvec(&rw, rr, rc, &h2);
+                let routes = route_topk(&r_logits, *expert_used, *norm_topk_prob).unwrap();
+                let mut ffn_out = vec![0.0f32; hidden];
+                let d_all = src.read_vector(down_exps.index).unwrap();
+                let d_slice = *width * hidden;
+                for &(exp, wt) in &routes {
+                    let (g_out, u_out) = match gate_up {
+                        MoeGateUpSpec::Split { gate, up } => {
+                            let ga = src.read_vector(gate.index).unwrap();
+                            let ua = src.read_vector(up.index).unwrap();
+                            let s = hidden * *width;
+                            (
+                                matvec(&ga[exp * s..(exp + 1) * s], *width, hidden, &h2),
+                                matvec(&ua[exp * s..(exp + 1) * s], *width, hidden, &h2),
+                            )
+                        }
+                        MoeGateUpSpec::Merged(m) => {
+                            let gua = src.read_vector(m.index).unwrap();
+                            let s = hidden * *width * 2;
+                            let half = hidden * *width;
+                            (
+                                matvec(&gua[exp * s..exp * s + half], *width, hidden, &h2),
+                                matvec(&gua[exp * s + half..(exp + 1) * s], *width, hidden, &h2),
+                            )
+                        }
+                    };
+                    let mid: Vec<f32> = g_out
+                        .iter()
+                        .zip(&u_out)
+                        .map(|(&g, &u)| silu(g) * u)
+                        .collect();
+                    let eo = matvec(
+                        &d_all[exp * d_slice..(exp + 1) * d_slice],
+                        hidden,
+                        *width,
+                        &mid,
+                    );
+                    for d in 0..hidden {
+                        ffn_out[d] += wt * eo[d];
+                    }
+                }
+                if let Some(sh) = shared {
+                    let (sgw, sgr, sgc) = read_mat(sh.gate);
+                    let (suw, sur, suc) = read_mat(sh.up);
+                    let (sdw, sdr, sdc) = read_mat(sh.down);
+                    let sg = matvec(&sgw, sgr, sgc, &h2);
+                    let su = matvec(&suw, sur, suc, &h2);
+                    let mid: Vec<f32> = sg.iter().zip(&su).map(|(&g, &u)| silu(g) * u).collect();
+                    let mut so = matvec(&sdw, sdr, sdc, &mid);
+                    if let Some(gi) = sh.gate_inp {
+                        let gi_w = src.read_vector(gi.index).unwrap();
+                        let dot: f32 = gi_w.iter().zip(&h2).map(|(a, b)| a * b).sum();
+                        let scale = sigmoid(dot);
+                        for v in &mut so {
+                            *v *= scale;
+                        }
+                    }
+                    for d in 0..hidden {
+                        ffn_out[d] += so[d];
+                    }
+                }
+                assert_eq!(*expert_count, 8);
+                hc_combine_cpu(&mut res_hc, &ffn_out, &ffn_inj, hc, hidden);
+            }
+            let (final_h, _) = hc_mix_cpu(&res_hc, graph.hc_head.as_ref().unwrap(), hidden, eps);
+            cpu_all_logits.push(matvec(&head_w, head_rows, head_cols, &final_h));
+        }
+
+        // Verify per_layer_token_embd.weight is 0 bytes on GPU (off-GPU HostStreamed).
+        let ple_table_bytes = insp
+            .tensors
+            .iter()
+            .find(|t| t.name == "per_layer_token_embd.weight")
+            .unwrap()
+            .byte_size;
+        assert!(ple_table_bytes > 0);
+        let res_opts = EngineOptions {
+            kv: KvCache::F32,
+            ..Default::default()
+        };
+        let res_plan = alloc_plan_with(&graph, &src, capacity, res_opts).unwrap();
+        let f_res = std::fs::File::open(&path).unwrap();
+        let res_model = EngineModel::load_with_streamed(
+            Qwen35Gpu::open().unwrap(),
+            graph.clone(),
+            Box::new(super::super::GgufWeights::with_inspection(&f_res, &insp).unwrap()),
+            capacity,
+            res_plan.total(),
+            res_opts,
+        )
+        .unwrap();
+        assert_eq!(res_model.allocated_bytes(), res_plan.total());
+        assert!(!res_model.can_pipeline_greedy());
+
+        // Compare Metal F32 KV step-by-step against CPU scalar oracle at ALL 10 positions!
+        let mut worst_oracle = 0.0f32;
+        let mut gpu_logits = Vec::new();
+        for (pos, &tok) in tokens.iter().enumerate() {
+            res_model.forward_token(tok, &mut gpu_logits).unwrap();
+            let diff = gpu_logits
+                .iter()
+                .zip(&cpu_all_logits[pos])
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            worst_oracle = worst_oracle.max(diff);
+            let argmax = |v: &[f32]| -> usize {
+                v.iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(i, _)| i)
+                    .unwrap()
+            };
+            assert_eq!(
+                argmax(&gpu_logits),
+                argmax(&cpu_all_logits[pos]),
+                "qwen4exp pos={pos} top-1 mismatch"
+            );
+            assert!(
+                diff < 1e-4,
+                "qwen4exp pos={pos} Metal vs CPU oracle max_diff={diff}"
+            );
+        }
+        eprintln!(
+            "qwen4exp Metal vs independent CPU oracle (10 tokens, HC+grouped-GDN+QSA+F8_E4M3-PLE+MoE): worst |diff| = {worst_oracle:.3e}"
+        );
+
+        // Verify chunked prefill (7 tokens) + 3 decode steps matches sequential decode,
+        // and StreamedMoe (1-slot & 8-slot LRU) matches Resident < 1e-5 across F16 and Q8_0 KV.
+        let one_slot = ExpertCachePlan::of(&graph, &src, u64::MAX).unwrap();
+        let slot_bytes = one_slot.max_gate + one_slot.max_up + one_slot.max_down;
+        for kv in [KvCache::F16, KvCache::Q8_0] {
+            let opts = EngineOptions {
+                kv,
+                ..Default::default()
+            };
+            let plan = alloc_plan_with(&graph, &src, capacity, opts).unwrap();
+            let f_kv = std::fs::File::open(&path).unwrap();
+            let model = EngineModel::load_with_streamed(
+                Qwen35Gpu::open().unwrap(),
+                graph.clone(),
+                Box::new(super::super::GgufWeights::with_inspection(&f_kv, &insp).unwrap()),
+                capacity,
+                plan.total(),
+                opts,
+            )
+            .unwrap();
+            assert_eq!(model.allocated_bytes(), plan.total());
+
+            let mut seq_out = Vec::new();
+            for &tok in &tokens {
+                model.forward_token(tok, &mut seq_out).unwrap();
+            }
+            model.reset().unwrap();
+            let mut chunk_out = Vec::new();
+            model
+                .prefill_chunk(&tokens[..7], false, &mut chunk_out)
+                .unwrap();
+            for &tok in &tokens[7..] {
+                model.forward_token(tok, &mut chunk_out).unwrap();
+            }
+            let sc_diff = seq_out
+                .iter()
+                .zip(&chunk_out)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                sc_diff < 1e-3,
+                "qwen4exp {kv:?} chunked(7)+decode(3) vs sequential(10) max_diff={sc_diff}"
+            );
+
+            for wanted_slots in [1usize, 8] {
+                let s_opts = EngineOptions {
+                    kv,
+                    expert_cache_bytes: Some(slot_bytes * wanted_slots as u64),
+                    max_prefill_batch: Some(16),
+                    ..Default::default()
+                };
+                let s_plan = alloc_plan_with(&graph, &src, capacity, s_opts).unwrap();
+                let f_st = std::fs::File::open(&path).unwrap();
+                let s_model = EngineModel::load_with_streamed(
+                    Qwen35Gpu::open().unwrap(),
+                    graph.clone(),
+                    Box::new(super::super::GgufWeights::with_inspection(&f_st, &insp).unwrap()),
+                    capacity,
+                    s_plan.total(),
+                    s_opts,
+                )
+                .unwrap();
+                assert_eq!(s_model.allocated_bytes(), s_plan.total());
+                let mut s_out = Vec::new();
+                s_model
+                    .prefill_chunk(&tokens[..7], false, &mut s_out)
+                    .unwrap();
+                for &tok in &tokens[7..] {
+                    s_model.forward_token(tok, &mut s_out).unwrap();
+                }
+                let diff = s_out
+                    .iter()
+                    .zip(&chunk_out)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    diff < 1e-5,
+                    "qwen4exp StreamedMoe {kv:?} slots={wanted_slots} vs Resident max_diff={diff}"
                 );
             }
         }

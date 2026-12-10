@@ -26,7 +26,10 @@ pub struct WeightSplit {
     pub total: u64,
     /// Native-routing MoE expert bytes (streamed in MoE mode).
     pub moe_expert: u64,
-    /// Everything that is not an expert tensor.
+    /// Off-accelerator host/SSD-streamed lookup tables (e.g. Qwen4 PLE
+    /// `per_layer_token_embd.weight`) that never occupy GPU VRAM.
+    pub host_streamed: u64,
+    /// Everything GPU-bound that is not a routed expert tensor.
     pub non_expert: u64,
     /// Portion expected to stay resident even in dense-streaming mode
     /// (embeddings, output head, norms).
@@ -38,18 +41,21 @@ pub struct WeightSplit {
 pub fn split_weights(stats: &TensorStats) -> WeightSplit {
     let get = |k: &str| stats.by_class.get(k).copied().unwrap_or(0);
     let moe_expert = get("moe_expert");
+    let host_streamed = get("host_streamed");
     let resident_core = get("token_embedding")
         .saturating_add(get("output_head"))
         .saturating_add(get("norm"))
         .saturating_add(get("attn_norm"));
     let total = stats.total_bytes;
-    let non_expert = total.saturating_sub(moe_expert);
-    let streamed_tiles = total
+    let gpu_total = total.saturating_sub(host_streamed);
+    let non_expert = gpu_total.saturating_sub(moe_expert);
+    let streamed_tiles = gpu_total
         .saturating_sub(resident_core)
         .saturating_sub(moe_expert);
     WeightSplit {
         total,
         moe_expert,
+        host_streamed,
         non_expert,
         resident_core,
         streamed_tiles,
@@ -81,7 +87,7 @@ pub fn reserve_resident(
     policy: &PlannerPolicy,
 ) -> ModeReservation {
     ModeReservation {
-        weights: split.total,
+        weights: split.total.saturating_sub(split.host_streamed),
         kv: kv_bytes,
         workspaces: policy.workspaces_resident_bytes,
         io_buffers: policy.io_buffers_resident_bytes,

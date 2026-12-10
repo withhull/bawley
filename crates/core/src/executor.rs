@@ -255,6 +255,7 @@ impl InferenceBackend for ChineCore {
                 "qwen3".to_string(),
                 "qwen35".to_string(),
                 "qwen35moe".to_string(),
+                "qwen4exp".to_string(),
                 "gemma3".to_string(),
                 "llama".to_string(),
                 "qwen3moe".to_string(),
@@ -266,7 +267,7 @@ impl InferenceBackend for ChineCore {
             notes: vec![
                 "Stage 0: dense Qwen3 GGUF, scalar f32 reference kernels, bounded weight streaming (ADR-005)"
                     .to_string(),
-                "Metal (--kernels metal): unified engine serves dense qwen2/qwen3/llama, hybrid qwen35, sliding-window gemma3, and sparse qwen3moe/qwen35moe (Resident or StreamedMoe with bounded GPU LRU expert cache; exact top-K, zero dropped experts)"
+                "Metal (--kernels metal): unified engine serves dense qwen2/qwen3/llama, hybrid qwen35, sliding-window gemma3, and sparse qwen3moe/qwen35moe/qwen4exp (Resident or StreamedMoe with bounded GPU LRU expert cache; exact top-K, zero dropped experts)"
                     .to_string(),
                 "Ternary profiles remain separately gated; routing is never substituted"
                     .to_string(),
@@ -442,15 +443,48 @@ impl InferenceBackend for ChineCore {
         // verification pass to catch truncation during the window.
         let artifact_file = std::fs::File::open(path).map_err(ChineError::from)?;
         let opened_len = artifact_file.metadata().map_err(ChineError::from)?.len();
-        if opened_len != artifact.file_bytes {
+        let expected_primary_len = insp
+            .shard_extents
+            .first()
+            .map(|&(_, len)| len)
+            .unwrap_or(artifact.file_bytes);
+        if opened_len != expected_primary_len {
             return Err(ChineError::new(
                 ErrorCode::IntegrityFailure,
                 format!(
-                    "artifact file opened at {opened_len} bytes but the recorded identity says {}; refusing to execute",
-                    artifact.file_bytes
+                    "artifact file opened at {opened_len} bytes but the recorded identity says {expected_primary_len}; refusing to execute"
                 ),
             )
             .with_action("Re-import the artifact; never execute drifted weights."));
+        }
+        if !insp.shard_paths.is_empty() {
+            let mut sum = opened_len;
+            for (s_path, &(_, s_len)) in insp
+                .shard_paths
+                .iter()
+                .zip(insp.shard_extents.iter())
+                .skip(1)
+            {
+                let got = std::fs::metadata(s_path).map_err(ChineError::from)?.len();
+                if got != s_len {
+                    return Err(ChineError::new(
+                        ErrorCode::IntegrityFailure,
+                        format!(
+                            "multi-shard sibling {s_path} is {got} bytes, expected {s_len}; refusing to execute"
+                        ),
+                    ));
+                }
+                sum = sum.saturating_add(got);
+            }
+            if sum != artifact.file_bytes {
+                return Err(ChineError::new(
+                    ErrorCode::IntegrityFailure,
+                    format!(
+                        "combined multi-shard length is {sum} bytes, expected {}",
+                        artifact.file_bytes
+                    ),
+                ));
+            }
         }
         // Full-payload identity: the store's canonical chunked digest of
         // the open file (independent chunks hashed in parallel with
@@ -590,6 +624,22 @@ impl InferenceBackend for ChineCore {
         }
         if insp.arch_id().as_deref() == Some("qwen35moe") {
             return self.load_qwen35moe_engine(
+                plan,
+                artifact,
+                &opts,
+                metal_mode,
+                &insp,
+                &artifact_file,
+                EngineLoadContext {
+                    payload,
+                    content_verified,
+                    counters,
+                    load_start,
+                },
+            );
+        }
+        if insp.arch_id().as_deref() == Some("qwen4exp") {
+            return self.load_qwen4exp_engine(
                 plan,
                 artifact,
                 &opts,
@@ -1432,7 +1482,7 @@ fn run_session(
                             Some(p) => p,
                             None => model.submit_greedy(GreedyInput::Token(token))?,
                         };
-                        if i + 2 < req.max_output_tokens {
+                        if i + 2 < req.max_output_tokens && model.can_pipeline_greedy() {
                             // On a lookup match while a pipelined step is
                             // already in flight, drain the pipeline instead of
                             // queueing another single-token step so the next
@@ -2539,6 +2589,62 @@ impl ChineCore {
         let decode_slots = opts.decode_slots.unwrap_or(1);
         let prefix_cache = opts.prefix_cache.unwrap_or(decode_slots <= 1);
         let kernel_id = format!("ADR014:qwen35moe+{}:metal", dominant_weight_quant(insp));
+        self.load_engine(
+            plan,
+            artifact,
+            insp,
+            graph,
+            Box::new(source),
+            kv,
+            prefix_cache,
+            opts.speculative.unwrap_or(false),
+            opts.speculative_lookup.unwrap_or(false),
+            decode_slots,
+            engine_gemm_f16_operands(opts)?,
+            &kernel_id,
+            ctx,
+        )
+    }
+
+    /// Load a verified Qwen3.8 / Qwen4 (`qwen4exp`) artifact onto the unified
+    /// Metal engine (Hyper-Connections, grouped Gated DeltaNet with sigmoid gate,
+    /// QSA block-pooled sparse attention, off-GPU host-streamed PLE n-gram table,
+    /// and Resident or StreamedMoe MoE with bounded GPU LRU expert cache).
+    #[allow(clippy::too_many_arguments)]
+    fn load_qwen4exp_engine(
+        &mut self,
+        plan: &ExecutionPlan,
+        artifact: &ArtifactRef,
+        opts: &ChineCoreOptions,
+        metal_mode: bool,
+        insp: &chine_manifest::gguf::GgufInspection,
+        artifact_file: &std::fs::File,
+        ctx: EngineLoadContext,
+    ) -> Result<String> {
+        if !metal_mode {
+            return Err(ChineError::new(
+                ErrorCode::UnsupportedArchitecture,
+                "qwen4exp runs on the unified engine's Metal path only; there is no CPU path for it",
+            )
+            .with_action("Select --kernels metal."));
+        }
+        check_engine_options(plan, opts)?;
+        let kv = match opts.kv_precision.as_deref() {
+            None | Some("f16") => KvCache::F16,
+            Some("f32") => KvCache::F32,
+            Some("q8_0") => KvCache::Q8_0,
+            Some(other) => {
+                return Err(ChineError::new(
+                    ErrorCode::InvalidRequest,
+                    format!("unknown kv_precision {other:?}; use \"f32\", \"f16\", or \"q8_0\""),
+                ))
+            }
+        };
+        let graph = crate::engine::adapters::qwen4exp(insp)?;
+        let source = crate::engine::GgufWeights::with_inspection(artifact_file, insp)?;
+        let decode_slots = opts.decode_slots.unwrap_or(1);
+        let prefix_cache = opts.prefix_cache.unwrap_or(false);
+        let kernel_id = format!("ADR014:qwen4exp+{}:metal", dominant_weight_quant(insp));
         self.load_engine(
             plan,
             artifact,
@@ -4120,6 +4226,7 @@ mod tests {
         for (arch, cfg) in [
             ("qwen3moe", SyntheticConfig::tiny_qwen3moe()),
             ("qwen35moe", SyntheticConfig::tiny_qwen35moe()),
+            ("qwen4exp", SyntheticConfig::tiny_qwen4exp()),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join(format!("{arch}.gguf"));

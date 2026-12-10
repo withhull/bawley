@@ -175,6 +175,47 @@ mod imp {
             err: *mut c_char,
             err_cap: usize,
         ) -> c_int;
+        pub fn ch_metal_silu_f32(
+            ctx: *mut TmMetalCtx,
+            x: *mut TmMetalBuffer,
+            n: u32,
+            err: *mut c_char,
+            err_cap: usize,
+        ) -> c_int;
+        pub fn ch_metal_grouped_rmsnorm_f32(
+            ctx: *mut TmMetalCtx,
+            x: *mut TmMetalBuffer,
+            weight: *mut TmMetalBuffer,
+            y: *mut TmMetalBuffer,
+            tokens: u32,
+            hc: u32,
+            cols: u32,
+            eps: f32,
+            err: *mut c_char,
+            err_cap: usize,
+        ) -> c_int;
+        pub fn ch_metal_hc_pre_gated_f32(
+            ctx: *mut TmMetalCtx,
+            xn: *mut TmMetalBuffer,
+            gate: *mut TmMetalBuffer,
+            mixed: *mut TmMetalBuffer,
+            tokens: u32,
+            hc: u32,
+            hidden: u32,
+            err: *mut c_char,
+            err_cap: usize,
+        ) -> c_int;
+        pub fn ch_metal_hc_post_combine_f32(
+            ctx: *mut TmMetalCtx,
+            res_hc: *mut TmMetalBuffer,
+            block_out: *mut TmMetalBuffer,
+            inject: *mut TmMetalBuffer,
+            tokens: u32,
+            hc: u32,
+            hidden: u32,
+            err: *mut c_char,
+            err_cap: usize,
+        ) -> c_int;
         pub fn ch_metal_cast_f16_f32(
             ctx: *mut TmMetalCtx,
             x: *mut TmMetalBuffer,
@@ -2818,6 +2859,118 @@ impl MetalContext {
             // SAFETY: raw handles were validated against this context.
             let code = unsafe {
                 imp::ch_metal_f32_add_bias(ctx, yc, bc, rows, cols, err.as_mut_ptr(), ERR_CAP)
+            };
+            (code, err)
+        })
+    }
+
+    /// In-place `x[i] = silu(x[i])` over `n` f32 elements.
+    pub fn silu_f32(&self, x: &MetalBuffer, n: u32) -> Result<()> {
+        self.check_owned(x, "x")?;
+        let xc = x.raw;
+        self.operate("silu_f32", move |ctx| {
+            let mut err = [0 as c_char; ERR_CAP];
+            let code = unsafe { imp::ch_metal_silu_f32(ctx, xc, n, err.as_mut_ptr(), ERR_CAP) };
+            (code, err)
+        })
+    }
+
+    /// Per-stream grouped RMSNorm over `[cols, hc, tokens]` with weight `[cols, hc]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn grouped_rmsnorm_f32(
+        &self,
+        x: &MetalBuffer,
+        weight: &MetalBuffer,
+        y: &MetalBuffer,
+        tokens: u32,
+        hc: u32,
+        cols: u32,
+        eps: f32,
+    ) -> Result<()> {
+        self.check_pair(x, weight)?;
+        self.check_owned(y, "y")?;
+        let (xc, wc, yc) = (x.raw, weight.raw, y.raw);
+        self.operate("grouped_rmsnorm_f32", move |ctx| {
+            let mut err = [0 as c_char; ERR_CAP];
+            let code = unsafe {
+                imp::ch_metal_grouped_rmsnorm_f32(
+                    ctx,
+                    xc,
+                    wc,
+                    yc,
+                    tokens,
+                    hc,
+                    cols,
+                    eps,
+                    err.as_mut_ptr(),
+                    ERR_CAP,
+                )
+            };
+            (code, err)
+        })
+    }
+
+    /// Hyper-connection pre-mix gated collapse (`qwen4exp`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_pre_gated_f32(
+        &self,
+        xn: &MetalBuffer,
+        gate: &MetalBuffer,
+        mixed: &MetalBuffer,
+        tokens: u32,
+        hc: u32,
+        hidden: u32,
+    ) -> Result<()> {
+        self.check_pair(xn, gate)?;
+        self.check_owned(mixed, "mixed")?;
+        let (xc, gc, mc) = (xn.raw, gate.raw, mixed.raw);
+        self.operate("hc_pre_gated_f32", move |ctx| {
+            let mut err = [0 as c_char; ERR_CAP];
+            let code = unsafe {
+                imp::ch_metal_hc_pre_gated_f32(
+                    ctx,
+                    xc,
+                    gc,
+                    mc,
+                    tokens,
+                    hc,
+                    hidden,
+                    err.as_mut_ptr(),
+                    ERR_CAP,
+                )
+            };
+            (code, err)
+        })
+    }
+
+    /// Hyper-connection post-combine residual scatter add (`qwen4exp`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_post_combine_f32(
+        &self,
+        res_hc: &MetalBuffer,
+        block_out: &MetalBuffer,
+        inject: &MetalBuffer,
+        tokens: u32,
+        hc: u32,
+        hidden: u32,
+    ) -> Result<()> {
+        self.check_pair(res_hc, block_out)?;
+        self.check_owned(inject, "inject")?;
+        let (rc, bc, ic) = (res_hc.raw, block_out.raw, inject.raw);
+        self.operate("hc_post_combine_f32", move |ctx| {
+            let mut err = [0 as c_char; ERR_CAP];
+            let code = unsafe {
+                imp::ch_metal_hc_post_combine_f32(
+                    ctx,
+                    rc,
+                    bc,
+                    ic,
+                    tokens,
+                    hc,
+                    hidden,
+                    err.as_mut_ptr(),
+                    ERR_CAP,
+                )
             };
             (code, err)
         })

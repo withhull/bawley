@@ -10,6 +10,7 @@
 pub mod adapters;
 pub mod graph;
 pub mod metal;
+pub mod qwen4;
 
 pub use graph::{
     AttentionSpec, FfnSpec, GatedDeltaNetSpec, LayerSpec, MixerSpec, ModelGraph, MtpSpec, Tensor,
@@ -36,11 +37,12 @@ pub trait WeightSource {
     fn read_vector(&self, tensor_index: usize) -> Result<Vec<f32>>;
 }
 
-/// Any GGUF artifact's tensors over an opened, verified file handle:
-/// geometry from the inspection plus bounded positional reads. Family
+/// Any GGUF artifact's tensors over opened, verified file handle(s):
+/// geometry from the inspection plus bounded positional reads. Supports both
+/// single-file and multi-shard (`-00001-of-0000N.gguf`) GGUFs. Family
 /// independent (adapters bind tensors by index).
 pub struct GgufWeights {
-    file: std::fs::File,
+    files: Vec<std::fs::File>,
     meta: Vec<crate::qwen35_forward::TensorMeta>,
 }
 
@@ -52,13 +54,24 @@ impl GgufWeights {
         file: &std::fs::File,
         insp: &chine_manifest::gguf::GgufInspection,
     ) -> Result<Self> {
-        Ok(Self {
-            file: file.try_clone().map_err(|e| {
+        let mut files = Vec::with_capacity(insp.shard_paths.len().max(1));
+        files.push(file.try_clone().map_err(|e| {
+            ChineError::new(
+                ErrorCode::StorageLost,
+                format!("cannot clone the verified artifact handle: {e}"),
+            )
+        })?);
+        for shard_path in insp.shard_paths.iter().skip(1) {
+            let f = std::fs::File::open(shard_path).map_err(|e| {
                 ChineError::new(
                     ErrorCode::StorageLost,
-                    format!("cannot clone the verified artifact handle: {e}"),
+                    format!("cannot open GGUF shard {shard_path}: {e}"),
                 )
-            })?,
+            })?;
+            files.push(f);
+        }
+        Ok(Self {
+            files,
             meta: crate::qwen35_forward::build_tensor_meta(insp)?,
         })
     }
@@ -100,10 +113,18 @@ impl WeightSource for GgufWeights {
                 format!("tensor {tensor_index} read past its {} bytes", m.byte_size),
             ));
         }
+        let file = self.files.get(m.shard_index).ok_or_else(|| {
+            ChineError::new(
+                ErrorCode::Internal,
+                format!(
+                    "tensor {tensor_index} references missing shard {}",
+                    m.shard_index
+                ),
+            )
+        })?;
         let mut done = 0usize;
         while done < dst.len() {
-            let n = self
-                .file
+            let n = file
                 .read_at(&mut dst[done..], m.offset + offset + done as u64)
                 .map_err(|e| {
                     ChineError::new(ErrorCode::StorageLost, format!("artifact read failed: {e}"))
@@ -148,5 +169,89 @@ impl<T: crate::qwen35_forward::TensorSource + ?Sized> WeightSource for T {
 
     fn read_vector(&self, tensor_index: usize) -> Result<Vec<f32>> {
         crate::qwen35_forward::TensorSource::read_vector(self, tensor_index)
+    }
+}
+
+#[cfg(test)]
+mod multi_shard_tests {
+    use super::*;
+
+    fn write_min_gguf_shard(
+        path: &std::path::Path,
+        split_no: u16,
+        split_count: u16,
+        total_tensors: u32,
+        tensor_name: &str,
+        values: &[f32],
+    ) {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&1u64.to_le_bytes()); // tensor_count in this shard
+        out.extend_from_slice(&4u64.to_le_bytes()); // kv_count
+        let write_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        // general.alignment = 32
+        write_str(&mut out, "general.alignment");
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&32u32.to_le_bytes());
+        // split.no (u16 -> type 2)
+        write_str(&mut out, "split.no");
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&split_no.to_le_bytes());
+        // split.count (u16 -> type 2)
+        write_str(&mut out, "split.count");
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&split_count.to_le_bytes());
+        // split.tensors.count (u32 -> type 4)
+        write_str(&mut out, "split.tensors.count");
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&total_tensors.to_le_bytes());
+        // Single F32 1D tensor at offset 0.
+        write_str(&mut out, tensor_name);
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&(values.len() as u64).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // F32
+        out.extend_from_slice(&0u64.to_le_bytes()); // offset 0
+                                                    // Align to 32 bytes.
+        let rem = out.len() % 32;
+        if rem != 0 {
+            out.resize(out.len() + (32 - rem), 0);
+        }
+        for v in values {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(path, &out).unwrap();
+    }
+
+    #[test]
+    fn multi_shard_gguf_inspects_and_reads_tensors_across_shards() {
+        let dir = tempfile::tempdir().unwrap();
+        let s1 = dir.path().join("qwen4-00001-of-00002.gguf");
+        let s2 = dir.path().join("qwen4-00002-of-00002.gguf");
+        let v1 = vec![1.25f32, -2.5, 3.75, 4.0];
+        let v2 = vec![-0.5f32, 8.25, -16.0, 32.5];
+        write_min_gguf_shard(&s1, 0, 2, 2, "blk.0.attn_norm.weight", &v1);
+        write_min_gguf_shard(&s2, 1, 2, 2, "blk.1.attn_norm.weight", &v2);
+
+        // Pointing at shard 2 directly is refused clearly.
+        let err = chine_manifest::gguf::inspect(&s2, &chine_manifest::gguf::Limits::default())
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidArtifact);
+
+        // Inspecting shard 1 merges both shards cleanly.
+        let insp =
+            chine_manifest::gguf::inspect(&s1, &chine_manifest::gguf::Limits::default()).unwrap();
+        assert_eq!(insp.shard_paths.len(), 2);
+        assert_eq!(insp.tensors.len(), 2);
+        assert_eq!(insp.tensors[0].shard_index, 0);
+        assert_eq!(insp.tensors[1].shard_index, 1);
+
+        let f1 = std::fs::File::open(&s1).unwrap();
+        let weights = GgufWeights::with_inspection(&f1, &insp).unwrap();
+        assert_eq!(weights.read_vector(0).unwrap(), v1);
+        assert_eq!(weights.read_vector(1).unwrap(), v2);
     }
 }

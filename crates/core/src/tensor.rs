@@ -32,17 +32,37 @@ pub fn bf16_to_f32(bits: u16) -> f32 {
     f32::from_bits((bits as u32) << 16)
 }
 
+/// Conversion from OCP FP8 E4M3FN (`GGML_TYPE_F8_E4M3`, type_id 43):
+/// 1 sign bit, 4 exponent bits (bias 7), 3 mantissa bits; `0x7F`/`0xFF` = NaN.
+pub fn fp8_e4m3_to_f32(byte: u8) -> f32 {
+    let sign = (byte >> 7) & 1;
+    let exp = (byte >> 3) & 0x0f;
+    let mant = byte & 0x07;
+    let value = if exp == 0x0f && mant == 0x07 {
+        f32::NAN
+    } else if exp == 0 {
+        (mant as f32) * 2.0f32.powi(-9)
+    } else {
+        (1.0 + (mant as f32) / 8.0) * 2.0f32.powi(exp as i32 - 7)
+    };
+    if sign == 1 {
+        -value
+    } else {
+        value
+    }
+}
+
 fn read_u16(bytes: &[u8], offset: usize) -> u16 {
     u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
 }
 
-/// Types Stage 0 executes.
+/// Types Stage 0 executes (plus F8_E4M3 for host-streamed lookup tables).
 pub fn is_supported(type_id: u32) -> bool {
-    matches!(type_id, 0 | 1 | 2 | 3 | 8 | 12 | 13 | 14 | 30)
+    matches!(type_id, 0 | 1 | 2 | 3 | 8 | 12 | 13 | 14 | 30 | 43)
 }
 
 pub fn supported_type_names() -> &'static str {
-    "F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q4_K, Q5_K, Q6_K"
+    "F32, F16, BF16, F8_E4M3, Q8_0, Q4_0, Q4_1, Q4_K, Q5_K, Q6_K"
 }
 
 /// Decode one 6-bit (scale, min) pair from a Q4_K/Q5_K scale block
@@ -103,6 +123,11 @@ pub fn dequant_into(type_id: u32, bytes: &[u8], out: &mut Vec<f32>) -> Result<us
             debug_assert!(rest.is_empty(), "block-aligned above");
             for [b0, b1] in chunks {
                 out.push(bf16_to_f32(u16::from_le_bytes([*b0, *b1])));
+            }
+        }
+        43 => {
+            for &b in bytes {
+                out.push(fp8_e4m3_to_f32(b));
             }
         }
         8 => {

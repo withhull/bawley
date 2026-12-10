@@ -841,6 +841,8 @@ impl InferenceBackend for LlamaRef {
                 "qwen2".to_string(),
                 "qwen3".to_string(),
                 "qwen35".to_string(),
+                "qwen35moe".to_string(),
+                "qwen4exp".to_string(),
                 "gemma3".to_string(),
                 "llama".to_string(),
                 "qwen3moe".to_string(),

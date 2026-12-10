@@ -73,6 +73,7 @@ pub const TYPES: &[TensorTypeInfo] = &[
     ty!(40, "NVFP4", 64, 36),
     ty!(41, "Q1_0", 128, 18),
     ty!(42, "Q2_0", 64, 18),
+    ty!(43, "F8_E4M3", 1, 1),
 ];
 
 pub fn lookup(type_id: u32) -> Option<&'static TensorTypeInfo> {
@@ -150,6 +151,7 @@ mod tests {
         assert_eq!(tensor_bytes(14, 512).unwrap(), 420, "Q6_K two blocks");
         assert_eq!(tensor_bytes(35, 256).unwrap(), 66, "TQ2_0 single block");
         assert_eq!(tensor_bytes(42, 128).unwrap(), 36, "Q2_0 two blocks");
+        assert_eq!(tensor_bytes(43, 16).unwrap(), 16, "F8_E4M3: 1 byte/elem");
     }
 
     #[test]

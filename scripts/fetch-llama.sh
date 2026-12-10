@@ -11,9 +11,9 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-TAG="b11695"
+TAG="b13122"
 ARCHIVE="llama-${TAG}-bin-macos-arm64.tar.gz"
-SHA256="087505ef3ac701704f8807e1c31f848b23a7d00eb8c570a1d4d2e411aa7b304e"
+SHA256="654b2d2da8b61cd50f6a5ee0cd1f3b35ac593ca5f94b434d6a488cb9ea1dff52"
 BASE_URL="https://github.com/ggml-org/llama.cpp/releases/download/${TAG}"
 RAW_BASE="https://raw.githubusercontent.com/ggml-org/llama.cpp/${TAG}"
 
@@ -30,10 +30,12 @@ fi
 echo "verifying sha256..."
 echo "${SHA256}  ${DEPS}/${ARCHIVE}" | shasum -a 256 -c -
 
-if [ ! -d "${LLAMA_DIR}" ]; then
-    echo "extracting..."
+if [ ! -d "${LLAMA_DIR}" ] || [ "$(cat "${LLAMA_DIR}/.tag" 2>/dev/null || true)" != "${TAG}" ]; then
+    echo "extracting ${TAG}..."
+    rm -rf "${LLAMA_DIR}" "${DEPS}/llama-${TAG}"
     tar xzf "${DEPS}/${ARCHIVE}" -C "${DEPS}"
     mv "${DEPS}/llama-${TAG}" "${LLAMA_DIR}"
+    printf '%s\n' "${TAG}" > "${LLAMA_DIR}/.tag"
 fi
 
 echo "fetching pinned headers..."

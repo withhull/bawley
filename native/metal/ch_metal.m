@@ -52,6 +52,10 @@ struct ch_metal_ctx {
     id<MTLComputePipelineState> pso_scale;
     id<MTLComputePipelineState> pso_axpy;
     id<MTLComputePipelineState> pso_add_bias;
+    id<MTLComputePipelineState> pso_silu_inplace;
+    id<MTLComputePipelineState> pso_grouped_rmsnorm;
+    id<MTLComputePipelineState> pso_hc_pre_gated;
+    id<MTLComputePipelineState> pso_hc_post_combine;
     id<MTLComputePipelineState> pso_copy;
     id<MTLComputePipelineState> pso_argmax_partial;
     id<MTLComputePipelineState> pso_argmax_final;
@@ -503,6 +507,10 @@ ch_metal_ctx *ch_metal_create(const char *msl_source, char *err, size_t err_cap)
         ctx->pso_scale = ch_pipeline(ctx, @"ch_scale_f32", &error);
         ctx->pso_axpy = ch_pipeline(ctx, @"ch_axpy_f32", &error);
         ctx->pso_add_bias = ch_pipeline(ctx, @"ch_add_bias_f32", &error);
+        ctx->pso_silu_inplace = ch_pipeline(ctx, @"ch_silu_f32", &error);
+        ctx->pso_grouped_rmsnorm = ch_pipeline(ctx, @"ch_grouped_rmsnorm_f32", &error);
+        ctx->pso_hc_pre_gated = ch_pipeline(ctx, @"ch_hc_pre_gated_f32", &error);
+        ctx->pso_hc_post_combine = ch_pipeline(ctx, @"ch_hc_post_combine_f32", &error);
         ctx->pso_copy = ch_pipeline(ctx, @"ch_copy_f32", &error);
         ctx->pso_argmax_partial = ch_pipeline(ctx, @"ch_argmax_partial", &error);
         ctx->pso_argmax_final = ch_pipeline(ctx, @"ch_argmax_final", &error);
@@ -661,6 +669,8 @@ ch_metal_ctx *ch_metal_create(const char *msl_source, char *err, size_t err_cap)
         ctx->pso_q35_silu = ch_pipeline(ctx, @"ch_qwen35_silu", &error);
         ctx->pso_q35_split_qkv = ch_pipeline(ctx, @"ch_qwen35_split_qkv", &error);
         if (ctx->pso_scale == nil || ctx->pso_axpy == nil || ctx->pso_add_bias == nil ||
+            ctx->pso_silu_inplace == nil || ctx->pso_grouped_rmsnorm == nil ||
+            ctx->pso_hc_pre_gated == nil || ctx->pso_hc_post_combine == nil ||
             ctx->pso_copy == nil ||
             ctx->pso_argmax_partial == nil || ctx->pso_argmax_final == nil ||
             ctx->pso_q8row_indirect == nil || ctx->pso_q4row_indirect == nil || ctx->pso_q41row_indirect == nil || ctx->pso_f16row_indirect == nil ||
@@ -808,6 +818,10 @@ void ch_metal_destroy(ch_metal_ctx *ctx) {
         [ctx->pso_f16f32 release];
         [ctx->pso_axpy release];
         [ctx->pso_add_bias release];
+        [ctx->pso_silu_inplace release];
+        [ctx->pso_grouped_rmsnorm release];
+        [ctx->pso_hc_pre_gated release];
+        [ctx->pso_hc_post_combine release];
         [ctx->pso_copy release];
         [ctx->pso_argmax_partial release];
         [ctx->pso_argmax_final release];
@@ -1251,6 +1265,170 @@ int ch_metal_f32_add_bias(ch_metal_ctx *ctx, ch_metal_buffer *y, ch_metal_buffer
         [enc dispatchThreads:MTLSizeMake((NSUInteger)total, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
         return ch_frame_commit(ctx, &f, err, err_cap, "f32_add_bias");
+    }
+}
+
+int ch_metal_silu_f32(ch_metal_ctx *ctx, ch_metal_buffer *x, uint32_t n, char *err,
+                      size_t err_cap) {
+    if (ch_check_ctx(ctx, err, err_cap, "silu_f32") != CH_METAL_OK) {
+        return CH_METAL_ERR_UNSUPPORTED;
+    }
+    if (n == 0) {
+        return ch_fail(err, err_cap, CH_METAL_ERR_BOUNDS, @"silu_f32: empty input");
+    }
+    size_t need = (size_t)n * 4u;
+    if (ch_check_buffer(ctx, x, need, err, err_cap, "silu_f32.x") != CH_METAL_OK) {
+        return CH_METAL_ERR_BOUNDS;
+    }
+    @autoreleasepool {
+        ch_frame f;
+        id<MTLComputeCommandEncoder> enc = ch_frame_open(ctx, &f);
+        if (enc == nil) {
+            return ch_fail(err, err_cap, CH_METAL_ERR_INTERNAL,
+                           @"silu_f32: command encoder unavailable");
+        }
+        [enc setComputePipelineState:ctx->pso_silu_inplace];
+        [enc setBuffer:x->buffer offset:0 atIndex:0];
+        [enc setBytes:&n length:sizeof(n) atIndex:1];
+        [f.keep addObject:x->buffer];
+        NSUInteger width = ctx->pso_silu_inplace.threadExecutionWidth;
+        NSUInteger tg = width > 0 ? width : 32;
+        [enc dispatchThreads:MTLSizeMake((NSUInteger)n, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+        return ch_frame_commit(ctx, &f, err, err_cap, "silu_f32");
+    }
+}
+
+int ch_metal_grouped_rmsnorm_f32(ch_metal_ctx *ctx, ch_metal_buffer *x, ch_metal_buffer *weight,
+                                 ch_metal_buffer *y, uint32_t tokens, uint32_t hc, uint32_t cols,
+                                 float eps, char *err, size_t err_cap) {
+    if (ch_check_ctx(ctx, err, err_cap, "grouped_rmsnorm_f32") != CH_METAL_OK) {
+        return CH_METAL_ERR_UNSUPPORTED;
+    }
+    if (tokens == 0 || hc == 0 || cols == 0) {
+        return ch_fail(err, err_cap, CH_METAL_ERR_BOUNDS, @"grouped_rmsnorm_f32: empty shape");
+    }
+    uint64_t rows = (uint64_t)tokens * (uint64_t)hc;
+    uint64_t total = rows * (uint64_t)cols;
+    uint64_t w_elems = (uint64_t)hc * (uint64_t)cols;
+    if (rows > UINT32_MAX || total > SIZE_MAX / 4u || w_elems > SIZE_MAX / 4u) {
+        return ch_fail(err, err_cap, CH_METAL_ERR_BOUNDS, @"grouped_rmsnorm_f32: shape overflow");
+    }
+    if (ch_check_buffer(ctx, x, (size_t)total * 4u, err, err_cap, "grouped_rmsnorm.x") != CH_METAL_OK ||
+        ch_check_buffer(ctx, weight, (size_t)w_elems * 4u, err, err_cap, "grouped_rmsnorm.w") != CH_METAL_OK ||
+        ch_check_buffer(ctx, y, (size_t)total * 4u, err, err_cap, "grouped_rmsnorm.y") != CH_METAL_OK) {
+        return CH_METAL_ERR_BOUNDS;
+    }
+    @autoreleasepool {
+        ch_frame f;
+        id<MTLComputeCommandEncoder> enc = ch_frame_open(ctx, &f);
+        if (enc == nil) {
+            return ch_fail(err, err_cap, CH_METAL_ERR_INTERNAL,
+                           @"grouped_rmsnorm_f32: command encoder unavailable");
+        }
+        [enc setComputePipelineState:ctx->pso_grouped_rmsnorm];
+        [enc setBuffer:x->buffer offset:0 atIndex:0];
+        [enc setBuffer:weight->buffer offset:0 atIndex:1];
+        [enc setBuffer:y->buffer offset:0 atIndex:2];
+        [enc setBytes:&hc length:sizeof(hc) atIndex:3];
+        [enc setBytes:&cols length:sizeof(cols) atIndex:4];
+        [enc setBytes:&eps length:sizeof(eps) atIndex:5];
+        [f.keep addObject:x->buffer];
+        [f.keep addObject:weight->buffer];
+        [f.keep addObject:y->buffer];
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)rows, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return ch_frame_commit(ctx, &f, err, err_cap, "grouped_rmsnorm_f32");
+    }
+}
+
+int ch_metal_hc_pre_gated_f32(ch_metal_ctx *ctx, ch_metal_buffer *xn, ch_metal_buffer *gate,
+                              ch_metal_buffer *mixed, uint32_t tokens, uint32_t hc,
+                              uint32_t hidden, char *err, size_t err_cap) {
+    if (ch_check_ctx(ctx, err, err_cap, "hc_pre_gated_f32") != CH_METAL_OK) {
+        return CH_METAL_ERR_UNSUPPORTED;
+    }
+    if (tokens == 0 || hc == 0 || hidden == 0) {
+        return ch_fail(err, err_cap, CH_METAL_ERR_BOUNDS, @"hc_pre_gated_f32: empty shape");
+    }
+    uint64_t out_total = (uint64_t)tokens * (uint64_t)hidden;
+    uint64_t in_total = out_total * (uint64_t)hc;
+    if (out_total > UINT32_MAX || in_total > SIZE_MAX / 4u) {
+        return ch_fail(err, err_cap, CH_METAL_ERR_BOUNDS, @"hc_pre_gated_f32: shape overflow");
+    }
+    if (ch_check_buffer(ctx, xn, (size_t)in_total * 4u, err, err_cap, "hc_pre_gated.xn") != CH_METAL_OK ||
+        ch_check_buffer(ctx, gate, (size_t)in_total * 4u, err, err_cap, "hc_pre_gated.gate") != CH_METAL_OK ||
+        ch_check_buffer(ctx, mixed, (size_t)out_total * 4u, err, err_cap, "hc_pre_gated.mixed") != CH_METAL_OK) {
+        return CH_METAL_ERR_BOUNDS;
+    }
+    @autoreleasepool {
+        ch_frame f;
+        id<MTLComputeCommandEncoder> enc = ch_frame_open(ctx, &f);
+        if (enc == nil) {
+            return ch_fail(err, err_cap, CH_METAL_ERR_INTERNAL,
+                           @"hc_pre_gated_f32: command encoder unavailable");
+        }
+        [enc setComputePipelineState:ctx->pso_hc_pre_gated];
+        [enc setBuffer:xn->buffer offset:0 atIndex:0];
+        [enc setBuffer:gate->buffer offset:0 atIndex:1];
+        [enc setBuffer:mixed->buffer offset:0 atIndex:2];
+        [enc setBytes:&tokens length:sizeof(tokens) atIndex:3];
+        [enc setBytes:&hc length:sizeof(hc) atIndex:4];
+        [enc setBytes:&hidden length:sizeof(hidden) atIndex:5];
+        [f.keep addObject:xn->buffer];
+        [f.keep addObject:gate->buffer];
+        [f.keep addObject:mixed->buffer];
+        NSUInteger width = ctx->pso_hc_pre_gated.threadExecutionWidth;
+        NSUInteger tg = width > 0 ? width : 32;
+        [enc dispatchThreads:MTLSizeMake((NSUInteger)out_total, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+        return ch_frame_commit(ctx, &f, err, err_cap, "hc_pre_gated_f32");
+    }
+}
+
+int ch_metal_hc_post_combine_f32(ch_metal_ctx *ctx, ch_metal_buffer *res_hc,
+                                 ch_metal_buffer *block_out, ch_metal_buffer *inject,
+                                 uint32_t tokens, uint32_t hc, uint32_t hidden, char *err,
+                                 size_t err_cap) {
+    if (ch_check_ctx(ctx, err, err_cap, "hc_post_combine_f32") != CH_METAL_OK) {
+        return CH_METAL_ERR_UNSUPPORTED;
+    }
+    if (tokens == 0 || hc == 0 || hidden == 0) {
+        return ch_fail(err, err_cap, CH_METAL_ERR_BOUNDS, @"hc_post_combine_f32: empty shape");
+    }
+    uint64_t b_total = (uint64_t)tokens * (uint64_t)hidden;
+    uint64_t inj_total = (uint64_t)tokens * (uint64_t)hc;
+    uint64_t total = b_total * (uint64_t)hc;
+    if (total > UINT32_MAX || total > SIZE_MAX / 4u) {
+        return ch_fail(err, err_cap, CH_METAL_ERR_BOUNDS, @"hc_post_combine_f32: shape overflow");
+    }
+    if (ch_check_buffer(ctx, res_hc, (size_t)total * 4u, err, err_cap, "hc_post_combine.res_hc") != CH_METAL_OK ||
+        ch_check_buffer(ctx, block_out, (size_t)b_total * 4u, err, err_cap, "hc_post_combine.block_out") != CH_METAL_OK ||
+        ch_check_buffer(ctx, inject, (size_t)inj_total * 4u, err, err_cap, "hc_post_combine.inject") != CH_METAL_OK) {
+        return CH_METAL_ERR_BOUNDS;
+    }
+    @autoreleasepool {
+        ch_frame f;
+        id<MTLComputeCommandEncoder> enc = ch_frame_open(ctx, &f);
+        if (enc == nil) {
+            return ch_fail(err, err_cap, CH_METAL_ERR_INTERNAL,
+                           @"hc_post_combine_f32: command encoder unavailable");
+        }
+        [enc setComputePipelineState:ctx->pso_hc_post_combine];
+        [enc setBuffer:res_hc->buffer offset:0 atIndex:0];
+        [enc setBuffer:block_out->buffer offset:0 atIndex:1];
+        [enc setBuffer:inject->buffer offset:0 atIndex:2];
+        [enc setBytes:&tokens length:sizeof(tokens) atIndex:3];
+        [enc setBytes:&hc length:sizeof(hc) atIndex:4];
+        [enc setBytes:&hidden length:sizeof(hidden) atIndex:5];
+        [f.keep addObject:res_hc->buffer];
+        [f.keep addObject:block_out->buffer];
+        [f.keep addObject:inject->buffer];
+        NSUInteger width = ctx->pso_hc_post_combine.threadExecutionWidth;
+        NSUInteger tg = width > 0 ? width : 32;
+        [enc dispatchThreads:MTLSizeMake((NSUInteger)total, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+        return ch_frame_commit(ctx, &f, err, err_cap, "hc_post_combine_f32");
     }
 }
 

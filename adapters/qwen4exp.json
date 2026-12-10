@@ -1,0 +1,92 @@
+{
+  "schema_version": 2,
+  "id": "qwen4exp",
+  "display_name": "Qwen3.8 / Qwen4 hybrid Gated-DeltaNet + QSA + Hyper-Connections + MoE + PLE (GGUF)",
+  "family": "qwen4",
+  "architecture": "qwen4exp",
+  "traits": {
+    "dense": false,
+    "moe": true,
+    "hybrid_linear_attention": true,
+    "ternary_quantized": false
+  },
+  "status": "implemented",
+  "certification": {
+    "state": "unmeasured",
+    "notes": [
+      "Derived verbatim from llama.cpp src/models/qwen4exp.cpp (covers Qwen3.8-Flash-Next and Qwen4-35B-A3B).",
+      "3:1 hybrid Gated DeltaNet (sigmoid output gate) + Qwen Sparse Attention (block-pooled lightning indexer), Hyper-Connections multi-stream residuals, exact top-K sparse MoE + sigmoid-gated shared expert, and off-GPU host/SSD-streamed Per-Layer N-Gram Embeddings (per_layer_token_embd.weight).",
+      "Executes on the unified Metal engine in Resident or StreamedMoe mode (bounded GPU LRU hot-expert cache)."
+    ]
+  },
+  "required_kernels": ["K01", "K02", "K03", "K05", "K06", "K07", "K08"],
+  "required_transforms": [],
+  "metadata_requirements": [
+    { "key": "general.architecture", "kind": "string", "required": true },
+    { "key": "qwen4exp.block_count", "kind": "u32", "required": true },
+    { "key": "qwen4exp.context_length", "kind": "u32", "required": true },
+    { "key": "qwen4exp.embedding_length", "kind": "u32", "required": true },
+    { "key": "qwen4exp.attention.head_count", "kind": "u32", "required": true },
+    { "key": "qwen4exp.attention.head_count_kv", "kind": "u32", "required": true },
+    { "key": "qwen4exp.attention.key_length", "kind": "u32", "required": true },
+    { "key": "qwen4exp.attention.value_length", "kind": "u32", "required": true },
+    { "key": "qwen4exp.attention.layer_norm_rms_epsilon", "kind": "f32", "required": true },
+    { "key": "qwen4exp.rope.freq_base", "kind": "f32", "required": true },
+    { "key": "qwen4exp.rope.dimension_count", "kind": "u32", "required": true },
+    { "key": "qwen4exp.rope.dimension_sections", "kind": "array", "required": false },
+    { "key": "qwen4exp.full_attention_interval", "kind": "u32", "required": false },
+    { "key": "qwen4exp.attention.recurrent_layers", "kind": "array", "required": false },
+    { "key": "qwen4exp.nextn_predict_layers", "kind": "u32", "required": false },
+    { "key": "qwen4exp.ssm.conv_kernel", "kind": "u32", "required": true },
+    { "key": "qwen4exp.ssm.state_size", "kind": "u32", "required": true },
+    { "key": "qwen4exp.ssm.group_count", "kind": "u32", "required": true },
+    { "key": "qwen4exp.ssm.time_step_rank", "kind": "u32", "required": true },
+    { "key": "qwen4exp.ssm.inner_size", "kind": "u32", "required": true },
+    { "key": "qwen4exp.hyper_connection.count", "kind": "u32", "required": true },
+    { "key": "qwen4exp.hyper_connection.low_rank", "kind": "u32", "required": true },
+    { "key": "qwen4exp.attention.indexer.head_count", "kind": "u32", "required": true },
+    { "key": "qwen4exp.attention.indexer.key_length", "kind": "u32", "required": true },
+    { "key": "qwen4exp.attention.indexer.top_k", "kind": "u32", "required": true },
+    { "key": "qwen4exp.attention.compress_ratios", "kind": "any", "required": false },
+    { "key": "qwen4exp.expert_count", "kind": "u32", "required": false },
+    { "key": "qwen4exp.expert_used_count", "kind": "u32", "required": false },
+    { "key": "qwen4exp.expert_feed_forward_length", "kind": "any", "required": false },
+    { "key": "qwen4exp.expert_shared_feed_forward_length", "kind": "u32", "required": false },
+    { "key": "qwen4exp.ple.layers", "kind": "array", "required": false },
+    { "key": "qwen4exp.ple.ngram_size", "kind": "u32", "required": false },
+    { "key": "qwen4exp.ple.heads_per_ngram", "kind": "u32", "required": false },
+    { "key": "qwen4exp.ple.conv_kernel", "kind": "u32", "required": false },
+    { "key": "qwen4exp.ple.eos_token_id", "kind": "u32", "required": false },
+    { "key": "qwen4exp.embedding_length_per_layer_input", "kind": "u32", "required": false },
+    { "key": "tokenizer.ggml.tokens", "kind": "array", "required": true },
+    { "key": "tokenizer.ggml.eos_token_id", "kind": "u32", "required": false }
+  ],
+  "kv": {
+    "layers_key": "qwen4exp.block_count",
+    "head_count_key": "qwen4exp.attention.head_count",
+    "kv_head_count_key": "qwen4exp.attention.head_count_kv",
+    "embedding_key": "qwen4exp.embedding_length",
+    "key_length_key": "qwen4exp.attention.key_length",
+    "value_length_key": "qwen4exp.attention.value_length",
+    "attention": {
+      "interval_key": "qwen4exp.full_attention_interval",
+      "excluded_tail_key": "qwen4exp.nextn_predict_layers",
+      "layers_key": "qwen4exp.attention.recurrent_layers"
+    },
+    "recurrent": {
+      "groups_key": "qwen4exp.ssm.group_count",
+      "state_size_key": "qwen4exp.ssm.state_size",
+      "inner_size_key": "qwen4exp.ssm.inner_size",
+      "conv_kernel_key": "qwen4exp.ssm.conv_kernel",
+      "element_bytes": 4
+    }
+  },
+  "expert_meta": {
+    "count_key": "qwen4exp.expert_count",
+    "used_key": "qwen4exp.expert_used_count"
+  },
+  "notes": [
+    "Serves Qwen3.8 (Qwen3.8-Flash-Next) and Qwen4 (Qwen4-35B-A3B), which share the GGUF architecture id qwen4exp.",
+    "per_layer_token_embd.weight is classified as host_streamed and never uploaded to GPU VRAM; rows are gathered on demand from the verified artifact handle."
+  ]
+}

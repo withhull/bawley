@@ -148,6 +148,9 @@ pub struct GgufTensor {
     pub type_name: String,
     pub offset: u64,
     pub byte_size: u64,
+    /// Shard index for multi-file split GGUFs (`0` for single-file GGUFs and shard 1).
+    #[serde(default)]
+    pub shard_index: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -160,6 +163,14 @@ pub struct GgufInspection {
     pub file_len: u64,
     pub metadata: Vec<GgufKv>,
     pub tensors: Vec<GgufTensor>,
+    /// Ordered shard paths for multi-file split GGUFs (`-00001-of-0000N.gguf`).
+    /// Empty for single-file GGUFs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shard_paths: Vec<String>,
+    /// Per-shard `(data_start, file_len)` pairs aligned with `shard_paths`.
+    /// Empty for single-file GGUFs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shard_extents: Vec<(u64, u64)>,
     /// Non-fatal layout observations (for example aliased or overlapping
     /// tensor extents). Fatal problems are errors instead.
     pub layout_warnings: Vec<String>,
@@ -237,26 +248,51 @@ impl GgufInspection {
 
     /// Canonical hash of the tensor index (names, shapes, types, offsets).
     pub fn tensor_index_hash(&self) -> Result<Id> {
-        #[derive(Serialize)]
-        struct Row<'a> {
-            name: &'a str,
-            dims: &'a [u64],
-            type_id: u32,
-            offset: u64,
-            byte_size: u64,
+        if self.shard_paths.is_empty() {
+            #[derive(Serialize)]
+            struct Row<'a> {
+                name: &'a str,
+                dims: &'a [u64],
+                type_id: u32,
+                offset: u64,
+                byte_size: u64,
+            }
+            let rows: Vec<Row<'_>> = self
+                .tensors
+                .iter()
+                .map(|t| Row {
+                    name: &t.name,
+                    dims: &t.dims,
+                    type_id: t.type_id,
+                    offset: t.offset,
+                    byte_size: t.byte_size,
+                })
+                .collect();
+            hash_of(&rows)
+        } else {
+            #[derive(Serialize)]
+            struct ShardedRow<'a> {
+                name: &'a str,
+                dims: &'a [u64],
+                type_id: u32,
+                offset: u64,
+                byte_size: u64,
+                shard_index: usize,
+            }
+            let rows: Vec<ShardedRow<'_>> = self
+                .tensors
+                .iter()
+                .map(|t| ShardedRow {
+                    name: &t.name,
+                    dims: &t.dims,
+                    type_id: t.type_id,
+                    offset: t.offset,
+                    byte_size: t.byte_size,
+                    shard_index: t.shard_index,
+                })
+                .collect();
+            hash_of(&rows)
         }
-        let rows: Vec<Row<'_>> = self
-            .tensors
-            .iter()
-            .map(|t| Row {
-                name: &t.name,
-                dims: &t.dims,
-                type_id: t.type_id,
-                offset: t.offset,
-                byte_size: t.byte_size,
-            })
-            .collect();
-        hash_of(&rows)
     }
 
     /// Canonical hash of the metadata section.
@@ -312,6 +348,7 @@ pub enum TensorClass {
     MoeRouter,
     MoeExpert,
     MoeSharedExpert,
+    HostStreamed,
     Norm,
     Other,
 }
@@ -326,6 +363,7 @@ pub fn class_name(c: TensorClass) -> &'static str {
         TensorClass::MoeRouter => "moe_router",
         TensorClass::MoeExpert => "moe_expert",
         TensorClass::MoeSharedExpert => "moe_shared_expert",
+        TensorClass::HostStreamed => "host_streamed",
         TensorClass::Norm => "norm",
         TensorClass::Other => "other",
     }
@@ -333,6 +371,9 @@ pub fn class_name(c: TensorClass) -> &'static str {
 
 pub fn classify_tensor(name: &str) -> TensorClass {
     let n = name;
+    if n == "per_layer_token_embd.weight" || n == "per_layer_token_embd" {
+        return TensorClass::HostStreamed;
+    }
     if n == "token_embd.weight" || n == "token_embd" {
         return TensorClass::TokenEmbedding;
     }
@@ -371,7 +412,49 @@ pub fn classify_tensor(name: &str) -> TensorClass {
     TensorClass::Other
 }
 
-/// Parse and validate a GGUF file without reading tensor data.
+/// Resolve sibling shard paths for a multi-file split GGUF following the
+/// `llama.cpp` naming convention `<prefix>-00001-of-0000N.gguf`.
+fn resolve_split_shard_paths(
+    first_path: &Path,
+    split_count: u64,
+) -> Result<Vec<std::path::PathBuf>> {
+    const MAX_SHARDS: u64 = 256;
+    if !(2..=MAX_SHARDS).contains(&split_count) {
+        return Err(ChineError::new(
+            ErrorCode::InvalidArtifact,
+            format!("split.count {split_count} is outside supported range 2..={MAX_SHARDS}"),
+        ));
+    }
+    let fname = first_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| {
+            ChineError::new(
+                ErrorCode::InvalidArtifact,
+                "multi-shard GGUF path has no valid UTF-8 filename",
+            )
+        })?;
+    let expected_suffix = format!("-00001-of-{split_count:05}.gguf");
+    let prefix = fname.strip_suffix(&expected_suffix).ok_or_else(|| {
+        ChineError::new(
+            ErrorCode::InvalidArtifact,
+            format!(
+                "multi-shard GGUF {fname:?} does not match expected shard-1 naming *{expected_suffix}"
+            ),
+        )
+        .with_action("Pass the first shard (-00001-of-0000N.gguf) with all sibling shards in the same directory.")
+    })?;
+    let dir = first_path.parent().unwrap_or_else(|| Path::new("."));
+    let mut paths = Vec::with_capacity(split_count as usize);
+    paths.push(first_path.to_path_buf());
+    for s in 2..=split_count {
+        paths.push(dir.join(format!("{prefix}-{s:05}-of-{split_count:05}.gguf")));
+    }
+    Ok(paths)
+}
+
+/// Parse and validate a GGUF file (or multi-shard split GGUF when
+/// `split.count > 1`) without reading tensor data.
 pub fn inspect(path: &Path, limits: &Limits) -> Result<GgufInspection> {
     let file = std::fs::File::open(path).map_err(|e| {
         ChineError::new(
@@ -382,7 +465,109 @@ pub fn inspect(path: &Path, limits: &Limits) -> Result<GgufInspection> {
     })?;
     let file_len = file.metadata().map_err(ChineError::from)?.len();
     let mut reader = BufReader::with_capacity(1 << 20, file);
-    let inspection = inspect_reader(&mut reader, file_len, limits, None)?;
+    let mut inspection = inspect_reader(&mut reader, file_len, limits, None)?;
+
+    let split_count = inspection.get_u64("split.count").unwrap_or(1);
+    if split_count > 1 {
+        let split_no = inspection.get_u64("split.no").unwrap_or(0);
+        if split_no != 0 {
+            return Err(ChineError::new(
+                ErrorCode::InvalidArtifact,
+                format!(
+                    "{} is shard {} of {split_count}; pass shard 1 (-00001-of-{split_count:05}.gguf)",
+                    path.display(),
+                    split_no + 1
+                ),
+            )
+            .with_action("Inspect or run the first shard (-00001-of-0000N.gguf)."));
+        }
+        let shard_paths = resolve_split_shard_paths(path, split_count)?;
+        let mut shard_extents = Vec::with_capacity(shard_paths.len());
+        shard_extents.push((inspection.data_start, inspection.file_len));
+        let mut seen: std::collections::HashSet<String> =
+            inspection.tensors.iter().map(|t| t.name.clone()).collect();
+        let mut total_file_len = inspection.file_len;
+
+        for (shard_idx, shard_path) in shard_paths.iter().enumerate().skip(1) {
+            let sf = std::fs::File::open(shard_path).map_err(|e| {
+                ChineError::new(
+                    ErrorCode::InvalidArtifact,
+                    format!(
+                        "missing multi-shard GGUF sibling {} (shard {} of {split_count}): {e}",
+                        shard_path.display(),
+                        shard_idx + 1
+                    ),
+                )
+                .with_source(e)
+                .with_action("Download all sibling GGUF shards into the same directory.")
+            })?;
+            let slen = sf.metadata().map_err(ChineError::from)?.len();
+            let mut sreader = BufReader::with_capacity(1 << 20, sf);
+            let sub = inspect_reader(&mut sreader, slen, limits, None)?;
+            if sub.get_u64("split.count") != Some(split_count)
+                || sub.get_u64("split.no") != Some(shard_idx as u64)
+            {
+                return Err(ChineError::new(
+                    ErrorCode::InvalidArtifact,
+                    format!(
+                        "shard {} header split metadata mismatch (expected split.no={shard_idx}, split.count={split_count})",
+                        shard_path.display()
+                    ),
+                ));
+            }
+            shard_extents.push((sub.data_start, sub.file_len));
+            total_file_len = total_file_len.checked_add(sub.file_len).ok_or_else(|| {
+                ChineError::new(
+                    ErrorCode::InvalidArtifact,
+                    "combined shard file_len overflows u64",
+                )
+            })?;
+            for mut t in sub.tensors {
+                if !seen.insert(t.name.clone()) {
+                    return Err(ChineError::new(
+                        ErrorCode::InvalidArtifact,
+                        format!(
+                            "duplicate tensor {:?} across GGUF shards (shard {})",
+                            t.name,
+                            shard_idx + 1
+                        ),
+                    ));
+                }
+                t.shard_index = shard_idx;
+                inspection.tensors.push(t);
+            }
+            if inspection.tensors.len() as u64 > limits.max_tensors {
+                return Err(ChineError::new(
+                    ErrorCode::InvalidArtifact,
+                    format!(
+                        "combined multi-shard tensor count {} exceeds limit {}",
+                        inspection.tensors.len(),
+                        limits.max_tensors
+                    ),
+                ));
+            }
+            inspection.layout_warnings.extend(sub.layout_warnings);
+        }
+
+        if let Some(expected_total) = inspection.get_u64("split.tensors.count") {
+            if inspection.tensors.len() as u64 != expected_total {
+                return Err(ChineError::new(
+                    ErrorCode::InvalidArtifact,
+                    format!(
+                        "multi-shard GGUF declared split.tensors.count={expected_total}, found {}",
+                        inspection.tensors.len()
+                    ),
+                ));
+            }
+        }
+        inspection.file_len = total_file_len;
+        inspection.shard_paths = shard_paths
+            .into_iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        inspection.shard_extents = shard_extents;
+    }
+
     Ok(inspection)
 }
 
@@ -504,6 +689,7 @@ pub fn inspect_reader<R: Read + Seek>(
             type_name: ggml::type_name(type_id),
             offset,
             byte_size,
+            shard_index: 0,
         });
     }
 
@@ -563,6 +749,8 @@ pub fn inspect_reader<R: Read + Seek>(
         file_len,
         metadata,
         tensors,
+        shard_paths: Vec::new(),
+        shard_extents: Vec::new(),
         layout_warnings,
         inspected_at_unix_ms: now_unix_ms(),
     })

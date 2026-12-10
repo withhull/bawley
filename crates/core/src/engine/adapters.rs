@@ -2,8 +2,9 @@
 //! adapter only describes; it never executes.
 
 use super::graph::{
-    AttentionSpec, FfnSpec, GatedDeltaNetSpec, LayerSpec, MixerSpec, ModelGraph, MoeGateUpSpec,
-    MtpSpec, SharedExpertSpec, Tensor,
+    AttentionSpec, FfnSpec, GatedDeltaNetSpec, HyperConnDownSpec, HyperConnSpec, LayerSpec,
+    MixerSpec, ModelGraph, MoeGateUpSpec, MtpSpec, PleSpec, QsaIndexerSpec, SharedExpertSpec,
+    Tensor,
 };
 use crate::model::{Qwen3Config, TensorNames};
 use crate::qwen35::{Qwen35AttentionTensors, Qwen35Config, Qwen35Layout};
@@ -47,8 +48,10 @@ fn qwen35_layer(cfg: &Qwen35Config, layer: &crate::qwen35::Qwen35Layer) -> Layer
         } => MixerSpec::GatedDeltaNet(GatedDeltaNetSpec {
             qkv: t(qkv),
             z: t(gate),
+            qkv_z: None,
             alpha: t(alpha),
             beta: t(beta),
+            beta_alpha: None,
             out: t(out),
             ssm_a: t(a),
             ssm_dt: t(dt),
@@ -60,6 +63,7 @@ fn qwen35_layer(cfg: &Qwen35Config, layer: &crate::qwen35::Qwen35Layer) -> Layer
             head_v: cfg.gdn.head_v as usize,
             dt_rank: cfg.gdn.dt_rank as usize,
             conv_kernel: cfg.gdn.conv_kernel as usize,
+            output_gate_sigmoid: false,
         }),
         Qwen35AttentionTensors::Full {
             q,
@@ -87,13 +91,16 @@ fn qwen35_layer(cfg: &Qwen35Config, layer: &crate::qwen35::Qwen35Layer) -> Layer
             rope_freqs: None,
             output_gate: true,
             window: None,
+            qsa: None,
         }),
     };
     LayerSpec {
-        pre_norm: t(&layer.attn_norm),
+        pre_norm: Some(t(&layer.attn_norm)),
+        hc_attn: None,
         mixer,
         mixer_out_norm: None,
-        post_norm: t(&layer.post_attn_norm),
+        post_norm: Some(t(&layer.post_attn_norm)),
+        hc_ffn: None,
         ffn: FfnSpec::SwiGlu {
             gate: t(&layer.ffn_gate),
             up: t(&layer.ffn_up),
@@ -117,8 +124,11 @@ fn qwen35_graph(
         eps: cfg.rms_eps,
         embedding: t(&layout.token_embd),
         embedding_scale: None,
+        hc_count: 1,
         layers,
-        final_norm: t(&layout.output_norm),
+        final_norm: Some(t(&layout.output_norm)),
+        hc_head: None,
+        ple: None,
         head: layout
             .output
             .as_ref()
@@ -159,7 +169,8 @@ pub fn qwen3(cfg: &Qwen3Config, names: &TensorNames, insp: &GgufInspection) -> R
     let mut layers = Vec::with_capacity(cfg.layers as usize);
     for l in 0..cfg.layers as usize {
         layers.push(LayerSpec {
-            pre_norm: index(&names.attn_norm[l])?,
+            pre_norm: Some(index(&names.attn_norm[l])?),
+            hc_attn: None,
             mixer: MixerSpec::Attention(AttentionSpec {
                 q: index(&names.attn_q[l])?,
                 k: index(&names.attn_k[l])?,
@@ -179,9 +190,11 @@ pub fn qwen3(cfg: &Qwen3Config, names: &TensorNames, insp: &GgufInspection) -> R
                 rope_freqs: None,
                 output_gate: false,
                 window: None,
+                qsa: None,
             }),
             mixer_out_norm: None,
-            post_norm: index(&names.ffn_norm[l])?,
+            post_norm: Some(index(&names.ffn_norm[l])?),
+            hc_ffn: None,
             ffn: FfnSpec::SwiGlu {
                 gate: index(&names.ffn_gate[l])?,
                 up: index(&names.ffn_up[l])?,
@@ -199,8 +212,11 @@ pub fn qwen3(cfg: &Qwen3Config, names: &TensorNames, insp: &GgufInspection) -> R
         eps: cfg.rms_eps,
         embedding,
         embedding_scale: None,
+        hc_count: 1,
         layers,
-        final_norm: index(&names.output_norm)?,
+        final_norm: Some(index(&names.output_norm)?),
+        hc_head: None,
+        ple: None,
         head: match &names.output {
             Some(output) => index(output)?,
             None => embedding,
@@ -299,7 +315,8 @@ pub fn gemma3(insp: &GgufInspection) -> Result<ModelGraph> {
         let p = |s: &str| format!("blk.{l}.{s}.weight");
         let global = (l + 1) % GEMMA3_SWA_PATTERN == 0;
         layers.push(LayerSpec {
-            pre_norm: index(&p("attn_norm"))?,
+            pre_norm: Some(index(&p("attn_norm"))?),
+            hc_attn: None,
             mixer: MixerSpec::Attention(AttentionSpec {
                 q: index(&p("attn_q"))?,
                 k: index(&p("attn_k"))?,
@@ -323,9 +340,11 @@ pub fn gemma3(insp: &GgufInspection) -> Result<ModelGraph> {
                 rope_freqs: None,
                 output_gate: false,
                 window: if global { None } else { Some(window) },
+                qsa: None,
             }),
             mixer_out_norm: Some(index(&p("post_attention_norm"))?),
-            post_norm: index(&p("ffn_norm"))?,
+            post_norm: Some(index(&p("ffn_norm"))?),
+            hc_ffn: None,
             ffn: FfnSpec::GeGlu {
                 gate: index(&p("ffn_gate"))?,
                 up: index(&p("ffn_up"))?,
@@ -342,8 +361,11 @@ pub fn gemma3(insp: &GgufInspection) -> Result<ModelGraph> {
         eps,
         embedding,
         embedding_scale: Some((hidden as f32).sqrt()),
+        hc_count: 1,
         layers,
-        final_norm: index("output_norm.weight")?,
+        final_norm: Some(index("output_norm.weight")?),
+        hc_head: None,
+        ple: None,
         head: embedding,
         mtp: None,
         eos_token_id: insp
@@ -450,7 +472,8 @@ pub fn llama(insp: &GgufInspection) -> Result<ModelGraph> {
         let k_bias = find_opt(&format!("blk.{l}.attn_k.bias"));
         let v_bias = find_opt(&format!("blk.{l}.attn_v.bias"));
         layers.push(LayerSpec {
-            pre_norm: index(&p("attn_norm"))?,
+            pre_norm: Some(index(&p("attn_norm"))?),
+            hc_attn: None,
             mixer: MixerSpec::Attention(AttentionSpec {
                 q: index(&p("attn_q"))?,
                 k: index(&p("attn_k"))?,
@@ -470,9 +493,11 @@ pub fn llama(insp: &GgufInspection) -> Result<ModelGraph> {
                 rope_freqs,
                 output_gate: false,
                 window,
+                qsa: None,
             }),
             mixer_out_norm: None,
-            post_norm: index(&p("ffn_norm"))?,
+            post_norm: Some(index(&p("ffn_norm"))?),
+            hc_ffn: None,
             ffn: FfnSpec::SwiGlu {
                 gate: index(&p("ffn_gate"))?,
                 up: index(&p("ffn_up"))?,
@@ -489,8 +514,11 @@ pub fn llama(insp: &GgufInspection) -> Result<ModelGraph> {
         eps,
         embedding,
         embedding_scale: None,
+        hc_count: 1,
         layers,
-        final_norm: index("output_norm.weight")?,
+        final_norm: Some(index("output_norm.weight")?),
+        hc_head: None,
+        ple: None,
         head,
         mtp: None,
         eos_token_id: insp
@@ -597,7 +625,8 @@ pub fn qwen2(insp: &GgufInspection) -> Result<ModelGraph> {
         let k_bias = find_opt(&format!("blk.{l}.attn_k.bias"));
         let v_bias = find_opt(&format!("blk.{l}.attn_v.bias"));
         layers.push(LayerSpec {
-            pre_norm: index(&p("attn_norm"))?,
+            pre_norm: Some(index(&p("attn_norm"))?),
+            hc_attn: None,
             mixer: MixerSpec::Attention(AttentionSpec {
                 q: index(&p("attn_q"))?,
                 k: index(&p("attn_k"))?,
@@ -617,9 +646,11 @@ pub fn qwen2(insp: &GgufInspection) -> Result<ModelGraph> {
                 rope_freqs: None,
                 output_gate: false,
                 window,
+                qsa: None,
             }),
             mixer_out_norm: None,
-            post_norm: index(&p("ffn_norm"))?,
+            post_norm: Some(index(&p("ffn_norm"))?),
+            hc_ffn: None,
             ffn: FfnSpec::SwiGlu {
                 gate: index(&p("ffn_gate"))?,
                 up: index(&p("ffn_up"))?,
@@ -636,8 +667,11 @@ pub fn qwen2(insp: &GgufInspection) -> Result<ModelGraph> {
         eps,
         embedding,
         embedding_scale: None,
+        hc_count: 1,
         layers,
-        final_norm: index("output_norm.weight")?,
+        final_norm: Some(index("output_norm.weight")?),
+        hc_head: None,
+        ple: None,
         head,
         mtp: None,
         eos_token_id: insp
@@ -785,7 +819,8 @@ pub fn qwen3moe(insp: &GgufInspection) -> Result<ModelGraph> {
             }
         };
         layers.push(LayerSpec {
-            pre_norm: index(&p("attn_norm"))?,
+            pre_norm: Some(index(&p("attn_norm"))?),
+            hc_attn: None,
             mixer: MixerSpec::Attention(AttentionSpec {
                 q: index(&p("attn_q"))?,
                 k: index(&p("attn_k"))?,
@@ -805,9 +840,11 @@ pub fn qwen3moe(insp: &GgufInspection) -> Result<ModelGraph> {
                 rope_freqs: None,
                 output_gate: false,
                 window: None,
+                qsa: None,
             }),
             mixer_out_norm: None,
-            post_norm: index(&p("ffn_norm"))?,
+            post_norm: Some(index(&p("ffn_norm"))?),
+            hc_ffn: None,
             ffn,
             ffn_out_norm: None,
         });
@@ -819,8 +856,11 @@ pub fn qwen3moe(insp: &GgufInspection) -> Result<ModelGraph> {
         eps,
         embedding,
         embedding_scale: None,
+        hc_count: 1,
         layers,
-        final_norm: index("output_norm.weight")?,
+        final_norm: Some(index("output_norm.weight")?),
+        hc_head: None,
+        ple: None,
         head,
         mtp: None,
         eos_token_id: insp
@@ -1049,6 +1089,7 @@ pub fn qwen35moe(insp: &GgufInspection) -> Result<ModelGraph> {
             rope_freqs: None,
             output_gate: true,
             window: None,
+            qsa: None,
         }))
     };
 
@@ -1059,8 +1100,10 @@ pub fn qwen35moe(insp: &GgufInspection) -> Result<ModelGraph> {
             MixerSpec::GatedDeltaNet(GatedDeltaNetSpec {
                 qkv: index(&p("attn_qkv.weight"))?,
                 z: index(&p("attn_gate.weight"))?,
+                qkv_z: None,
                 alpha: index(&p("ssm_alpha.weight"))?,
                 beta: index(&p("ssm_beta.weight"))?,
+                beta_alpha: None,
                 out: index(&p("ssm_out.weight"))?,
                 ssm_a: index(&p("ssm_a"))?,
                 ssm_dt: index(&p("ssm_dt.bias"))?,
@@ -1072,6 +1115,7 @@ pub fn qwen35moe(insp: &GgufInspection) -> Result<ModelGraph> {
                 head_v,
                 dt_rank: ssm_dt_rank,
                 conv_kernel: ssm_conv_kernel,
+                output_gate_sigmoid: false,
             })
         } else {
             build_full_attn(l)?
@@ -1084,10 +1128,12 @@ pub fn qwen35moe(insp: &GgufInspection) -> Result<ModelGraph> {
                 ))
             })?;
         layers.push(LayerSpec {
-            pre_norm: index(&p("attn_norm.weight"))?,
+            pre_norm: Some(index(&p("attn_norm.weight"))?),
+            hc_attn: None,
             mixer,
             mixer_out_norm: None,
-            post_norm,
+            post_norm: Some(post_norm),
+            hc_ffn: None,
             ffn: build_moe_ffn(l)?,
             ffn_out_norm: None,
         });
@@ -1114,10 +1160,12 @@ pub fn qwen35moe(insp: &GgufInspection) -> Result<ModelGraph> {
             hnorm: index(&p("nextn.hnorm.weight"))?,
             eh_proj: index(&p("nextn.eh_proj.weight"))?,
             layer: LayerSpec {
-                pre_norm: index(&p("attn_norm.weight"))?,
+                pre_norm: Some(index(&p("attn_norm.weight"))?),
+                hc_attn: None,
                 mixer: build_full_attn(l)?,
                 mixer_out_norm: None,
-                post_norm,
+                post_norm: Some(post_norm),
+                hc_ffn: None,
                 ffn: build_moe_ffn(l)?,
                 ffn_out_norm: None,
             },
@@ -1134,10 +1182,493 @@ pub fn qwen35moe(insp: &GgufInspection) -> Result<ModelGraph> {
         eps,
         embedding,
         embedding_scale: None,
+        hc_count: 1,
         layers,
-        final_norm: output_norm,
+        final_norm: Some(output_norm),
+        hc_head: None,
+        ple: None,
         head,
         mtp,
+        eos_token_id: insp
+            .get_u64("tokenizer.ggml.eos_token_id")
+            .map(|v| v as u32),
+    })
+}
+
+/// Qwen3.8 / Qwen4 (`qwen4exp`, derived verbatim from `llama.cpp/src/models/qwen4exp.cpp`):
+/// - Hyper-Connections (`hc_count >= 2` parallel residual streams, low-rank gated mixing,
+///   `2 * sigmoid(inject)` scatter combine, final `output_hc_*` head mixer with no `output_norm`),
+/// - 3:1 hybrid Gated DeltaNet (sigmoid output gate, optional merged `attn_qkv_gate` and
+///   `ssm_beta_alpha`) + Qwen Sparse Attention (QSA block-pooled lightning indexer),
+/// - Exact top-K sparse MoE (split or merged `ffn_gate_up_exps`) + sigmoid-gated shared expert
+///   (or dense SwiGLU when `expert_count == 0`),
+/// - Optional off-GPU host-streamed Per-Layer N-Gram Embeddings (`per_layer_token_embd.weight`).
+pub fn qwen4exp(insp: &GgufInspection) -> Result<ModelGraph> {
+    let refuse = |what: String| {
+        ChineError::new(ErrorCode::UnsupportedArchitecture, what)
+            .with_action("Use a Qwen3.8/Qwen4 GGUF artifact (general.architecture = qwen4exp).")
+    };
+    let num = |key: &str| -> Result<usize> {
+        insp.get_u64(&format!("qwen4exp.{key}"))
+            .map(|v| v as usize)
+            .ok_or_else(|| refuse(format!("qwen4exp artifact lacks qwen4exp.{key}")))
+    };
+    let block_count = num("block_count")?;
+    let nextn = insp.get_u64("qwen4exp.nextn_predict_layers").unwrap_or(0) as usize;
+    if block_count <= nextn {
+        return Err(refuse(format!(
+            "qwen4exp block_count {block_count} <= nextn_predict_layers {nextn}"
+        )));
+    }
+    let layers_n = block_count - nextn;
+    let hidden = num("embedding_length")?;
+    let heads = num("attention.head_count")?;
+    let kv_heads = num("attention.head_count_kv")?;
+    let key_len = num("attention.key_length")?;
+    let value_len = insp
+        .get_u64("qwen4exp.attention.value_length")
+        .map(|v| v as usize)
+        .unwrap_or(key_len);
+    if heads == 0
+        || kv_heads == 0
+        || !heads.is_multiple_of(kv_heads)
+        || key_len == 0
+        || key_len != value_len
+    {
+        return Err(refuse(format!(
+            "qwen4exp invalid attention geometry: heads {heads}, kv_heads {kv_heads}, key {key_len}, value {value_len}"
+        )));
+    }
+    let rope_dims = insp
+        .get_u64("qwen4exp.rope.dimension_count")
+        .map(|v| v as usize)
+        .unwrap_or(key_len);
+    if rope_dims == 0 || rope_dims > key_len || !rope_dims.is_multiple_of(2) {
+        return Err(refuse(format!(
+            "qwen4exp invalid rope.dimension_count {rope_dims} for head_dim {key_len}"
+        )));
+    }
+    let rope_base = insp
+        .get_f32("qwen4exp.rope.freq_base")
+        .unwrap_or(10_000_000.0);
+    let eps = insp
+        .get_f32("qwen4exp.attention.layer_norm_rms_epsilon")
+        .unwrap_or(1e-6);
+
+    // Hyper-Connections parameters.
+    let hc_count = num("hyper_connection.count")?;
+    let hc_low_rank = num("hyper_connection.low_rank")?;
+    if hc_count <= 1 || hc_low_rank == 0 {
+        return Err(refuse(format!(
+            "qwen4exp requires hyper_connection.count > 1 and low_rank > 0 (got count={hc_count}, low_rank={hc_low_rank})"
+        )));
+    }
+
+    // Gated DeltaNet parameters.
+    let ssm_conv_kernel = num("ssm.conv_kernel")?;
+    let ssm_inner = num("ssm.inner_size")?;
+    let ssm_state_size = num("ssm.state_size")?;
+    let ssm_dt_rank = num("ssm.time_step_rank")?;
+    let ssm_groups = num("ssm.group_count")?;
+    if ssm_conv_kernel == 0
+        || ssm_inner == 0
+        || ssm_state_size == 0
+        || ssm_dt_rank == 0
+        || ssm_groups == 0
+        || ssm_state_size * ssm_dt_rank != ssm_inner
+    {
+        return Err(refuse(format!(
+            "qwen4exp invalid GDN parameters: inner={ssm_inner}, dt_rank={ssm_dt_rank}, state={ssm_state_size}, groups={ssm_groups}, conv={ssm_conv_kernel}"
+        )));
+    }
+    let head_v = ssm_state_size;
+    let conv_channels = ssm_state_size * ssm_groups * 2 + head_v * ssm_dt_rank;
+
+    // QSA indexer parameters.
+    let idx_n_head = num("attention.indexer.head_count")?;
+    let idx_head_dim = num("attention.indexer.key_length")?;
+    let idx_top_k = num("attention.indexer.top_k")?;
+    if idx_n_head == 0 || idx_head_dim == 0 || idx_top_k == 0 {
+        return Err(refuse(
+            "qwen4exp indexer parameters must be positive".into(),
+        ));
+    }
+    let compress_ratios: Vec<usize> = match insp.get("qwen4exp.attention.compress_ratios") {
+        Some(v) => {
+            if let Some(arr) = v.as_array() {
+                (0..layers_n)
+                    .map(|i| arr.get(i).and_then(|x| x.as_u64()).unwrap_or(0) as usize)
+                    .collect()
+            } else if let Some(scalar) = v.as_u64() {
+                vec![scalar as usize; layers_n]
+            } else {
+                vec![0; layers_n]
+            }
+        }
+        None => vec![0; layers_n],
+    };
+    for &r in &compress_ratios {
+        if r == 1 || (r > 0 && !idx_top_k.is_multiple_of(r)) {
+            return Err(refuse(format!(
+                "qwen4exp compress_ratio {r} must be 0 or > 1 dividing indexer.top_k ({idx_top_k})"
+            )));
+        }
+    }
+
+    // Authoritative recurrent vs attention layer map.
+    let is_recr: Vec<bool> = match insp.get("qwen4exp.attention.recurrent_layers") {
+        Some(v) => {
+            let arr = v.as_array().ok_or_else(|| {
+                refuse("qwen4exp.attention.recurrent_layers must be an array".into())
+            })?;
+            if arr.len() < layers_n {
+                return Err(refuse(format!(
+                    "qwen4exp.attention.recurrent_layers has {} entries, need at least {layers_n}",
+                    arr.len()
+                )));
+            }
+            let mut flags = Vec::with_capacity(layers_n);
+            for item in arr.iter().take(layers_n) {
+                let flag = item
+                    .as_bool()
+                    .or_else(|| item.as_u64().map(|n| n != 0))
+                    .ok_or_else(|| {
+                        refuse("qwen4exp.attention.recurrent_layers entry is not bool/int".into())
+                    })?;
+                flags.push(flag);
+            }
+            flags
+        }
+        None => {
+            let interval = insp
+                .get_u64("qwen4exp.full_attention_interval")
+                .unwrap_or(4) as usize;
+            if interval == 0 {
+                return Err(refuse(
+                    "qwen4exp.full_attention_interval must be positive".into(),
+                ));
+            }
+            (0..layers_n).map(|i| (i + 1) % interval != 0).collect()
+        }
+    };
+
+    // MoE parameters (0 = dense SwiGLU variant).
+    let expert_count = insp.get_u64("qwen4exp.expert_count").unwrap_or(0) as usize;
+    let expert_used = insp.get_u64("qwen4exp.expert_used_count").unwrap_or(0) as usize;
+    if expert_count > 0 && (expert_used == 0 || expert_used > expert_count) {
+        return Err(refuse(format!(
+            "qwen4exp invalid expert geometry: expert_count {expert_count}, expert_used_count {expert_used}"
+        )));
+    }
+    let exp_ffn_for = |il: usize| -> Result<usize> {
+        if let Some(v) = insp.get("qwen4exp.expert_feed_forward_length") {
+            if let Some(arr) = v.as_array() {
+                if let Some(n) = arr.get(il).and_then(|x| x.as_u64()).filter(|&n| n > 0) {
+                    return Ok(n as usize);
+                }
+            } else if let Some(n) = v.as_u64().filter(|&n| n > 0) {
+                return Ok(n as usize);
+            }
+        }
+        let ff = insp
+            .get_u64("qwen4exp.feed_forward_length")
+            .ok_or_else(|| refuse("qwen4exp artifact lacks feed_forward_length".into()))?
+            as usize;
+        Ok(ff.checked_div(expert_used).unwrap_or(ff))
+    };
+    let shared_ffn = insp
+        .get_u64("qwen4exp.expert_shared_feed_forward_length")
+        .or_else(|| insp.get_u64("qwen4exp.feed_forward_length"))
+        .map(|v| v as usize)
+        .unwrap_or(0);
+    let norm_topk_prob = insp
+        .get("qwen4exp.expert_weights_norm")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    let find = |name: &str| -> Option<Tensor> {
+        insp.tensors
+            .iter()
+            .position(|t| t.name == name)
+            .map(|index| Tensor { index })
+    };
+    let index = |name: &str| -> Result<Tensor> {
+        find(name).ok_or_else(|| refuse(format!("qwen4exp artifact is missing tensor {name:?}")))
+    };
+    let embedding = index("token_embd.weight")?;
+    let vocab = insp.tensors[embedding.index]
+        .dims
+        .get(1)
+        .copied()
+        .ok_or_else(|| refuse("token_embd.weight is not 2-D".into()))? as usize;
+    let head = find("output.weight").unwrap_or(embedding);
+
+    let hc_head = HyperConnSpec {
+        norm: index("output_hc_norm.weight")?,
+        down: HyperConnDownSpec::Split {
+            down: index("output_hc_down.weight")?,
+            inject: None,
+        },
+        up: index("output_hc_up.weight")?,
+        hc_count,
+        low_rank: hc_low_rank,
+    };
+
+    // Optional PLE (Per-Layer N-Gram Embedding) module.
+    let ple = if let Some(ple_layers_val) = insp.get("qwen4exp.ple.layers") {
+        let arr = ple_layers_val
+            .as_array()
+            .ok_or_else(|| refuse("qwen4exp.ple.layers must be an array".into()))?;
+        if arr.is_empty() {
+            None
+        } else {
+            if arr.len() != 1 {
+                return Err(refuse(format!(
+                    "qwen4exp.ple.layers lists {} layers, only 1 PLE layer is supported",
+                    arr.len()
+                )));
+            }
+            let layer_idx = arr[0]
+                .as_u64()
+                .ok_or_else(|| refuse("qwen4exp.ple.layers[0] must be an integer".into()))?
+                as usize;
+            if layer_idx >= layers_n || !is_recr[layer_idx] {
+                return Err(refuse(format!(
+                    "qwen4exp PLE layer {layer_idx} must be a linear-attention layer in 0..{layers_n}"
+                )));
+            }
+            let ngram_size = num("ple.ngram_size")?;
+            let heads_per_ngram = num("ple.heads_per_ngram")?;
+            let conv_kernel = num("ple.conv_kernel")?;
+            let head_dim = num("embedding_length_per_layer_input")?;
+            let eos_token_id = num("ple.eos_token_id")? as u32;
+            if ngram_size < 2 || heads_per_ngram == 0 || conv_kernel == 0 || head_dim == 0 {
+                return Err(refuse("qwen4exp PLE parameters are invalid".into()));
+            }
+            let ple_n_heads = (ngram_size - 1) * heads_per_ngram;
+            let read_u64_arr = |key: &str, min_len: usize| -> Result<Vec<u64>> {
+                let raw = insp
+                    .get(&format!("qwen4exp.{key}"))
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| refuse(format!("qwen4exp lacks array qwen4exp.{key}")))?;
+                if raw.len() < min_len {
+                    return Err(refuse(format!(
+                        "qwen4exp.{key} has {} items, need at least {min_len}",
+                        raw.len()
+                    )));
+                }
+                raw.iter()
+                    .take(min_len)
+                    .map(|x| {
+                        x.as_u64()
+                            .ok_or_else(|| refuse(format!("qwen4exp.{key} entry is not an int")))
+                    })
+                    .collect()
+            };
+            let multipliers = read_u64_arr("ple.layer_multipliers", ngram_size)?;
+            let offsets_u64 = read_u64_arr("ple.head_offsets", ple_n_heads)?;
+            let vocabs_u64 = read_u64_arr("ple.head_vocab_sizes", ple_n_heads)?;
+            let head_offsets: Vec<u32> = offsets_u64.into_iter().map(|v| v as u32).collect();
+            let head_vocab_sizes: Vec<u32> = vocabs_u64.into_iter().map(|v| v as u32).collect();
+            let p = |s: &str| format!("blk.{layer_idx}.{s}.weight");
+            Some(PleSpec {
+                layer_idx,
+                table: index("per_layer_token_embd.weight")?,
+                table_scale: find("per_layer_token_embd.scale"),
+                key: index(&p("ple_key"))?,
+                value: index(&p("ple_value"))?,
+                norm_key: index(&p("ple_norm_key"))?,
+                norm_query: index(&p("ple_norm_query"))?,
+                norm_conv: index(&p("ple_norm_conv"))?,
+                conv1d: index(&p("ple_conv1d"))?,
+                ngram_size,
+                heads_per_ngram,
+                head_dim,
+                conv_kernel,
+                eos_token_id,
+                multipliers,
+                head_offsets,
+                head_vocab_sizes,
+            })
+        }
+    } else {
+        None
+    };
+
+    let build_hc = |l: usize, kind: &str| -> Result<HyperConnSpec> {
+        let p = |s: &str| format!("blk.{l}.hc_{kind}_{s}.weight");
+        let down = if let Some(merged) = find(&p("down_inject")) {
+            HyperConnDownSpec::Merged(merged)
+        } else {
+            HyperConnDownSpec::Split {
+                down: index(&p("down"))?,
+                inject: Some(index(&p("inject"))?),
+            }
+        };
+        Ok(HyperConnSpec {
+            norm: index(&p("norm"))?,
+            down,
+            up: index(&p("up"))?,
+            hc_count,
+            low_rank: hc_low_rank,
+        })
+    };
+
+    let mut layers = Vec::with_capacity(layers_n);
+    for (l, &recr) in is_recr.iter().enumerate() {
+        let p = |s: &str| format!("blk.{l}.{s}");
+        let mixer = if recr {
+            let (qkv, z, qkv_z) = if let Some(merged) = find(&p("attn_qkv_gate.weight")) {
+                (merged, merged, Some(merged))
+            } else {
+                (
+                    index(&p("attn_qkv.weight"))?,
+                    index(&p("attn_gate.weight"))?,
+                    None,
+                )
+            };
+            let (beta, alpha, beta_alpha) = if let Some(merged) = find(&p("ssm_beta_alpha.weight"))
+            {
+                (merged, merged, Some(merged))
+            } else {
+                (
+                    index(&p("ssm_beta.weight"))?,
+                    index(&p("ssm_alpha.weight"))?,
+                    None,
+                )
+            };
+            MixerSpec::GatedDeltaNet(GatedDeltaNetSpec {
+                qkv,
+                z,
+                qkv_z,
+                alpha,
+                beta,
+                beta_alpha,
+                out: index(&p("ssm_out.weight"))?,
+                ssm_a: index(&p("ssm_a"))?,
+                ssm_dt: index(&p("ssm_dt.bias"))?,
+                ssm_norm: index(&p("ssm_norm.weight"))?,
+                conv1d: index(&p("ssm_conv1d.weight"))?,
+                channels: conv_channels,
+                groups: ssm_groups,
+                state_size: ssm_state_size,
+                head_v,
+                dt_rank: ssm_dt_rank,
+                conv_kernel: ssm_conv_kernel,
+                output_gate_sigmoid: true,
+            })
+        } else {
+            let qsa = if compress_ratios[l] > 0 {
+                Some(QsaIndexerSpec {
+                    q_proj: index(&p("indexer.q_proj.weight"))?,
+                    k_proj: index(&p("indexer.k_proj.weight"))?,
+                    q_norm: index(&p("indexer.q_norm.weight"))?,
+                    k_norm: index(&p("indexer.k_norm.weight"))?,
+                    n_head: idx_n_head,
+                    head_dim: idx_head_dim,
+                    top_k: idx_top_k,
+                    compress_ratio: compress_ratios[l],
+                })
+            } else {
+                None
+            };
+            MixerSpec::Attention(AttentionSpec {
+                q: index(&p("attn_q.weight"))?,
+                k: index(&p("attn_k.weight"))?,
+                v: index(&p("attn_v.weight"))?,
+                o: index(&p("attn_output.weight"))?,
+                q_bias: None,
+                k_bias: None,
+                v_bias: None,
+                q_norm: Some(index(&p("attn_q_norm.weight"))?),
+                k_norm: Some(index(&p("attn_k_norm.weight"))?),
+                heads,
+                kv_heads,
+                head_dim: key_len,
+                rope_dims,
+                rope_base,
+                rope_interleaved: false,
+                rope_freqs: None,
+                output_gate: true,
+                window: None,
+                qsa,
+            })
+        };
+
+        let ffn = if let Some(router) = find(&p("ffn_gate_inp.weight")) {
+            let exp_ffn = exp_ffn_for(l)?;
+            let gate_up = if let Some(merged) = find(&p("ffn_gate_up_exps.weight")) {
+                MoeGateUpSpec::Merged(merged)
+            } else {
+                MoeGateUpSpec::Split {
+                    gate: index(&p("ffn_gate_exps.weight"))?,
+                    up: index(&p("ffn_up_exps.weight"))?,
+                }
+            };
+            let sh_w = if shared_ffn > 0 { shared_ffn } else { exp_ffn };
+            let shared = match (
+                find(&p("ffn_gate_shexp.weight")),
+                find(&p("ffn_up_shexp.weight")),
+                find(&p("ffn_down_shexp.weight")),
+            ) {
+                (Some(gate), Some(up), Some(down)) => Some(SharedExpertSpec {
+                    gate,
+                    up,
+                    down,
+                    width: sh_w,
+                    gate_inp: find(&p("ffn_gate_inp_shexp.weight")),
+                }),
+                _ => None,
+            };
+            FfnSpec::Moe {
+                router,
+                gate_up,
+                down_exps: index(&p("ffn_down_exps.weight"))?,
+                expert_count,
+                expert_used,
+                width: exp_ffn,
+                norm_topk_prob,
+                shared,
+            }
+        } else {
+            let dense_ffn = insp
+                .get_u64("qwen4exp.feed_forward_length")
+                .map(|v| v as usize)
+                .ok_or_else(|| refuse("qwen4exp dense layer lacks feed_forward_length".into()))?;
+            FfnSpec::SwiGlu {
+                gate: index(&p("ffn_gate.weight"))?,
+                up: index(&p("ffn_up.weight"))?,
+                down: index(&p("ffn_down.weight"))?,
+                width: dense_ffn,
+            }
+        };
+
+        layers.push(LayerSpec {
+            pre_norm: None,
+            hc_attn: Some(build_hc(l, "attn")?),
+            mixer,
+            mixer_out_norm: None,
+            post_norm: None,
+            hc_ffn: Some(build_hc(l, "ffn")?),
+            ffn,
+            ffn_out_norm: None,
+        });
+    }
+
+    Ok(ModelGraph {
+        architecture: "qwen4exp".to_string(),
+        hidden,
+        vocab,
+        eps,
+        embedding,
+        embedding_scale: None,
+        hc_count,
+        layers,
+        final_norm: None,
+        hc_head: Some(hc_head),
+        ple,
+        head,
+        mtp: None,
         eos_token_id: insp
             .get_u64("tokenizer.ggml.eos_token_id")
             .map(|v| v as u32),

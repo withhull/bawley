@@ -9,6 +9,73 @@ pub struct Tensor {
     pub index: usize,
 }
 
+/// Qwen Sparse Attention (QSA) block-pooled lightning indexer (`qwen4exp`):
+/// pools every `compress_ratio` raw indexer keys, scores full blocks with
+/// unweighted rectified multi-head dot products scaled by `1/sqrt(head_dim)`,
+/// and attends to the top `top_k / compress_ratio` blocks plus the incomplete tail.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QsaIndexerSpec {
+    pub q_proj: Tensor,
+    pub k_proj: Tensor,
+    pub q_norm: Tensor,
+    pub k_norm: Tensor,
+    pub n_head: usize,
+    pub head_dim: usize,
+    pub top_k: usize,
+    pub compress_ratio: usize,
+}
+
+/// Hyper-connection down/inject projection weights (`qwen4exp`): either
+/// merged `[hc * hidden, low_rank + hc]` or separate `down` and optional `inject`
+/// (`None` on the final head mixer `output_hc_*`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum HyperConnDownSpec {
+    Merged(Tensor),
+    Split {
+        down: Tensor,
+        inject: Option<Tensor>,
+    },
+}
+
+/// Hyper-connection stream mixer (`qwen4exp`): collapses `hc_count` parallel
+/// residual streams into one `hidden` vector via low-rank gated mixing, and
+/// optionally scatters the block output back across all streams via
+/// `2 * sigmoid(inject)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HyperConnSpec {
+    pub norm: Tensor,
+    pub down: HyperConnDownSpec,
+    pub up: Tensor,
+    pub hc_count: usize,
+    pub low_rank: usize,
+}
+
+/// Off-GPU Per-Layer N-Gram Embedding (PLE / Engram) module (`qwen4exp`):
+/// gathers `ple_n_heads` rows per token from `per_layer_token_embd.weight`
+/// via exact XOR-multiply n-gram hashing without uploading the table to VRAM,
+/// gates them against the wide residual stream, and applies a dilated causal
+/// depthwise 1-D convolution before adding to `res_hc`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PleSpec {
+    pub layer_idx: usize,
+    pub table: Tensor,
+    pub table_scale: Option<Tensor>,
+    pub key: Tensor,
+    pub value: Tensor,
+    pub norm_key: Tensor,
+    pub norm_query: Tensor,
+    pub norm_conv: Tensor,
+    pub conv1d: Tensor,
+    pub ngram_size: usize,
+    pub heads_per_ngram: usize,
+    pub head_dim: usize,
+    pub conv_kernel: usize,
+    pub eos_token_id: u32,
+    pub multipliers: Vec<u64>,
+    pub head_offsets: Vec<u32>,
+    pub head_vocab_sizes: Vec<u32>,
+}
+
 /// Grouped-query attention.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AttentionSpec {
@@ -44,15 +111,24 @@ pub struct AttentionSpec {
     /// positions up to and including its own; `None` is full causal
     /// attention.
     pub window: Option<usize>,
+    /// Optional Qwen Sparse Attention (QSA) block-pooled indexer (`qwen4exp`).
+    pub qsa: Option<QsaIndexerSpec>,
 }
 
-/// Gated DeltaNet linear attention (Qwen3.5 recurrent layers).
+/// Gated DeltaNet linear attention (Qwen3.5 / Qwen4 recurrent layers).
 #[derive(Debug, Clone, PartialEq)]
 pub struct GatedDeltaNetSpec {
     pub qkv: Tensor,
     pub z: Tensor,
+    /// Optional merged `[hidden, qkv_dim + z_dim]` weight (`attn_qkv_gate.weight`
+    /// in `qwen4exp`); when `Some`, replaces separate `qkv` and `z`.
+    pub qkv_z: Option<Tensor>,
     pub alpha: Tensor,
     pub beta: Tensor,
+    /// Optional merged `[hidden, 2 * dt_rank]` weight (`ssm_beta_alpha.weight`
+    /// in `qwen4exp`, beta rows first then alpha rows); when `Some`, replaces
+    /// separate `beta` and `alpha`.
+    pub beta_alpha: Option<Tensor>,
     pub out: Tensor,
     pub ssm_a: Tensor,
     pub ssm_dt: Tensor,
@@ -69,6 +145,9 @@ pub struct GatedDeltaNetSpec {
     /// Value heads (time-step rank).
     pub dt_rank: usize,
     pub conv_kernel: usize,
+    /// Output gate activation: `false` = SiLU (`qwen35`/`qwen35moe`),
+    /// `true` = Sigmoid (`qwen4exp`, `build_norm_gated`).
+    pub output_gate_sigmoid: bool,
 }
 
 /// The token mixer of a layer.
@@ -172,14 +251,17 @@ impl FfnSpec {
 
 /// One layer: `x += out_norm(mixer(norm(x))); x += out_norm(ffn(norm(x)))`,
 /// where each output norm is present only when the artifact has it (Gemma's
-/// post-attention and post-FFN norms).
+/// post-attention and post-FFN norms). For hyper-connection graphs (`qwen4exp`),
+/// `hc_attn` and `hc_ffn` replace `pre_norm`/`post_norm` and plain residual adds.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LayerSpec {
-    pub pre_norm: Tensor,
+    pub pre_norm: Option<Tensor>,
+    pub hc_attn: Option<HyperConnSpec>,
     pub mixer: MixerSpec,
     /// RMS norm on the mixer output before its residual add.
     pub mixer_out_norm: Option<Tensor>,
-    pub post_norm: Tensor,
+    pub post_norm: Option<Tensor>,
+    pub hc_ffn: Option<HyperConnSpec>,
     pub ffn: FfnSpec,
     /// RMS norm on the FFN output before its residual add.
     pub ffn_out_norm: Option<Tensor>,
@@ -216,8 +298,16 @@ pub struct ModelGraph {
     /// Multiplier on embedding rows before the first layer (Gemma:
     /// `sqrt(hidden)`); `None` is 1.
     pub embedding_scale: Option<f32>,
+    /// Number of parallel residual streams (`1` for standard models, `>= 2`
+    /// for hyper-connection models like `qwen4exp`).
+    pub hc_count: usize,
     pub layers: Vec<LayerSpec>,
-    pub final_norm: Tensor,
+    /// Final RMSNorm before `head` (`None` when `hc_head` replaces it).
+    pub final_norm: Option<Tensor>,
+    /// Final hyper-connection mixer before `head` (`qwen4exp` has no `output_norm`).
+    pub hc_head: Option<HyperConnSpec>,
+    /// Optional off-GPU Per-Layer N-Gram Embedding table (`qwen4exp`).
+    pub ple: Option<PleSpec>,
     /// Output projection; the embedding itself when the artifact ties them.
     pub head: Tensor,
     /// Draft head for speculative decoding, when the artifact carries one.

@@ -33,6 +33,7 @@ use crate::tensor;
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TensorMeta {
     pub(crate) offset: u64,
+    pub(crate) shard_index: usize,
     pub(crate) type_id: u32,
     pub(crate) in_dim: u64,
     pub(crate) out_dim: u64,
@@ -48,7 +49,12 @@ pub(crate) fn build_tensor_meta(
 ) -> Result<Vec<TensorMeta>> {
     let mut meta = Vec::with_capacity(insp.tensors.len());
     for t in &insp.tensors {
-        meta.push(TensorMeta::from_tensor(t, insp.data_start, insp.file_len)?);
+        let (data_start, file_len) = insp
+            .shard_extents
+            .get(t.shard_index)
+            .copied()
+            .unwrap_or((insp.data_start, insp.file_len));
+        meta.push(TensorMeta::from_tensor(t, data_start, file_len)?);
     }
     Ok(meta)
 }
@@ -105,6 +111,7 @@ impl TensorMeta {
             })?;
         Ok(Self {
             offset,
+            shard_index: t.shard_index,
             type_id: t.type_id,
             in_dim,
             out_dim,

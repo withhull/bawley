@@ -50,6 +50,63 @@ kernel void ch_add_bias_f32(device float *y [[buffer(0)]],
     y[gid] += bias[gid % cols];
 }
 
+/* x[i] = x[i] / (1 + exp(-x[i])) in place. */
+kernel void ch_silu_f32(device float *x [[buffer(0)]],
+                        constant uint &n [[buffer(1)]],
+                        uint gid [[thread_position_in_grid]]) {
+    if (gid >= n) {
+        return;
+    }
+    float v = x[gid];
+    x[gid] = v / (1.0f + exp(-v));
+}
+
+/* Hyper-connection pre-mix gated stream collapse (Qwen4 / qwen4exp):
+ * mixed[t * hidden + d] = (1/hc) * sum_{c=0..hc-1}
+ *   xn[(t * hc + c) * hidden + d] * sigmoid(gate[(t * hc + c) * hidden + d]). */
+kernel void ch_hc_pre_gated_f32(device const float *xn [[buffer(0)]],
+                                device const float *gate [[buffer(1)]],
+                                device float *mixed [[buffer(2)]],
+                                constant uint &tokens [[buffer(3)]],
+                                constant uint &hc [[buffer(4)]],
+                                constant uint &hidden [[buffer(5)]],
+                                uint gid [[thread_position_in_grid]]) {
+    const uint total = tokens * hidden;
+    if (gid >= total) {
+        return;
+    }
+    const uint t = gid / hidden;
+    const uint d = gid % hidden;
+    const size_t base = (size_t)t * (size_t)hc * (size_t)hidden + (size_t)d;
+    float sum = 0.0f;
+    for (uint c = 0; c < hc; ++c) {
+        const size_t idx = base + (size_t)c * (size_t)hidden;
+        const float g = gate[idx];
+        sum += xn[idx] / (1.0f + exp(-g));
+    }
+    mixed[gid] = sum / (float)hc;
+}
+
+/* Hyper-connection post-combine scatter add (Qwen4 / qwen4exp):
+ * res_hc[(t * hc + c) * hidden + d] += (2 * sigmoid(inject[t * hc + c])) * block_out[t * hidden + d]. */
+kernel void ch_hc_post_combine_f32(device float *res_hc [[buffer(0)]],
+                                   device const float *block_out [[buffer(1)]],
+                                   device const float *inject [[buffer(2)]],
+                                   constant uint &tokens [[buffer(3)]],
+                                   constant uint &hc [[buffer(4)]],
+                                   constant uint &hidden [[buffer(5)]],
+                                   uint gid [[thread_position_in_grid]]) {
+    const uint total = tokens * hc * hidden;
+    if (gid >= total) {
+        return;
+    }
+    const uint d = gid % hidden;
+    const uint tc = gid / hidden;
+    const uint t = tc / hc;
+    const float w = 2.0f / (1.0f + exp(-inject[tc]));
+    res_hc[gid] += w * block_out[(size_t)t * (size_t)hidden + (size_t)d];
+}
+
 /* y[i] = (float) x[i]; x holds IEEE binary16. */
 kernel void ch_cast_f16_f32(device const half *x [[buffer(0)]],
                             device float *y [[buffer(1)]],
@@ -373,6 +430,33 @@ kernel void ch_rmsnorm_f32(device const float *x [[buffer(0)]],
     const float rms = 1.0f / sqrt(sumsq / (float)cols + eps);
     for (uint i = tid; i < cols; i += 128u) {
         yrow[i] = xrow[i] * rms * weight[i];
+    }
+}
+
+/* Grouped RMSNorm for hyper-connection streams [hidden, hc, tokens] with
+ * per-stream weight [hidden, hc]: row = t * hc + c uses weight[c * cols + i]. */
+kernel void ch_grouped_rmsnorm_f32(device const float *x [[buffer(0)]],
+                                   device const float *weight [[buffer(1)]],
+                                   device float *y [[buffer(2)]],
+                                   constant uint &hc [[buffer(3)]],
+                                   constant uint &cols [[buffer(4)]],
+                                   constant float &eps [[buffer(5)]],
+                                   uint row [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_position_in_threadgroup]],
+                                   uint lane [[thread_index_in_simdgroup]],
+                                   uint simd_group [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float scratch[4];
+    const device float *xrow = x + (size_t)row * (size_t)cols;
+    const device float *wrow = weight + (size_t)(row % hc) * (size_t)cols;
+    device float *yrow = y + (size_t)row * (size_t)cols;
+    float acc = 0.0f;
+    for (uint i = tid; i < cols; i += 128u) {
+        acc += xrow[i] * xrow[i];
+    }
+    const float sumsq = ch_reduce_sum_128(acc, scratch, lane, simd_group);
+    const float rms = 1.0f / sqrt(sumsq / (float)cols + eps);
+    for (uint i = tid; i < cols; i += 128u) {
+        yrow[i] = xrow[i] * rms * wrow[i];
     }
 }
 

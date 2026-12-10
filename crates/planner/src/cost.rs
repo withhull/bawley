@@ -367,6 +367,7 @@ mod tests {
                 non_expert: 500_000_000,
                 resident_core: 300_000_000,
                 streamed_tiles: 200_000_000,
+                host_streamed: 0,
             },
             active_weight_bytes_per_token: 400_000_000,
             streamed_expert_bytes_per_token: 160_000_000,

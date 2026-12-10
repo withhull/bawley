@@ -72,18 +72,22 @@ By default, `chine serve` binds loopback (`127.0.0.1:8378`), creates `<data-dir>
 | Architecture (`arch_id`) | Examples | Execution | Native Tokenizer | Verification |
 | --- | --- | --- | --- | --- |
 | `qwen3` | Qwen3 0.6B, 1.7B | Resident + `StreamedDense` | Byte-level BPE (`qwen2`) | `verify --reference` PASS (`0.6B`, `1.7B`) |
-| `qwen35` | Qwen3.5 0.8B, 2B (hybrid GDN + Attention) | Resident + `StreamedDense` | Byte-level BPE (`qwen35`) | `verify --reference` PASS (`0.8B`, `2B`) |
+| `qwen35` | Qwen3.5 0.8B/2B/4B/9B/27B, Qwen3.6 27B (hybrid GDN + Attention) | Resident + `StreamedDense` | Byte-level BPE (`qwen35`) | `verify --reference` PASS (`0.8B`, `2B`) |
+| `qwen35moe` | Qwen3.5 / Qwen3.6 MoE (35B-A3B, 122B-A10B, 397B-A17B) | Resident + `StreamedMoe` | Byte-level BPE (`qwen35`) | Synthetic fixture + Metal `Resident`/`StreamedMoe` (`< 1e-5`, `F16`/`Q8_0` KV); real 35B+ pin pending |
+| `qwen4exp` | Qwen3.8 / Qwen4 (Hyper-Connections, grouped GDN sigmoid gate, QSA sparse attention, off-GPU `F8_E4M3` PLE, MoE) | Resident + `StreamedMoe` | Byte-level BPE (`qwen35`) | Independent CPU scalar oracle vs Metal (`8.345e-7` max \|Δ\| over 10 tokens) + `StreamedMoe` (`< 1e-5`); real 35B+ pin pending |
 | `gemma3` | Gemma 3 1B text (sliding-window + global) | Resident + `StreamedDense` | SentencePiece BPE (`llama`) | Metal gate PASS (`1B` Q8_0, Q4_0) |
 | `llama` | Llama 3.2 1B/3B, Mistral, DeepSeek-Llama | Resident + `StreamedDense` | Byte-level BPE (`llama-bpe`/`llama3`) | `verify --reference` PASS (`Llama-3.2-1B-Instruct-Q4_K_M`, top-1 100%, max \|Δ\| 0.622 ≤ 1.5); ABBA decode **1.07×** paired (`88.5` vs `88.0` tok/s), TTFT `1.10×` |
 | `qwen2` | Qwen2 / Qwen2.5 / Qwen2.5-Coder / DeepSeek-R1-Distill-Qwen | Resident + `StreamedDense` | Byte-level BPE (`qwen2`) | Synthetic fixture + CPU scalar oracle (incl. QKV biases) verified (`< 1e-4`) |
-| `qwen3moe` | Qwen3-MoE (sparse top-K + optional shared expert) | Resident + `StreamedDense` | Byte-level BPE (`qwen2`) | Synthetic fixture + CPU scalar MoE oracle (`< 1e-4`); real 30B+ pin pending |
+| `qwen3moe` | Qwen3-MoE (sparse top-K + optional shared expert) | Resident + `StreamedMoe` + `StreamedDense` | Byte-level BPE (`qwen2`) | Synthetic fixture + CPU scalar MoE oracle (`< 1e-4`) + `StreamedMoe` (`< 1e-5`); real 30B+ pin pending |
 
 Built-in verified chat templates: `qwen3-chatml` (tools), `qwen35-chatml` (tools), `llama32-instruct` (tools), and `gemma3-turns`. Unrecognized chat templates are refused explicitly.
 
 ### Quantization Formats
 
 - **Metal**: `F32`, `F16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q4_K`, `Q5_K`, `Q6_K`.
-- **CPU (scalar oracle + aarch64 NEON)**: `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q4_K`, `Q5_K`, `Q6_K`.
+- **Host-streamed off-GPU tables**: `F8_E4M3` (plus all supported dequant types, e.g. `qwen4exp` `per_layer_token_embd.weight` with optional F32 scale — zero GPU VRAM).
+- **CPU (scalar oracle + aarch64 NEON)**: `F32`, `F16`, `BF16`, `F8_E4M3`, `Q8_0`, `Q4_0`, `Q4_1`, `Q4_K`, `Q5_K`, `Q6_K`.
+- **Container**: single-file and multi-shard split GGUF (`-00001-of-0000N.gguf`).
 - **Refused (typed error)**: `Q2_K`, `Q3_K`, `Q8_K`, and `IQ*`.
 
 ### Runtime Features
@@ -93,7 +97,7 @@ Built-in verified chat templates: `qwen3-chatml` (tools), `qwen35-chatml` (tools
 - **Prefix caching**: Live multi-turn continuation (all 5 families), partial-prefix LCP reuse (dense/windowed families), bounded host-RAM multi-conversation LRU snapshot cache (128 MiB / 8 slots, governor-evictable under memory pressure), and chunk-boundary GDN restore (`qwen35`).
 - **Concurrent decode batching (`--decode-slots 1..=8`)**: Priced into admission upfront, 4×4 register-tiled small-batch `mul_mv`, per-member cancel, and mid-batch crash recovery.
 - **Greedy speculative decoding**: Universal n-gram prompt lookup (`--speculative-lookup`) and artifact-native MTP head (`--speculative`), both 100% token-identical to plain greedy decoding.
-- **GPU partial residency (`StreamedDense`)**: Holds leading layers resident and streams tail layers through a single bounded GPU pool behind completion fences (`ledger == plan` exact).
+- **GPU partial residency (`StreamedDense`) & MoE expert streaming (`StreamedMoe`)**: `StreamedDense` holds leading layers resident and streams tail layers through a bounded GPU pool behind completion fences; `StreamedMoe` keeps all non-expert weights GPU-resident and streams routed MoE experts on demand through a bounded GPU LRU `ExpertCachePool` behind completion fences (`ledger == plan` exact, zero dropped experts).
 - **Embeddings**: Final-norm last-token pooling on Metal (0 extra GPU bytes, preserves host-RAM prefix LRU) and CPU oracle over protocol v11. Synthetic engines refuse with `UNAVAILABLE`.
 - **Governor**: Driven by real macOS memory-pressure and thermal signals; supports `--keep-alive` (`5m`, `0`, `forever`), per-request `keep_alive`/`ttl`, and `--max-loaded-models`.
 
@@ -119,13 +123,12 @@ Built-in verified chat templates: `qwen3-chatml` (tools), `qwen35-chatml` (tools
 
 ### Not Built Yet
 
-- Expert-level streaming for oversized MoE models (`StreamedMoe`)
 - Speculative rejection sampling at `temperature > 0`
 - Dedicated bidirectional encoder adapters (e.g. `bert` / `nomic-bert`)
 - Vision / multimodal inputs
 - `Q2_K`, `Q3_K`, `Q8_K`, and `IQ*` quantizations
 - Apple Developer ID signing and notarization
-- Physical qualification on 16 GB–128 GB+ Macs
+- Physical qualification on 16 GB–128 GB+ Macs (incl. real 35B-A3B+ Qwen3.5/3.6/3.8/4 MoE checkpoints)
 
 ---
 
@@ -171,6 +174,6 @@ InferenceBackend (crates/backend, ADR-005)
 | `scripts/test.sh` | CI gate: `cargo fmt --check`, `clippy -D warnings`, and all 588 workspace/Metal/isolated-worker tests |
 | `scripts/demo.sh` | End-to-end smoke run on a generated fixture |
 | `scripts/verify-harnesses.sh <model.gguf> [budget]` | Live Metal verification of all CLI commands and OpenAI/Anthropic/Ollama HTTP routes |
-| `scripts/fetch-llama.sh` | Builds pinned `llama.cpp` `b11695` + reference shim into `.deps/` (gitignored) |
+| `scripts/fetch-llama.sh` | Builds pinned `llama.cpp` `b13122` + reference shim into `.deps/` (gitignored) |
 | `scripts/bench-baseline.sh <model.gguf>` | Paired ABBA benchmark comparing ChineCore Metal vs. pinned `llama.cpp` Metal |
 | `scripts/package-macos.sh` | Builds standalone Apple Silicon macOS release tarball + SHA-256 (`otool -L` system-only check) |

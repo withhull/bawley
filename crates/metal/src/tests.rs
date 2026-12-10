@@ -5233,3 +5233,109 @@ fn gemv_off_and_axpy_off_match_direct_slices_across_quant_types() {
         }
     }
 }
+
+#[test]
+fn qwen4_hyper_connection_kernels_match_cpu_reference() {
+    let Some(ctx) = metal_context() else {
+        return;
+    };
+    let (tokens, hc, hidden, eps) = (3usize, 4usize, 96usize, 1e-6f32);
+    let total = tokens * hc * hidden;
+    let x: Vec<f32> = (0..total)
+        .map(|i| ((i as f32) * 0.13).sin() * 1.5)
+        .collect();
+    let w: Vec<f32> = (0..hc * hidden)
+        .map(|i| 0.8 + ((i as f32) * 0.07).cos() * 0.3)
+        .collect();
+    let gate: Vec<f32> = (0..total)
+        .map(|i| ((i as f32) * 0.19).cos() * 2.0)
+        .collect();
+    let block_out: Vec<f32> = (0..tokens * hidden)
+        .map(|i| ((i as f32) * 0.23).sin() * 0.7)
+        .collect();
+    let inject: Vec<f32> = (0..tokens * hc)
+        .map(|i| ((i as f32) * 0.31).sin() * 1.2)
+        .collect();
+
+    let xb = ctx.buffer(total * 4, true).unwrap();
+    let wb = ctx.buffer(hc * hidden * 4, true).unwrap();
+    let xnb = ctx.buffer(total * 4, true).unwrap();
+    let gb = ctx.buffer(total * 4, true).unwrap();
+    let mb = ctx.buffer(tokens * hidden * 4, true).unwrap();
+    let bob = ctx.buffer(tokens * hidden * 4, true).unwrap();
+    let injb = ctx.buffer(tokens * hc * 4, true).unwrap();
+    let silub = ctx.buffer(total * 4, true).unwrap();
+    xb.upload(0, &f32_bytes(&x)).unwrap();
+    wb.upload(0, &f32_bytes(&w)).unwrap();
+    gb.upload(0, &f32_bytes(&gate)).unwrap();
+    bob.upload(0, &f32_bytes(&block_out)).unwrap();
+    injb.upload(0, &f32_bytes(&inject)).unwrap();
+    silub.upload(0, &f32_bytes(&x)).unwrap();
+
+    ctx.grouped_rmsnorm_f32(&xb, &wb, &xnb, tokens as u32, hc as u32, hidden as u32, eps)
+        .unwrap();
+    ctx.hc_pre_gated_f32(&xnb, &gb, &mb, tokens as u32, hc as u32, hidden as u32)
+        .unwrap();
+    ctx.hc_post_combine_f32(&xb, &bob, &injb, tokens as u32, hc as u32, hidden as u32)
+        .unwrap();
+    ctx.silu_f32(&silub, total as u32).unwrap();
+    ctx.fence().unwrap();
+
+    let read_vec = |buf: &MetalBuffer, n: usize| -> Vec<f32> {
+        let mut raw = vec![0u8; n * 4];
+        buf.download(0, &mut raw).unwrap();
+        raw.chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect()
+    };
+    let xn_gpu = read_vec(&xnb, total);
+    let m_gpu = read_vec(&mb, tokens * hidden);
+    let res_gpu = read_vec(&xb, total);
+    let silu_gpu = read_vec(&silub, total);
+
+    // Independent CPU reference
+    let mut xn_cpu = vec![0.0f32; total];
+    for t in 0..tokens {
+        for c in 0..hc {
+            let off = (t * hc + c) * hidden;
+            let sumsq: f32 = x[off..off + hidden].iter().map(|v| v * v).sum();
+            let rms = 1.0 / (sumsq / hidden as f32 + eps).sqrt();
+            for d in 0..hidden {
+                xn_cpu[off + d] = x[off + d] * rms * w[c * hidden + d];
+            }
+        }
+    }
+    let mut m_cpu = vec![0.0f32; tokens * hidden];
+    for t in 0..tokens {
+        for d in 0..hidden {
+            let mut s = 0.0f32;
+            for c in 0..hc {
+                let idx = (t * hc + c) * hidden + d;
+                s += xn_cpu[idx] / (1.0 + (-gate[idx]).exp());
+            }
+            m_cpu[t * hidden + d] = s / hc as f32;
+        }
+    }
+    let mut res_cpu = x.clone();
+    for t in 0..tokens {
+        for c in 0..hc {
+            let scale = 2.0 / (1.0 + (-inject[t * hc + c]).exp());
+            for d in 0..hidden {
+                res_cpu[(t * hc + c) * hidden + d] += scale * block_out[t * hidden + d];
+            }
+        }
+    }
+    for (a, b) in xn_gpu.iter().zip(&xn_cpu) {
+        assert!((a - b).abs() < 1e-5, "grouped_rmsnorm: {a} vs {b}");
+    }
+    for (a, b) in m_gpu.iter().zip(&m_cpu) {
+        assert!((a - b).abs() < 1e-5, "hc_pre_gated: {a} vs {b}");
+    }
+    for (a, b) in res_gpu.iter().zip(&res_cpu) {
+        assert!((a - b).abs() < 1e-5, "hc_post_combine: {a} vs {b}");
+    }
+    for (&g, &v) in silu_gpu.iter().zip(&x) {
+        let c = v / (1.0 + (-v).exp());
+        assert!((g - c).abs() < 1e-5, "silu: {g} vs {c}");
+    }
+}

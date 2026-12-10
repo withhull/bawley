@@ -538,12 +538,13 @@ pub struct AdapterRegistry {
 impl AdapterRegistry {
     /// Adapters embedded from the repository `adapters/` directory.
     pub fn builtin() -> Result<Self> {
-        let sources: [&str; 8] = [
+        let sources: [&str; 9] = [
             include_str!("../../../adapters/qwen2.json"),
             include_str!("../../../adapters/qwen3.json"),
             include_str!("../../../adapters/qwen3moe.json"),
             include_str!("../../../adapters/qwen3.5-hybrid.json"),
             include_str!("../../../adapters/qwen35moe.json"),
+            include_str!("../../../adapters/qwen4exp.json"),
             include_str!("../../../adapters/bonsai2-hybrid.json"),
             include_str!("../../../adapters/gemma3.json"),
             include_str!("../../../adapters/llama.json"),
@@ -649,7 +650,7 @@ mod tests {
     #[test]
     fn builtin_adapters_load_and_validate() {
         let r = registry();
-        assert_eq!(r.all().len(), 8);
+        assert_eq!(r.all().len(), 9);
         for a in r.all() {
             assert_eq!(a.schema_version, ADAPTER_SCHEMA_VERSION);
             assert!(!a.required_kernels.is_empty(), "{} has no kernels", a.id);
@@ -664,6 +665,7 @@ mod tests {
         assert!(r.find("qwen3").is_some());
         assert!(r.find("QWEN3MOE").is_some());
         assert!(r.find("qwen35moe").is_some());
+        assert!(r.find("qwen4exp").is_some());
         assert!(r.find("qwen35").is_some());
         assert!(r.find("nope").is_none());
     }

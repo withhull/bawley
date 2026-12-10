@@ -119,6 +119,26 @@ int ch_metal_f32_axpy(ch_metal_ctx *ctx, ch_metal_buffer *a, ch_metal_buffer *y,
 int ch_metal_f32_add_bias(ch_metal_ctx *ctx, ch_metal_buffer *y, ch_metal_buffer *bias,
                           uint32_t rows, uint32_t cols, char *err, size_t err_cap);
 
+/* In-place x[i] = silu(x[i]) for 0 <= i < n. */
+int ch_metal_silu_f32(ch_metal_ctx *ctx, ch_metal_buffer *x, uint32_t n, char *err,
+                      size_t err_cap);
+
+/* Per-stream grouped RMSNorm over [cols, hc, tokens] with weight [cols, hc]. */
+int ch_metal_grouped_rmsnorm_f32(ch_metal_ctx *ctx, ch_metal_buffer *x, ch_metal_buffer *weight,
+                                 ch_metal_buffer *y, uint32_t tokens, uint32_t hc, uint32_t cols,
+                                 float eps, char *err, size_t err_cap);
+
+/* Hyper-connection pre-mix gated collapse: mixed[t, d] = (1/hc) sum_c xn[t, c, d] * sigmoid(gate[t, c, d]). */
+int ch_metal_hc_pre_gated_f32(ch_metal_ctx *ctx, ch_metal_buffer *xn, ch_metal_buffer *gate,
+                              ch_metal_buffer *mixed, uint32_t tokens, uint32_t hc,
+                              uint32_t hidden, char *err, size_t err_cap);
+
+/* Hyper-connection post-combine: res_hc[t, c, d] += (2 * sigmoid(inject[t, c])) * block_out[t, d]. */
+int ch_metal_hc_post_combine_f32(ch_metal_ctx *ctx, ch_metal_buffer *res_hc,
+                                 ch_metal_buffer *block_out, ch_metal_buffer *inject,
+                                 uint32_t tokens, uint32_t hc, uint32_t hidden, char *err,
+                                 size_t err_cap);
+
 /* y[i] = (float) x[i], i < n, where x holds IEEE binary16 values. */
 int ch_metal_cast_f16_f32(ch_metal_ctx *ctx, ch_metal_buffer *x, ch_metal_buffer *y,
                           uint32_t n, char *err, size_t err_cap);
