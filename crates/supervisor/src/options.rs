@@ -61,6 +61,13 @@ pub struct ExecutionOptions {
     /// together with speculation or prefix reuse in this build.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decode_slots: Option<u32>,
+    /// External small draft GGUF model path for speculative decoding
+    /// (`--draft-model`), Metal-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_model: Option<String>,
+    /// Optional GGUF multimodal vision projector (`--mmproj`) path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mmproj: Option<String>,
 }
 
 impl ExecutionOptions {
@@ -87,6 +94,14 @@ impl ExecutionOptions {
                         "--speculative (MTP head) and --speculative-lookup (n-gram) cannot both be enabled",
                     ));
                 }
+                if self.draft_model.is_some()
+                    && (self.speculative == Some(true) || self.speculative_lookup == Some(true))
+                {
+                    return Err(BawleyError::new(
+                        ErrorCode::InvalidRequest,
+                        "--draft-model cannot be combined with --speculative or --speculative-lookup",
+                    ));
+                }
                 if let Some(slots) = self.decode_slots {
                     if !(1..=8).contains(&slots) {
                         return Err(BawleyError::new(
@@ -95,10 +110,13 @@ impl ExecutionOptions {
                         ));
                     }
                     if slots > 1 {
-                        if self.speculative == Some(true) || self.speculative_lookup == Some(true) {
+                        if self.speculative == Some(true)
+                            || self.speculative_lookup == Some(true)
+                            || self.draft_model.is_some()
+                        {
                             return Err(BawleyError::new(
                                 ErrorCode::InvalidRequest,
-                                "--decode-slots > 1 cannot be combined with --speculative or --speculative-lookup",
+                                "--decode-slots > 1 cannot be combined with --speculative, --speculative-lookup, or --draft-model",
                             ));
                         }
                         if self.prefix_cache == Some(true) {
@@ -217,6 +235,12 @@ impl ExecutionOptions {
                 }
                 if let Some(v) = self.decode_slots {
                     obj.insert("decode_slots".into(), Value::from(v));
+                }
+                if let Some(v) = &self.draft_model {
+                    obj.insert("draft_model".into(), Value::from(v.clone()));
+                }
+                if let Some(v) = &self.mmproj {
+                    obj.insert("mmproj".into(), Value::from(v.clone()));
                 }
             }
             EngineKind::LlamaCpp => {

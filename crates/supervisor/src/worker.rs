@@ -223,6 +223,7 @@ impl IsolatedWorker {
             sampling: spec.sampling,
             ignore_eos: spec.ignore_eos,
             response_format: spec.response_format,
+            images: spec.images,
         }
         .write_to(&mut self.stream)?;
 
@@ -1022,6 +1023,7 @@ mod tests {
                     sampling: bawley_backend::SamplingPolicy::default(),
                     ignore_eos: false,
                     response_format: None,
+                    images: Vec::new(),
                 },
                 &cancel,
                 &pause,
@@ -1065,6 +1067,7 @@ mod tests {
                     sampling: bawley_backend::SamplingPolicy::default(),
                     ignore_eos: false,
                     response_format: None,
+                    images: Vec::new(),
                 },
                 &cancel,
                 &pause,
@@ -1134,6 +1137,7 @@ mod tests {
                     sampling: bawley_backend::SamplingPolicy::default(),
                     ignore_eos: false,
                     response_format: None,
+                    images: Vec::new(),
                 },
                 &cancel,
                 &pause,
@@ -1221,6 +1225,7 @@ mod tests {
                         sampling: bawley_backend::SamplingPolicy::default(),
                         ignore_eos: false,
                         response_format: None,
+                        images: Vec::new(),
                     },
                     &cancel,
                     &pause,

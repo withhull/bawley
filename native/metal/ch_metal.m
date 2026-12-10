@@ -7,6 +7,8 @@
  */
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <ImageIO/ImageIO.h>
+#import <CoreGraphics/CoreGraphics.h>
 
 #include <os/lock.h>
 #include <stdatomic.h>
@@ -186,6 +188,26 @@ struct ch_metal_ctx {
     id<MTLComputePipelineState> pso_mxfp4gemm;
     id<MTLComputePipelineState> pso_mxfp4row;
     id<MTLComputePipelineState> pso_mxfp4row_indirect;
+    id<MTLComputePipelineState> pso_q2kgemv;
+    id<MTLComputePipelineState> pso_q2kgemm;
+    id<MTLComputePipelineState> pso_q2krow;
+    id<MTLComputePipelineState> pso_q2krow_indirect;
+    id<MTLComputePipelineState> pso_q3kgemv;
+    id<MTLComputePipelineState> pso_q3kgemm;
+    id<MTLComputePipelineState> pso_q3krow;
+    id<MTLComputePipelineState> pso_q3krow_indirect;
+    id<MTLComputePipelineState> pso_q8kgemv;
+    id<MTLComputePipelineState> pso_q8kgemm;
+    id<MTLComputePipelineState> pso_q8krow;
+    id<MTLComputePipelineState> pso_q8krow_indirect;
+    id<MTLComputePipelineState> pso_iq4nlgemv;
+    id<MTLComputePipelineState> pso_iq4nlgemm;
+    id<MTLComputePipelineState> pso_iq4nlrow;
+    id<MTLComputePipelineState> pso_iq4nlrow_indirect;
+    id<MTLComputePipelineState> pso_iq4xsgemv;
+    id<MTLComputePipelineState> pso_iq4xsgemm;
+    id<MTLComputePipelineState> pso_iq4xsrow;
+    id<MTLComputePipelineState> pso_iq4xsrow_indirect;
     id<MTLComputePipelineState> pso_q35_conv;
     id<MTLComputePipelineState> pso_q35_conv_shift;
     id<MTLComputePipelineState> pso_q35_l2norm;
@@ -701,6 +723,26 @@ ch_metal_ctx *ch_metal_create(const char *msl_source, char *err, size_t err_cap)
         ctx->pso_mxfp4gemm = ch_pipeline(ctx, @"ch_mxfp4_gemm", &error);
         ctx->pso_mxfp4row = ch_pipeline(ctx, @"ch_mxfp4_row_f32", &error);
         ctx->pso_mxfp4row_indirect = ch_pipeline(ctx, @"ch_mxfp4_row_indirect_f32", &error);
+        ctx->pso_q2kgemv = ch_pipeline(ctx, @"ch_q2_k_gemv", &error);
+        ctx->pso_q2kgemm = ch_pipeline(ctx, @"ch_q2_k_gemm", &error);
+        ctx->pso_q2krow = ch_pipeline(ctx, @"ch_q2_k_row_f32", &error);
+        ctx->pso_q2krow_indirect = ch_pipeline(ctx, @"ch_q2_k_row_indirect_f32", &error);
+        ctx->pso_q3kgemv = ch_pipeline(ctx, @"ch_q3_k_gemv", &error);
+        ctx->pso_q3kgemm = ch_pipeline(ctx, @"ch_q3_k_gemm", &error);
+        ctx->pso_q3krow = ch_pipeline(ctx, @"ch_q3_k_row_f32", &error);
+        ctx->pso_q3krow_indirect = ch_pipeline(ctx, @"ch_q3_k_row_indirect_f32", &error);
+        ctx->pso_q8kgemv = ch_pipeline(ctx, @"ch_q8_k_gemv", &error);
+        ctx->pso_q8kgemm = ch_pipeline(ctx, @"ch_q8_k_gemm", &error);
+        ctx->pso_q8krow = ch_pipeline(ctx, @"ch_q8_k_row_f32", &error);
+        ctx->pso_q8krow_indirect = ch_pipeline(ctx, @"ch_q8_k_row_indirect_f32", &error);
+        ctx->pso_iq4nlgemv = ch_pipeline(ctx, @"ch_iq4_nl_gemv", &error);
+        ctx->pso_iq4nlgemm = ch_pipeline(ctx, @"ch_iq4_nl_gemm", &error);
+        ctx->pso_iq4nlrow = ch_pipeline(ctx, @"ch_iq4_nl_row_f32", &error);
+        ctx->pso_iq4nlrow_indirect = ch_pipeline(ctx, @"ch_iq4_nl_row_indirect_f32", &error);
+        ctx->pso_iq4xsgemv = ch_pipeline(ctx, @"ch_iq4_xs_gemv", &error);
+        ctx->pso_iq4xsgemm = ch_pipeline(ctx, @"ch_iq4_xs_gemm", &error);
+        ctx->pso_iq4xsrow = ch_pipeline(ctx, @"ch_iq4_xs_row_f32", &error);
+        ctx->pso_iq4xsrow_indirect = ch_pipeline(ctx, @"ch_iq4_xs_row_indirect_f32", &error);
         ctx->pso_q35_conv = ch_pipeline(ctx, @"ch_qwen35_conv_step", &error);
         ctx->pso_q35_conv_shift = ch_pipeline(ctx, @"ch_qwen35_conv_shift", &error);
         ctx->pso_q35_l2norm = ch_pipeline(ctx, @"ch_qwen35_l2norm_heads", &error);
@@ -779,7 +821,17 @@ ch_metal_ctx *ch_metal_create(const char *msl_source, char *err, size_t err_cap)
             ctx->pso_q51gemv == nil || ctx->pso_q51gemm == nil ||
             ctx->pso_q51row == nil || ctx->pso_q51row_indirect == nil ||
             ctx->pso_mxfp4gemv == nil || ctx->pso_mxfp4gemm == nil ||
-            ctx->pso_mxfp4row == nil || ctx->pso_mxfp4row_indirect == nil) {
+            ctx->pso_mxfp4row == nil || ctx->pso_mxfp4row_indirect == nil ||
+            ctx->pso_q2kgemv == nil || ctx->pso_q2kgemm == nil ||
+            ctx->pso_q2krow == nil || ctx->pso_q2krow_indirect == nil ||
+            ctx->pso_q3kgemv == nil || ctx->pso_q3kgemm == nil ||
+            ctx->pso_q3krow == nil || ctx->pso_q3krow_indirect == nil ||
+            ctx->pso_q8kgemv == nil || ctx->pso_q8kgemm == nil ||
+            ctx->pso_q8krow == nil || ctx->pso_q8krow_indirect == nil ||
+            ctx->pso_iq4nlgemv == nil || ctx->pso_iq4nlgemm == nil ||
+            ctx->pso_iq4nlrow == nil || ctx->pso_iq4nlrow_indirect == nil ||
+            ctx->pso_iq4xsgemv == nil || ctx->pso_iq4xsgemm == nil ||
+            ctx->pso_iq4xsrow == nil || ctx->pso_iq4xsrow_indirect == nil) {
             ch_set_err(err, err_cap,
                        [NSString stringWithFormat:@"pipeline creation failed: %@",
                                                   error != nil ? [error localizedDescription] : @"unknown"]);
@@ -843,6 +895,26 @@ void ch_metal_destroy(ch_metal_ctx *ctx) {
         [ctx->pso_mxfp4gemm release];
         [ctx->pso_mxfp4row release];
         [ctx->pso_mxfp4row_indirect release];
+        [ctx->pso_q2kgemv release];
+        [ctx->pso_q2kgemm release];
+        [ctx->pso_q2krow release];
+        [ctx->pso_q2krow_indirect release];
+        [ctx->pso_q3kgemv release];
+        [ctx->pso_q3kgemm release];
+        [ctx->pso_q3krow release];
+        [ctx->pso_q3krow_indirect release];
+        [ctx->pso_q8kgemv release];
+        [ctx->pso_q8kgemm release];
+        [ctx->pso_q8krow release];
+        [ctx->pso_q8krow_indirect release];
+        [ctx->pso_iq4nlgemv release];
+        [ctx->pso_iq4nlgemm release];
+        [ctx->pso_iq4nlrow release];
+        [ctx->pso_iq4nlrow_indirect release];
+        [ctx->pso_iq4xsgemv release];
+        [ctx->pso_iq4xsgemm release];
+        [ctx->pso_iq4xsrow release];
+        [ctx->pso_iq4xsrow_indirect release];
         [ctx->pso_q8gemm release];
         [ctx->pso_q4gemm release];
         [ctx->pso_q41gemm release];
@@ -1604,6 +1676,21 @@ int ch_metal_row_indirect_f32(ch_metal_ctx *ctx, ch_metal_buffer *w, uint32_t ty
     } else if (type_id == 39u && cols > 0 && (cols % 32u) == 0u) {
         pso = ctx->pso_mxfp4row_indirect;
         w_need = (size_t)rows * ((size_t)cols / 32u) * 17u;
+    } else if (type_id == 10u && cols > 0 && (cols % 256u) == 0u) {
+        pso = ctx->pso_q2krow_indirect;
+        w_need = (size_t)rows * ((size_t)cols / 256u) * 84u;
+    } else if (type_id == 11u && cols > 0 && (cols % 256u) == 0u) {
+        pso = ctx->pso_q3krow_indirect;
+        w_need = (size_t)rows * ((size_t)cols / 256u) * 110u;
+    } else if (type_id == 15u && cols > 0 && (cols % 256u) == 0u) {
+        pso = ctx->pso_q8krow_indirect;
+        w_need = (size_t)rows * ((size_t)cols / 256u) * 292u;
+    } else if (type_id == 20u && cols > 0 && (cols % 32u) == 0u) {
+        pso = ctx->pso_iq4nlrow_indirect;
+        w_need = (size_t)rows * ((size_t)cols / 32u) * 18u;
+    } else if (type_id == 23u && cols > 0 && (cols % 256u) == 0u) {
+        pso = ctx->pso_iq4xsrow_indirect;
+        w_need = (size_t)rows * ((size_t)cols / 256u) * 136u;
     } else {
         return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED,
                        [NSString stringWithFormat:@"row_indirect: type %u with cols %u is unsupported",
@@ -4835,6 +4922,55 @@ int ch_metal_gemv_off(ch_metal_ctx *ctx, uint32_t type_id, ch_metal_buffer *w, u
             groups = ((NSUInteger)rows + 7u) / 8u;
             label = "mxfp4_gemv_off";
             break;
+        case 10: /* Q2_K */
+            if ((cols % 256u) != 0u) {
+                return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED, @"gemv_off(q2_k): cols % 256 != 0");
+            }
+            w_need = (size_t)rows * ((size_t)cols / 256u) * 84u;
+            pso = ctx->pso_q2kgemv;
+            groups = (NSUInteger)rows;
+            tg_threads = 32;
+            label = "q2_k_gemv_off";
+            break;
+        case 11: /* Q3_K */
+            if ((cols % 256u) != 0u) {
+                return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED, @"gemv_off(q3_k): cols % 256 != 0");
+            }
+            w_need = (size_t)rows * ((size_t)cols / 256u) * 110u;
+            pso = ctx->pso_q3kgemv;
+            groups = (NSUInteger)rows;
+            tg_threads = 32;
+            label = "q3_k_gemv_off";
+            break;
+        case 15: /* Q8_K */
+            if ((cols % 256u) != 0u) {
+                return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED, @"gemv_off(q8_k): cols % 256 != 0");
+            }
+            w_need = (size_t)rows * ((size_t)cols / 256u) * 292u;
+            pso = ctx->pso_q8kgemv;
+            groups = (NSUInteger)rows;
+            tg_threads = 32;
+            label = "q8_k_gemv_off";
+            break;
+        case 20: /* IQ4_NL */
+            if ((cols % 32u) != 0u) {
+                return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED, @"gemv_off(iq4_nl): cols % 32 != 0");
+            }
+            w_need = (size_t)rows * ((size_t)cols / 32u) * 18u;
+            pso = ctx->pso_iq4nlgemv;
+            groups = ((NSUInteger)rows + 7u) / 8u;
+            label = "iq4_nl_gemv_off";
+            break;
+        case 23: /* IQ4_XS */
+            if ((cols % 256u) != 0u) {
+                return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED, @"gemv_off(iq4_xs): cols % 256 != 0");
+            }
+            w_need = (size_t)rows * ((size_t)cols / 256u) * 136u;
+            pso = ctx->pso_iq4xsgemv;
+            groups = (NSUInteger)rows;
+            tg_threads = 32;
+            label = "iq4_xs_gemv_off";
+            break;
         default:
             return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED,
                            [NSString stringWithFormat:@"gemv_off: unsupported GGML type %u", type_id]);
@@ -4913,6 +5049,46 @@ int ch_metal_row_f32_type(ch_metal_ctx *ctx, uint32_t type_id, ch_metal_buffer *
             w_need = ((size_t)row + 1u) * ((size_t)cols / 32u) * 17u;
             label = "mxfp4_row";
             break;
+        case 10:
+            if ((cols % 256u) != 0u) {
+                return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED, @"row_f32_type(q2_k): cols % 256 != 0");
+            }
+            pso = ctx->pso_q2krow;
+            w_need = ((size_t)row + 1u) * ((size_t)cols / 256u) * 84u;
+            label = "q2_k_row";
+            break;
+        case 11:
+            if ((cols % 256u) != 0u) {
+                return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED, @"row_f32_type(q3_k): cols % 256 != 0");
+            }
+            pso = ctx->pso_q3krow;
+            w_need = ((size_t)row + 1u) * ((size_t)cols / 256u) * 110u;
+            label = "q3_k_row";
+            break;
+        case 15:
+            if ((cols % 256u) != 0u) {
+                return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED, @"row_f32_type(q8_k): cols % 256 != 0");
+            }
+            pso = ctx->pso_q8krow;
+            w_need = ((size_t)row + 1u) * ((size_t)cols / 256u) * 292u;
+            label = "q8_k_row";
+            break;
+        case 20:
+            if ((cols % 32u) != 0u) {
+                return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED, @"row_f32_type(iq4_nl): cols % 32 != 0");
+            }
+            pso = ctx->pso_iq4nlrow;
+            w_need = ((size_t)row + 1u) * ((size_t)cols / 32u) * 18u;
+            label = "iq4_nl_row";
+            break;
+        case 23:
+            if ((cols % 256u) != 0u) {
+                return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED, @"row_f32_type(iq4_xs): cols % 256 != 0");
+            }
+            pso = ctx->pso_iq4xsrow;
+            w_need = ((size_t)row + 1u) * ((size_t)cols / 256u) * 136u;
+            label = "iq4_xs_row";
+            break;
         default:
             return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED,
                            [NSString stringWithFormat:@"row_f32_type: unsupported GGML type %u", type_id]);
@@ -4987,6 +5163,46 @@ int ch_metal_gemm_type(ch_metal_ctx *ctx, uint32_t type_id, ch_metal_buffer *w,
             w_need = (size_t)rows * ((size_t)cols / 32u) * 17u;
             label = "mxfp4_gemm";
             break;
+        case 10:
+            if ((cols % 256u) != 0u) {
+                return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED, @"gemm_type(q2_k): cols % 256 != 0");
+            }
+            pso = ctx->pso_q2kgemm;
+            w_need = (size_t)rows * ((size_t)cols / 256u) * 84u;
+            label = "q2_k_gemm";
+            break;
+        case 11:
+            if ((cols % 256u) != 0u) {
+                return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED, @"gemm_type(q3_k): cols % 256 != 0");
+            }
+            pso = ctx->pso_q3kgemm;
+            w_need = (size_t)rows * ((size_t)cols / 256u) * 110u;
+            label = "q3_k_gemm";
+            break;
+        case 15:
+            if ((cols % 256u) != 0u) {
+                return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED, @"gemm_type(q8_k): cols % 256 != 0");
+            }
+            pso = ctx->pso_q8kgemm;
+            w_need = (size_t)rows * ((size_t)cols / 256u) * 292u;
+            label = "q8_k_gemm";
+            break;
+        case 20:
+            if ((cols % 32u) != 0u) {
+                return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED, @"gemm_type(iq4_nl): cols % 32 != 0");
+            }
+            pso = ctx->pso_iq4nlgemm;
+            w_need = (size_t)rows * ((size_t)cols / 32u) * 18u;
+            label = "iq4_nl_gemm";
+            break;
+        case 23:
+            if ((cols % 256u) != 0u) {
+                return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED, @"gemm_type(iq4_xs): cols % 256 != 0");
+            }
+            pso = ctx->pso_iq4xsgemm;
+            w_need = (size_t)rows * ((size_t)cols / 256u) * 136u;
+            label = "iq4_xs_gemm";
+            break;
         default:
             return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED,
                            [NSString stringWithFormat:@"gemm_type: unsupported GGML type %u", type_id]);
@@ -5024,5 +5240,77 @@ int ch_metal_gemm_type(ch_metal_ctx *ctx, uint32_t type_id, ch_metal_buffer *w,
             threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         return ch_frame_commit(ctx, &f, err, err_cap, label);
     }
+}
+
+int ch_metal_decode_image_rgb(const uint8_t *data, size_t len, uint32_t *out_w, uint32_t *out_h,
+                              uint8_t **out_rgb, char *err, size_t err_cap) {
+    if (data == NULL || len == 0 || out_w == NULL || out_h == NULL || out_rgb == NULL) {
+        return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED, @"decode_image_rgb: invalid argument");
+    }
+    *out_w = 0;
+    *out_h = 0;
+    *out_rgb = NULL;
+    @autoreleasepool {
+        CFDataRef cfdata = CFDataCreateWithBytesNoCopy(kCFAllocatorDefault, data, (CFIndex)len, kCFAllocatorNull);
+        if (cfdata == NULL) {
+            return ch_fail(err, err_cap, CH_METAL_ERR_INTERNAL, @"decode_image_rgb: CFDataCreate failed");
+        }
+        CGImageSourceRef src = CGImageSourceCreateWithData(cfdata, NULL);
+        CFRelease(cfdata);
+        if (src == NULL) {
+            return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED, @"decode_image_rgb: unsupported or corrupt image");
+        }
+        CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+        CFRelease(src);
+        if (img == NULL) {
+            return ch_fail(err, err_cap, CH_METAL_ERR_UNSUPPORTED, @"decode_image_rgb: could not decode image frame");
+        }
+        size_t w = CGImageGetWidth(img);
+        size_t h = CGImageGetHeight(img);
+        if (w == 0 || h == 0 || w > 16384 || h > 16384) {
+            CGImageRelease(img);
+            return ch_fail(err, err_cap, CH_METAL_ERR_BOUNDS, @"decode_image_rgb: image dimensions out of 1..=16384");
+        }
+        size_t rgba_bytes = w * h * 4u;
+        uint8_t *rgba = (uint8_t *)calloc(1, rgba_bytes);
+        if (rgba == NULL) {
+            CGImageRelease(img);
+            return ch_fail(err, err_cap, CH_METAL_ERR_ALLOC, @"decode_image_rgb: rgba allocation failed");
+        }
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGContextRef cg = CGBitmapContextCreate(
+            rgba, w, h, 8, w * 4u, cs,
+            (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+        CGColorSpaceRelease(cs);
+        if (cg == NULL) {
+            free(rgba);
+            CGImageRelease(img);
+            return ch_fail(err, err_cap, CH_METAL_ERR_INTERNAL, @"decode_image_rgb: CGBitmapContextCreate failed");
+        }
+        CGContextDrawImage(cg, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), img);
+        CGContextRelease(cg);
+        CGImageRelease(img);
+
+        uint8_t *rgb = (uint8_t *)malloc(w * h * 3u);
+        if (rgb == NULL) {
+            free(rgba);
+            return ch_fail(err, err_cap, CH_METAL_ERR_ALLOC, @"decode_image_rgb: rgb allocation failed");
+        }
+        size_t pixels = w * h;
+        for (size_t i = 0; i < pixels; ++i) {
+            rgb[3u * i + 0u] = rgba[4u * i + 0u];
+            rgb[3u * i + 1u] = rgba[4u * i + 1u];
+            rgb[3u * i + 2u] = rgba[4u * i + 2u];
+        }
+        free(rgba);
+        *out_w = (uint32_t)w;
+        *out_h = (uint32_t)h;
+        *out_rgb = rgb;
+        return CH_METAL_OK;
+    }
+}
+
+void ch_metal_free_image_rgb(uint8_t *buf) {
+    free(buf);
 }
 

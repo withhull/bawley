@@ -56,6 +56,9 @@ impl ArtifactEncoder {
                 bawley_core::tokenizer::TokenizerModel::Gemma4Bpe => {
                     "bawley native Gemma 4 BPE (validated against llama.cpp goldens)"
                 }
+                bawley_core::tokenizer::TokenizerModel::WordPiece => {
+                    "bawley native WordPiece (BERT / Nomic-BERT / BGE)"
+                }
             },
         }
     }

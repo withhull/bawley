@@ -42,11 +42,22 @@ pub enum OpenAiContent {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct OpenAiImageUrl {
+    pub url: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OpenAiContentPart {
     #[serde(rename = "type")]
     pub kind: String,
     #[serde(default)]
     pub text: Option<String>,
+    #[serde(default)]
+    pub image_url: Option<OpenAiImageUrl>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -243,8 +254,22 @@ enum AnthropicContentBlock {
         #[allow(dead_code)]
         thinking: String,
     },
+    Image {
+        source: AnthropicImageSource,
+    },
     #[serde(other)]
     Other,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicImageSource {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    media_type: Option<String>,
+    #[serde(default)]
+    data: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -362,27 +387,108 @@ struct OpenAiResponsesRequest {
     ttl: Option<serde_json::Value>,
 }
 
-fn parse_openai_content(content: Option<&OpenAiContent>) -> Result<String, BawleyError> {
+/// Pure-Rust RFC 4648 base64 decoder (ignores ASCII whitespace) for multimodal
+/// image attachments across OpenAI, Anthropic, and Ollama endpoints.
+fn decode_base64(input: &str) -> Result<Vec<u8>, BawleyError> {
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' | b'-' => Some(62),
+            b'/' | b'_' => Some(63),
+            _ => None,
+        }
+    };
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if clean.is_empty() {
+        return Err(BawleyError::new(
+            ErrorCode::InvalidRequest,
+            "base64 image payload is empty",
+        ));
+    }
+    let mut out = Vec::with_capacity(clean.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for b in clean {
+        if b == b'=' {
+            break;
+        }
+        let Some(v) = val(b) else {
+            return Err(BawleyError::new(
+                ErrorCode::InvalidRequest,
+                "invalid base64 character in image payload",
+            ));
+        };
+        buf = (buf << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn decode_openai_image_url(url: &str) -> Result<Vec<u8>, BawleyError> {
+    if let Some(rest) = url.strip_prefix("data:") {
+        let Some((meta, payload)) = rest.split_once(',') else {
+            return Err(BawleyError::new(
+                ErrorCode::InvalidRequest,
+                "malformed data: URI in image_url (expected data:image/...;base64,<data>)",
+            ));
+        };
+        if !meta.ends_with(";base64") {
+            return Err(BawleyError::new(
+                ErrorCode::InvalidRequest,
+                "only base64-encoded data: URIs are accepted in image_url",
+            ));
+        }
+        decode_base64(payload)
+    } else {
+        Err(BawleyError::new(
+            ErrorCode::InvalidRequest,
+            "remote image URLs are refused (no outbound SSRF); supply a base64 data: URI",
+        ))
+    }
+}
+
+fn parse_openai_content(
+    content: Option<&OpenAiContent>,
+) -> Result<(String, Vec<Vec<u8>>), BawleyError> {
     match content {
-        None => Ok(String::new()),
-        Some(OpenAiContent::Text(s)) => Ok(s.clone()),
+        None => Ok((String::new(), Vec::new())),
+        Some(OpenAiContent::Text(s)) => Ok((s.clone(), Vec::new())),
         Some(OpenAiContent::Parts(parts)) => {
             let mut out = String::new();
+            let mut images = Vec::new();
             for p in parts {
-                if p.kind != "text" {
-                    return Err(BawleyError::new(
-                        ErrorCode::InvalidRequest,
-                        format!(
-                            "content part type {:?} is not supported; only \"text\" parts are accepted",
-                            p.kind
-                        ),
-                    ));
-                }
-                if let Some(t) = &p.text {
-                    out.push_str(t);
+                match p.kind.as_str() {
+                    "text" => {
+                        if let Some(t) = &p.text {
+                            out.push_str(t);
+                        }
+                    }
+                    "image_url" => {
+                        let Some(img) = &p.image_url else {
+                            return Err(BawleyError::new(
+                                ErrorCode::InvalidRequest,
+                                "content part type \"image_url\" requires an image_url object",
+                            ));
+                        };
+                        images.push(decode_openai_image_url(&img.url)?);
+                    }
+                    other => {
+                        return Err(BawleyError::new(
+                            ErrorCode::InvalidRequest,
+                            format!(
+                                "content part type {other:?} is not supported; accepted types are \"text\" and \"image_url\""
+                            ),
+                        ));
+                    }
                 }
             }
-            Ok(out)
+            Ok((out, images))
         }
     }
 }
@@ -1372,14 +1478,16 @@ fn handle_chat_completions(runtime: Arc<Runtime>, mut stream: TcpStream, body: &
     };
     let seed = request.seed.unwrap_or_else(now_unix_ms);
     let mut messages: Vec<ChatMessageSpec> = Vec::with_capacity(request.messages.len());
+    let mut images: Vec<Vec<u8>> = Vec::new();
     for m in &request.messages {
-        let content = match parse_openai_content(m.content.as_ref()) {
+        let (content, msg_images) = match parse_openai_content(m.content.as_ref()) {
             Ok(c) => c,
             Err(e) => {
                 respond_error(&mut stream, &e);
                 return;
             }
         };
+        images.extend(msg_images);
         let tool_calls = m
             .tool_calls
             .as_deref()
@@ -1475,6 +1583,7 @@ fn handle_chat_completions(runtime: Arc<Runtime>, mut stream: TcpStream, body: &
             ignore_eos: false,
             keep_alive,
             response_format: spec.response_format.clone(),
+            images,
         },
     ) {
         Ok(r) => r,
@@ -1929,10 +2038,12 @@ fn respond_anthropic_error(stream: &mut TcpStream, err: &BawleyError) {
     let _ = respond_json(stream, status, "error", &body);
 }
 
+type ParsedAnthropicMessages = (Vec<ChatMessageSpec>, Vec<ToolSpec>, u64, Vec<Vec<u8>>);
+
 fn parse_anthropic_messages(
     req: &AnthropicMessagesRequest,
     require_max_tokens: bool,
-) -> Result<(Vec<ChatMessageSpec>, Vec<ToolSpec>, u64), BawleyError> {
+) -> Result<ParsedAnthropicMessages, BawleyError> {
     let max_tokens = match req.max_tokens {
         Some(0) => {
             return Err(BawleyError::new(
@@ -2009,6 +2120,7 @@ fn parse_anthropic_messages(
         }
     }
 
+    let mut images: Vec<Vec<u8>> = Vec::new();
     for m in &req.messages {
         let role = match m.role.as_str() {
             "user" => ChatRole::User,
@@ -2035,6 +2147,24 @@ fn parse_anthropic_messages(
                         }
                         AnthropicContentBlock::Thinking { .. } | AnthropicContentBlock::Other => {
                             // Accepted cleanly when sent/echoed by Claude Code or Anthropic SDKs.
+                        }
+                        AnthropicContentBlock::Image { source } => {
+                            if source.kind != "base64" {
+                                return Err(BawleyError::new(
+                                    ErrorCode::InvalidRequest,
+                                    format!(
+                                        "Anthropic image source type {:?} is not supported; use \"base64\"",
+                                        source.kind
+                                    ),
+                                ));
+                            }
+                            let Some(data) = source.data.as_deref() else {
+                                return Err(BawleyError::new(
+                                    ErrorCode::InvalidRequest,
+                                    "Anthropic base64 image block is missing source.data",
+                                ));
+                            };
+                            images.push(decode_base64(data)?);
                         }
                         AnthropicContentBlock::ToolUse {
                             id, name, input, ..
@@ -2136,7 +2266,7 @@ fn parse_anthropic_messages(
         }
     }
 
-    Ok((messages, tools, max_tokens))
+    Ok((messages, tools, max_tokens, images))
 }
 
 fn handle_anthropic_count_tokens(runtime: Arc<Runtime>, mut stream: TcpStream, body: &[u8]) {
@@ -2151,7 +2281,7 @@ fn handle_anthropic_count_tokens(runtime: Arc<Runtime>, mut stream: TcpStream, b
             return;
         }
     };
-    let (messages, tools, _) = match parse_anthropic_messages(&request, false) {
+    let (messages, tools, _, _) = match parse_anthropic_messages(&request, false) {
         Ok(v) => v,
         Err(e) => {
             respond_anthropic_error(&mut stream, &e);
@@ -2212,7 +2342,7 @@ fn handle_anthropic_messages(runtime: Arc<Runtime>, mut stream: TcpStream, body:
             return;
         }
     };
-    let (messages, tools, max_tokens) = match parse_anthropic_messages(&request, true) {
+    let (messages, tools, max_tokens, images) = match parse_anthropic_messages(&request, true) {
         Ok(v) => v,
         Err(e) => {
             respond_anthropic_error(&mut stream, &e);
@@ -2336,6 +2466,7 @@ fn handle_anthropic_messages(runtime: Arc<Runtime>, mut stream: TcpStream, body:
             ignore_eos: false,
             keep_alive,
             response_format: None,
+            images,
         },
     ) {
         Ok(r) => r,
@@ -3113,6 +3244,7 @@ fn handle_openai_responses(runtime: Arc<Runtime>, mut stream: TcpStream, body: &
             ignore_eos: false,
             keep_alive,
             response_format,
+            images: Vec::new(),
         },
     ) {
         Ok(r) => r,
@@ -3769,6 +3901,7 @@ fn handle_openai_completions(runtime: Arc<Runtime>, mut stream: TcpStream, body:
             ignore_eos: false,
             keep_alive,
             response_format: None,
+            images: Vec::new(),
         },
     ) {
         Ok(r) => r,
@@ -4081,6 +4214,8 @@ struct OllamaGenerateRequest {
     options: Option<OllamaOptions>,
     #[serde(default)]
     keep_alive: Option<serde_json::Value>,
+    #[serde(default)]
+    images: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -4092,6 +4227,8 @@ struct OllamaChatMessage {
     tool_calls: Option<Vec<OllamaToolCall>>,
     #[serde(default)]
     tool_name: Option<String>,
+    #[serde(default)]
+    images: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -4142,6 +4279,16 @@ fn handle_ollama_generate(runtime: Arc<Runtime>, mut stream: TcpStream, body: &[
             &BawleyError::new(ErrorCode::InvalidRequest, "prompt must be non-empty"),
         );
         return;
+    }
+    let mut images = Vec::with_capacity(req.images.len());
+    for raw_b64 in &req.images {
+        match decode_base64(raw_b64) {
+            Ok(bytes) => images.push(bytes),
+            Err(e) => {
+                respond_error(&mut stream, &e);
+                return;
+            }
+        }
     }
     let response_format = match parse_ollama_format(req.format.as_ref()) {
         Ok(rf) => rf,
@@ -4251,6 +4398,7 @@ fn handle_ollama_generate(runtime: Arc<Runtime>, mut stream: TcpStream, body: &[
             ignore_eos: false,
             keep_alive,
             response_format: spec.response_format.clone(),
+            images,
         },
     ) {
         Ok(r) => r,
@@ -4421,7 +4569,17 @@ fn handle_ollama_chat(runtime: Arc<Runtime>, mut stream: TcpStream, body: &[u8])
     };
     let seed = opts.seed.unwrap_or_else(now_unix_ms);
     let mut messages = Vec::with_capacity(req.messages.len());
+    let mut images: Vec<Vec<u8>> = Vec::new();
     for m in &req.messages {
+        for raw_b64 in &m.images {
+            match decode_base64(raw_b64) {
+                Ok(bytes) => images.push(bytes),
+                Err(e) => {
+                    respond_error(&mut stream, &e);
+                    return;
+                }
+            }
+        }
         let Some(role) = ChatRole::parse(&m.role) else {
             respond_error(
                 &mut stream,
@@ -4532,6 +4690,7 @@ fn handle_ollama_chat(runtime: Arc<Runtime>, mut stream: TcpStream, body: &[u8])
             ignore_eos: false,
             keep_alive,
             response_format: spec.response_format.clone(),
+            images,
         },
     ) {
         Ok(r) => r,
@@ -6192,5 +6351,137 @@ mod tests {
         shutdown.store(true, Ordering::Relaxed);
         let _ = handle.join();
         runtime.shutdown();
+    }
+
+    #[test]
+    fn hardening_soak_midstream_disconnects_and_clean_recovery() {
+        use std::io::Write;
+        let (_dir, runtime, server, token) = test_server();
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let s2 = shutdown.clone();
+        let handle = std::thread::spawn(move || server.serve(s2));
+
+        // 1. Abruptly drop TCP sockets mid-stream across SSE and NDJSON endpoints.
+        for i in 0..8 {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            let (path, body) = if i % 2 == 0 {
+                (
+                    "/v1/chat/completions",
+                    serde_json::json!({
+                        "model": "local",
+                        "stream": true,
+                        "max_tokens": 32,
+                        "messages": [{"role": "user", "content": format!("disconnect soak {i}")}]
+                    }),
+                )
+            } else {
+                (
+                    "/api/generate",
+                    serde_json::json!({
+                        "model": "local",
+                        "stream": true,
+                        "prompt": format!("ndjson disconnect soak {i}"),
+                        "options": {"num_predict": 32}
+                    }),
+                )
+            };
+            let payload = serde_json::to_string(&body).unwrap();
+            let req = format!(
+                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                addr.port(),
+                payload.len()
+            );
+            stream.write_all(req.as_bytes()).unwrap();
+            // Read only a handful of bytes (or drop immediately) to force broken-pipe mid-stream.
+            let mut tiny = [0u8; 32];
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+            let _ = stream.read(&mut tiny);
+            drop(stream);
+        }
+
+        // 2. Malformed/truncated HTTP frames must never wedge the accept loop.
+        for junk in [
+            &b"GARBAGE\r\n\r\n"[..],
+            &b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 999999\r\n\r\n{"[..],
+        ] {
+            if let Ok(mut s) = TcpStream::connect(addr) {
+                let _ = s.write_all(junk);
+                drop(s);
+            }
+        }
+
+        // 3. Server must remain completely healthy and serve a full completion.
+        let resp = chat_request(
+            addr,
+            &token,
+            &serde_json::json!({
+                "model": "local",
+                "max_tokens": 4,
+                "messages": [{"role": "user", "content": "post soak check"}]
+            }),
+        );
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "server must recover cleanly after mid-stream disconnect soak: {resp}"
+        );
+        assert!(resp.contains("\"choices\""), "{resp}");
+
+        shutdown.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+        runtime.shutdown();
+    }
+
+    #[test]
+    fn multimodal_image_payloads_parse_across_openai_anthropic_and_ollama() {
+        // Tiny valid base64 payload ("P6\n1 1\n255\n\x10\x20\x30")
+        let b64 = "UDYKMSAxCjI1NQoQIDAK";
+        let decoded = decode_base64(b64).unwrap();
+        assert!(decoded.starts_with(b"P6\n1 1\n255\n"));
+
+        // 1. OpenAI image_url accepts data: URI and refuses remote http:// URL (anti-SSRF).
+        let openai_ok: OpenAiContent = serde_json::from_value(serde_json::json!([
+            {"type": "text", "text": "describe"},
+            {"type": "image_url", "image_url": {"url": format!("data:image/x-portable-pixmap;base64,{b64}")}}
+        ]))
+        .unwrap();
+        let (text, imgs) = parse_openai_content(Some(&openai_ok)).unwrap();
+        assert_eq!(text, "describe");
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(imgs[0], decoded);
+
+        let openai_ssrf: OpenAiContent = serde_json::from_value(serde_json::json!([
+            {"type": "image_url", "image_url": {"url": "https://example.com/x.png"}}
+        ]))
+        .unwrap();
+        assert!(parse_openai_content(Some(&openai_ssrf)).is_err());
+
+        // 2. Anthropic base64 image content block parses into images.
+        let anth: AnthropicMessagesRequest = serde_json::from_value(serde_json::json!({
+            "model": "local",
+            "max_tokens": 16,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "what is this?"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64}}
+                ]
+            }]
+        }))
+        .unwrap();
+        let (msgs, _, _, anth_imgs) = parse_anthropic_messages(&anth, true).unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(anth_imgs.len(), 1);
+        assert_eq!(anth_imgs[0], decoded);
+
+        // 3. Ollama /api/generate and /api/chat accept base64 `images` arrays.
+        let og: OllamaGenerateRequest = serde_json::from_value(serde_json::json!({
+            "model": "local",
+            "prompt": "describe",
+            "images": [b64]
+        }))
+        .unwrap();
+        assert_eq!(og.images.len(), 1);
+        assert_eq!(decode_base64(&og.images[0]).unwrap(), decoded);
     }
 }

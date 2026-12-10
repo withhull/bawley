@@ -614,6 +614,16 @@ mod imp {
             err: *mut c_char,
             err_cap: usize,
         ) -> c_int;
+        pub fn ch_metal_decode_image_rgb(
+            data: *const u8,
+            len: usize,
+            out_w: *mut u32,
+            out_h: *mut u32,
+            out_rgb: *mut *mut u8,
+            err: *mut c_char,
+            err_cap: usize,
+        ) -> c_int;
+        pub fn ch_metal_free_image_rgb(buf: *mut u8);
         pub fn ch_metal_qwen35_conv_step(
             ctx: *mut TmMetalCtx,
             hist: *mut TmMetalBuffer,
@@ -1379,6 +1389,63 @@ mod imp {
             err: *mut c_char,
             err_cap: usize,
         ) -> c_int;
+    }
+}
+
+/// Decode PNG, JPEG, WebP, HEIC, GIF, TIFF, or BMP image bytes into packed
+/// 24-bit RGB `(width, height, rgb_bytes)` using Apple ImageIO/CoreGraphics.
+pub fn decode_image_rgb(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+    if bytes.is_empty() {
+        return Err(BawleyError::new(
+            ErrorCode::InvalidRequest,
+            "image payload is empty",
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut w = 0u32;
+        let mut h = 0u32;
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        let mut err = [0 as c_char; ERR_CAP];
+        // SAFETY: `bytes` is a valid slice; `w`, `h`, `ptr`, and `err` are valid writable outputs.
+        let code = unsafe {
+            imp::ch_metal_decode_image_rgb(
+                bytes.as_ptr(),
+                bytes.len(),
+                &mut w,
+                &mut h,
+                &mut ptr,
+                err.as_mut_ptr(),
+                ERR_CAP,
+            )
+        };
+        if code != 0 {
+            // SAFETY: `err` is NUL-terminated by `ch_metal_decode_image_rgb`.
+            let msg = unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy();
+            return Err(BawleyError::new(
+                ErrorCode::InvalidRequest,
+                format!("image decode failed: {msg}"),
+            ));
+        }
+        let len = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|p| p.checked_mul(3))
+            .ok_or_else(|| BawleyError::new(ErrorCode::InvalidRequest, "image size overflow"))?;
+        // SAFETY: `ptr` was allocated with `len` bytes by `ch_metal_decode_image_rgb` and freed immediately below.
+        let rgb = unsafe {
+            let slice = std::slice::from_raw_parts(ptr, len);
+            let vec = slice.to_vec();
+            imp::ch_metal_free_image_rgb(ptr);
+            vec
+        };
+        Ok((w, h, rgb))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(BawleyError::new(
+            ErrorCode::UnsupportedArchitecture,
+            "native ImageIO decoding is only available on macOS",
+        ))
     }
 }
 

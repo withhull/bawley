@@ -584,4 +584,60 @@ mod tests {
         assert!(bounded.find_best(&[1, 2, 99], false).is_none());
         assert!(bounded.find_best(&[5, 6, 99], false).is_some());
     }
+
+    #[test]
+    fn ssd_prefix_cache_tamper_truncation_and_eviction_soak() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = PrefixDiskConfig {
+            dir: dir.path().to_path_buf(),
+            cache_key: "soak-artifact:qwen35:f16:2:f16op".into(),
+            max_bytes: 16 * 1024,
+            max_entries: 6,
+        };
+        let mut cache = PrefixDiskCache::open(cfg.clone());
+        for round in 0u32..32 {
+            let toks = vec![round + 1, round + 2, round + 3, round + 4];
+            let layers = sample_layers((round & 0xff) as u8);
+            let _ = cache.put(&toks, &layers).unwrap();
+            let (count, bytes) = cache.stats();
+            assert!(count <= cfg.max_entries);
+            assert!(bytes <= cfg.max_bytes);
+
+            // Periodically simulate crash/truncation or bit-flip on an entry and reopen.
+            if round % 5 == 0 && !cache.entries.is_empty() {
+                let victim = cache.entries[0].path.clone();
+                if round % 10 == 0 {
+                    // Truncate to mid-header.
+                    let _ = fs::write(&victim, [0x42u8; 20]);
+                } else {
+                    let mut raw = fs::read(&victim).unwrap();
+                    if let Some(b) = raw.last_mut() {
+                        *b ^= 0x80;
+                    }
+                    let _ = fs::write(&victim, raw);
+                }
+                // Reopen: truncated entry is skipped at scan time; tampered entry fails SHA-256 on load.
+                cache = PrefixDiskCache::open(cfg.clone());
+                let mut i = 0;
+                while i < cache.entries.len() {
+                    if cache.entries[i].path == victim {
+                        assert!(cache.load_verified(i).is_none());
+                        assert!(!victim.exists());
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+        }
+        // Final intact insert must survive reopen cleanly.
+        let final_toks = vec![900, 901, 902, 903];
+        let final_layers = sample_layers(99);
+        assert!(cache.put(&final_toks, &final_layers).unwrap());
+        let mut reopened = PrefixDiskCache::open(cfg);
+        let (idx, matched) = reopened
+            .find_best(&[900, 901, 902, 903, 904], true)
+            .expect("final intact entry must load after soak");
+        assert_eq!(matched, 4);
+        assert_eq!(reopened.load_verified(idx).unwrap().1, final_layers);
+    }
 }

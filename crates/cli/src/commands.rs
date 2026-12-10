@@ -1,7 +1,7 @@
 //! Command implementations.
 
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -108,6 +108,8 @@ pub fn dispatch(cmd: &Cmd, json: bool, data_dir: Option<&Path>) -> Result<ExitCo
             speculative,
             speculative_lookup,
             kv_precision,
+            draft_model,
+            mmproj,
         } => chat_cmd(
             model,
             system.as_deref(),
@@ -123,6 +125,8 @@ pub fn dispatch(cmd: &Cmd, json: bool, data_dir: Option<&Path>) -> Result<ExitCo
             *speculative,
             *speculative_lookup,
             kv_precision.as_deref(),
+            draft_model.as_deref(),
+            mmproj.as_deref(),
             json,
             data_dir,
         ),
@@ -155,6 +159,9 @@ pub fn dispatch(cmd: &Cmd, json: bool, data_dir: Option<&Path>) -> Result<ExitCo
             speculative,
             speculative_lookup,
             kv_precision,
+            draft_model,
+            mmproj,
+            image,
         } => run(
             model,
             prompt.clone(),
@@ -170,6 +177,9 @@ pub fn dispatch(cmd: &Cmd, json: bool, data_dir: Option<&Path>) -> Result<ExitCo
             *speculative,
             *speculative_lookup,
             kv_precision.as_deref(),
+            draft_model.as_deref(),
+            mmproj.as_deref(),
+            image,
             json,
             data_dir,
         ),
@@ -191,6 +201,8 @@ pub fn dispatch(cmd: &Cmd, json: bool, data_dir: Option<&Path>) -> Result<ExitCo
             context,
             kv_precision,
             no_auth,
+            draft_model,
+            mmproj,
         } => serve(
             *port,
             *allow_test_engine,
@@ -209,6 +221,8 @@ pub fn dispatch(cmd: &Cmd, json: bool, data_dir: Option<&Path>) -> Result<ExitCo
             *context,
             kv_precision.as_deref(),
             *no_auth,
+            draft_model.as_deref(),
+            mmproj.as_deref(),
             json,
             data_dir,
         ),
@@ -279,6 +293,7 @@ pub fn dispatch(cmd: &Cmd, json: bool, data_dir: Option<&Path>) -> Result<ExitCo
             ignore_eos,
             speculative,
             speculative_lookup,
+            draft_model,
         } => bench(
             model,
             suite,
@@ -296,6 +311,7 @@ pub fn dispatch(cmd: &Cmd, json: bool, data_dir: Option<&Path>) -> Result<ExitCo
             *ignore_eos,
             *speculative,
             *speculative_lookup,
+            draft_model.as_deref(),
             json,
             data_dir,
         ),
@@ -459,6 +475,16 @@ fn execution_options(
     };
     options.validate(kind)?;
     Ok(options)
+}
+
+fn resolve_draft_model_path(data_dir: Option<&Path>, draft_ref: &str) -> Result<String> {
+    let p = Path::new(draft_ref);
+    if p.exists() {
+        return Ok(p.display().to_string());
+    }
+    let layout = open_layout(data_dir)?;
+    let id = aliases::resolve_reference(&layout, draft_ref)?;
+    Ok(layout.artifact_payload_path(&id).display().to_string())
 }
 
 // ---------------- doctor ----------------
@@ -1149,6 +1175,9 @@ fn run(
     speculative: bool,
     speculative_lookup: bool,
     kv_precision: Option<&str>,
+    draft_model: Option<&str>,
+    mmproj: Option<&str>,
+    images: &[PathBuf],
     json: bool,
     data_dir: Option<&Path>,
 ) -> Result<ExitCode> {
@@ -1162,6 +1191,19 @@ fn run(
         speculative,
         speculative_lookup,
     )?;
+    if let Some(dm) = draft_model {
+        execution.draft_model = Some(resolve_draft_model_path(data_dir, dm)?);
+        let (kind, _) = parse_engine(engine)?;
+        execution.validate(kind)?;
+    }
+    if let Some(mp) = mmproj {
+        execution.mmproj = Some(mp.to_string());
+    }
+    let mut image_payloads = Vec::with_capacity(images.len());
+    for img_path in images {
+        let bytes = std::fs::read(img_path).map_err(BawleyError::from)?;
+        image_payloads.push(bytes);
+    }
     if let Some(kv) = kv_precision {
         if !matches!(kv, "f32" | "f16" | "q8_0") {
             return Err(BawleyError::new(
@@ -1259,6 +1301,7 @@ fn run(
             ignore_eos: false,
             keep_alive: None,
             response_format: None,
+            images: image_payloads,
         },
     )?;
 
@@ -1404,6 +1447,8 @@ fn serve(
     context: u64,
     kv_precision: Option<&str>,
     no_auth: bool,
+    draft_model: Option<&str>,
+    mmproj: Option<&str>,
     json: bool,
     data_dir: Option<&Path>,
 ) -> Result<ExitCode> {
@@ -1418,6 +1463,13 @@ fn serve(
         speculative,
         speculative_lookup,
     )?;
+    if let Some(dm) = draft_model {
+        execution.draft_model = Some(resolve_draft_model_path(data_dir, dm)?);
+        execution.validate(engine_kind)?;
+    }
+    if let Some(mp) = mmproj {
+        execution.mmproj = Some(mp.to_string());
+    }
     if decode_slots > 1 {
         execution.decode_slots = Some(decode_slots);
     }
@@ -1561,6 +1613,7 @@ fn bench(
     ignore_eos: bool,
     speculative: bool,
     speculative_lookup: bool,
+    draft_model: Option<&str>,
     json: bool,
     data_dir: Option<&Path>,
 ) -> Result<ExitCode> {
@@ -1578,6 +1631,11 @@ fn bench(
         speculative,
         speculative_lookup,
     )?;
+    if let Some(dm) = draft_model {
+        execution.draft_model = Some(resolve_draft_model_path(data_dir, dm)?);
+        let (kind, _) = parse_engine(engine)?;
+        execution.validate(kind)?;
+    }
     if let Some(kv) = kv_precision {
         if !matches!(kv, "f32" | "f16" | "q8_0") {
             return Err(BawleyError::new(
@@ -1775,6 +1833,7 @@ fn stats(
             ignore_eos: false,
             keep_alive: None,
             response_format: None,
+            images: Vec::new(),
         },
     )?;
     let committed;
@@ -2569,6 +2628,8 @@ fn chat_cmd(
     speculative: bool,
     speculative_lookup: bool,
     kv_precision: Option<&str>,
+    draft_model: Option<&str>,
+    mmproj: Option<&str>,
     json: bool,
     data_dir: Option<&Path>,
 ) -> Result<ExitCode> {
@@ -2580,6 +2641,13 @@ fn chat_cmd(
     let (engine_kind, engine_mode) = parse_engine(engine)?;
     let mut execution =
         execution_options(engine, None, kernels, None, speculative, speculative_lookup)?;
+    if let Some(dm) = draft_model {
+        execution.draft_model = Some(resolve_draft_model_path(data_dir, dm)?);
+        execution.validate(engine_kind)?;
+    }
+    if let Some(mp) = mmproj {
+        execution.mmproj = Some(mp.to_string());
+    }
     if let Some(kv) = kv_precision {
         if !matches!(kv, "f32" | "f16" | "q8_0") {
             return Err(BawleyError::new(
@@ -2656,6 +2724,7 @@ fn chat_cmd(
                 ignore_eos: false,
                 keep_alive: None,
                 response_format: None,
+                images: Vec::new(),
             },
         )?;
         let mut reply = String::new();

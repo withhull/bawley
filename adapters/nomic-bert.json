@@ -1,0 +1,46 @@
+{
+  "schema_version": 2,
+  "id": "nomic-bert",
+  "display_name": "Nomic BERT bidirectional encoder (GGUF)",
+  "family": "nomic-bert",
+  "architecture": "nomic-bert",
+  "traits": {
+    "dense": true,
+    "moe": false,
+    "hybrid_linear_attention": false,
+    "ternary_quantized": false
+  },
+  "status": "specified",
+  "certification": {
+    "state": "unmeasured",
+    "notes": [
+      "Dedicated bidirectional embedding encoder (nomic-embed-text-v1 / v1.5).",
+      "Supports WordPiece tokenization, fused QKV with NeoX RoPE, post-LayerNorm bidirectional attention, SwiGLU FFN, and mean/CLS pooling."
+    ]
+  },
+  "required_kernels": ["K01", "K02", "K03", "K08"],
+  "required_transforms": [],
+  "metadata_requirements": [
+    { "key": "general.architecture", "kind": "string", "required": true },
+    { "key": "nomic-bert.block_count", "kind": "u32", "required": true },
+    { "key": "nomic-bert.context_length", "kind": "u32", "required": true },
+    { "key": "nomic-bert.embedding_length", "kind": "u32", "required": true },
+    { "key": "nomic-bert.attention.head_count", "kind": "u32", "required": true },
+    { "key": "nomic-bert.feed_forward_length", "kind": "u32", "required": true },
+    { "key": "nomic-bert.attention.layer_norm_epsilon", "kind": "f32", "required": false },
+    { "key": "nomic-bert.rope.freq_base", "kind": "f32", "required": false },
+    { "key": "nomic-bert.pooling_type", "kind": "u32", "required": false },
+    { "key": "general.name", "kind": "string", "required": false },
+    { "key": "tokenizer.ggml.tokens", "kind": "array", "required": true },
+    { "key": "tokenizer.ggml.model", "kind": "string", "required": false }
+  ],
+  "kv": {
+    "layers_key": "nomic-bert.block_count",
+    "head_count_key": "nomic-bert.attention.head_count",
+    "kv_head_count_key": "nomic-bert.attention.head_count",
+    "embedding_key": "nomic-bert.embedding_length"
+  },
+  "notes": [
+    "Encoder-only bidirectional architecture with RoPE + SwiGLU; serves embeddings via bawley embed, /v1/embeddings, and /api/embed, and refuses text generation explicitly."
+  ]
+}

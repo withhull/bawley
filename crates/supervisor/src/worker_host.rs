@@ -239,6 +239,7 @@ fn serve(stream: UnixStream, kind: EngineKind) -> Result<()> {
                     sampling,
                     ignore_eos,
                     response_format,
+                    images,
                 } => {
                     if !loaded {
                         write_frame(
@@ -285,6 +286,7 @@ fn serve(stream: UnixStream, kind: EngineKind) -> Result<()> {
                             sampling,
                             ignore_eos,
                             response_format,
+                            images,
                         },
                     );
                     cancel.store(false, Ordering::Relaxed);
@@ -382,6 +384,7 @@ fn serve(stream: UnixStream, kind: EngineKind) -> Result<()> {
                             sampling: m.sampling,
                             ignore_eos: m.ignore_eos,
                             response_format: m.response_format,
+                            images: Vec::new(),
                         })
                         .collect();
                     let res = generate_batch_streaming(
@@ -991,6 +994,7 @@ mod tests {
             sampling: bawley_backend::SamplingPolicy::default(),
             ignore_eos: false,
             response_format: None,
+            images: Vec::new(),
         }
         .write_to(&mut stream)
         .unwrap();
@@ -1142,6 +1146,7 @@ mod tests {
             sampling: bawley_backend::SamplingPolicy::default(),
             ignore_eos: false,
             response_format: None,
+            images: Vec::new(),
         }
         .write_to(&mut stream)
         .unwrap();

@@ -203,6 +203,8 @@ pub struct RunRequest {
     pub keep_alive: Option<Option<Duration>>,
     /// Structured-output JSON / JSON-Schema constraint (ADR-014 item 8).
     pub response_format: Option<bawley_backend::ResponseFormat>,
+    /// Optional raw image payloads attached to a multimodal request.
+    pub images: Vec<Vec<u8>>,
 }
 
 impl RunRequest {
@@ -217,6 +219,7 @@ impl RunRequest {
             ignore_eos: false,
             keep_alive: None,
             response_format: None,
+            images: Vec::new(),
         }
     }
 }
@@ -1798,6 +1801,7 @@ impl Runtime {
                         sampling: request.sampling,
                         ignore_eos: request.ignore_eos,
                         response_format: request.response_format,
+                        images: request.images,
                     },
                     cancel,
                     pause,
@@ -1839,6 +1843,7 @@ impl Runtime {
                     sampling: request.sampling,
                     ignore_eos: request.ignore_eos,
                     response_format: request.response_format,
+                    images: request.images,
                 };
                 let mut token_tx = |index: u64, text: &str| -> bool {
                     // Interim status only (release ordinal, not a token
@@ -2231,6 +2236,7 @@ impl Runtime {
                     sampling: m.request.sampling,
                     ignore_eos: m.request.ignore_eos,
                     response_format: m.request.response_format.clone(),
+                    images: m.request.images.clone(),
                 },
                 &batch_cancel,
                 &batch_pause,
@@ -2287,6 +2293,7 @@ impl Runtime {
                             sampling: m.request.sampling,
                             ignore_eos: m.request.ignore_eos,
                             response_format: m.request.response_format.clone(),
+                            images: m.request.images.clone(),
                         },
                         cancel: m.cancel.clone(),
                         on_token: Box::new(move |index: u64, text: &str| -> bool {
@@ -2745,6 +2752,7 @@ mod tests {
                     ignore_eos: false,
                     keep_alive: None,
                     response_format: None,
+                    images: Vec::new(),
                 },
             )
             .unwrap();
@@ -3433,6 +3441,7 @@ mod tests {
             ignore_eos: false,
             keep_alive: None,
             response_format: None,
+            images: Vec::new(),
         };
         assert!(validate_request_against_plan(&plan, &request(2, 100)).is_ok());
         assert_eq!(

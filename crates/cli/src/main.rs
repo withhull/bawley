@@ -230,6 +230,12 @@ enum Cmd {
         /// Declared KV cache precision (f16, f32, or q8_0 on Metal).
         #[arg(long)]
         kv_precision: Option<String>,
+        /// External small draft GGUF model (alias, id, or path) for speculative decoding.
+        #[arg(long)]
+        draft_model: Option<String>,
+        /// Multimodal vision projector GGUF (`mmproj`) for image inputs.
+        #[arg(long)]
+        mmproj: Option<String>,
     },
 
     /// Pack an imported artifact into the bounded, layout-preserving format.
@@ -311,6 +317,15 @@ enum Cmd {
         /// item 4). q8_0 cuts KV memory by ~47% for long contexts (16K–64K).
         #[arg(long)]
         kv_precision: Option<String>,
+        /// External small draft GGUF model (alias, id, or path) for speculative decoding.
+        #[arg(long)]
+        draft_model: Option<String>,
+        /// Multimodal vision projector GGUF (`mmproj`) for image inputs.
+        #[arg(long)]
+        mmproj: Option<String>,
+        /// Image file path(s) (PNG/JPEG/WebP/BMP/HEIC/PPM) to attach with `--mmproj`.
+        #[arg(long)]
+        image: Vec<PathBuf>,
     },
 
     /// Serve the local API on loopback.
@@ -387,6 +402,12 @@ enum Cmd {
         /// without configuring an API token. Host/Origin validation stays on.
         #[arg(long)]
         no_auth: bool,
+        /// External small draft GGUF model (alias, id, or path) for speculative decoding.
+        #[arg(long)]
+        draft_model: Option<String>,
+        /// Multimodal vision projector GGUF (`mmproj`) for image inputs.
+        #[arg(long)]
+        mmproj: Option<String>,
     },
 
     /// Configure and launch a local coding agent (claude, codex, hull, opencode)
@@ -528,6 +549,9 @@ enum Cmd {
         /// rejection sampling at temperature > 0; per-Mac calibrated draft cap).
         #[arg(long)]
         speculative_lookup: bool,
+        /// External small draft GGUF model (alias, id, or path) for speculative decoding.
+        #[arg(long)]
+        draft_model: Option<String>,
     },
 
     /// Show backend statistics and profile counters after a short probe run.

@@ -20,10 +20,10 @@ All commands accept `--json` for machine-readable stdout (diagnostics go to stde
 | `bawley inspect <path>` | — | Inspect raw GGUF/Safetensors headers and tensor layouts without loading weights. |
 | `bawley pack <model>` | — | Pack an imported artifact into Bawley's bounded, layout-preserving format. |
 | `bawley plan <model>` | — | Compute a versioned `ExecutionPlan` (`R + U + H ≤ B`) or typed infeasibility explanation. |
-| `bawley run <model>` | — | Execute raw completion (`--prompt` or stdin, `--kv-precision`, `--speculative`, `--speculative-lookup`). |
-| `bawley chat <model>` | — | Interactive multi-turn chat REPL (`--message` for one-shot, `--system`, `--temperature`, `--top-p`). |
-| `bawley embed <model>` | — | Compute L2-normalized (or `--raw`) embedding vectors from model weights (`--input` or stdin). |
-| `bawley serve` | — | Run the local HTTP server (`--port`, `--no-auth`, `--decode-slots`, `--keep-alive`, `--max-loaded-models`, `--memory-budget`). |
+| `bawley run <model>` | — | Execute raw completion (`--prompt` or stdin, `--kv-precision`, `--speculative`, `--speculative-lookup`, `--draft-model`, `--mmproj`, `--image`). |
+| `bawley chat <model>` | — | Interactive multi-turn chat REPL (`--message` for one-shot, `--system`, `--temperature`, `--top-p`, `--draft-model`, `--mmproj`). |
+| `bawley embed <model>` | — | Compute L2-normalized (or `--raw`) embedding vectors from decoder LLMs or dedicated bidirectional encoders (`bert`, `nomic-bert`, `bge`). |
+| `bawley serve` | — | Run the local HTTP server (`--port`, `--no-auth`, `--decode-slots`, `--keep-alive`, `--max-loaded-models`, `--memory-budget`, `--draft-model`, `--mmproj`). |
 | `bawley launch [tool]` | — | Configure and launch `claude`, `codex`, `hull`, or `opencode` against Bawley (auto-starts server with 32K context + `q8_0` KV; `--config` writes config only). |
 | `bawley ps` | — | List resident models, memory charge, idle time, and expiry on a running local server. |
 | `bawley unload [model]` | `stop` | Unload one model or all idle models from a running local server via `POST /control/unload`. |
@@ -42,10 +42,10 @@ By default, `bawley serve` binds loopback (`127.0.0.1:8378`), creates `<data-dir
 | --- | --- | --- |
 | OpenAI | `GET /v1/models` | Lists installed artifacts with Bawley metadata. |
 | OpenAI | `POST /v1/responses` | OpenAI Responses API (JSON + SSE `response.created`, `response.output_text.delta`, `response.function_call_arguments.*`, `response.completed`) for Codex CLI (`wire_api = "responses"`). |
-| OpenAI | `POST /v1/chat/completions` | JSON + SSE streaming, `tools` / `tool_choice`, `response_format` (`json_object` and logit-masked `json_schema`), `keep_alive` / `ttl`. |
+| OpenAI | `POST /v1/chat/completions` | JSON + SSE streaming, `tools` / `tool_choice`, `response_format` (`json_object` and logit-masked `json_schema`), multimodal `image_url` (`data:image/...;base64,...` with `--mmproj`), `keep_alive` / `ttl`. |
 | OpenAI | `POST /v1/completions` | Raw text completions (JSON + SSE). |
 | OpenAI | `POST /v1/embeddings` | Single string or batch array, `encoding_format` (`float` or IEEE-754 `base64`), strict `dimensions` check (refuses silent truncation). |
-| Anthropic | `POST /v1/messages` | JSON + SSE (`message_start`, `content_block_delta`, `tool_use`, `tool_result`, `message_stop`), `x-api-key` auth, Claude Code schema compatibility. |
+| Anthropic | `POST /v1/messages` | JSON + SSE (`message_start`, `content_block_delta`, `tool_use`, `tool_result`, `message_stop`), base64 `image` blocks (with `--mmproj`), `x-api-key` auth, Claude Code schema compatibility. |
 | Anthropic | `POST /v1/messages/count_tokens` | Exact prompt token counting for Claude Code and Anthropic SDKs. |
 | Ollama | `GET /` | Plain-text liveness probe (`"Bawley is running"`). |
 | Ollama | `GET /api/version` | Returns Bawley version JSON. |
@@ -92,16 +92,18 @@ By default, `bawley serve` binds loopback (`127.0.0.1:8378`), creates `<data-dir
 | `glm4moe` | GLM-4.5-Air (106B-A12B), GLM-4.5 / 4.6 / 4.7 MoE (sigmoid MoE + `exp_probs_b` bias + shared expert) | Resident + `StreamedMoe` | Byte-level BPE |
 | `gemma3` | Gemma 3 text (sliding-window + global) | Resident + `StreamedDense` | SentencePiece BPE (`llama`) |
 | `llama` | Llama 3.1 / 3.2, Mistral, DeepSeek-R1-Distill-Llama | Resident + `StreamedDense` | Byte-level BPE (`llama-bpe`/`llama3`) |
+| `bert` | BERT, BGE, E5, all-MiniLM (bidirectional post-LN GELU encoder, mean/CLS pooling) | Dedicated encoder (`embed` only) | Native WordPiece (`bert`) |
+| `nomic-bert` | Nomic Embed Text v1 / v1.5 (bidirectional fused-QKV NeoX RoPE + SwiGLU encoder) | Dedicated encoder (`embed` only) | Native WordPiece (`bert`) |
 
 Built-in chat templates: `gemma4-turns` (tools), `gpt-oss-harmony` (tools), `qwen3-chatml` (tools), `qwen35-chatml` (tools), `chatml` (tools), `deepseek-r1` (tools), `glm4` (tools), `minimax` (tools), `llama32-instruct` (tools), `gemma3-turns`, and `mistral-inst`. Unrecognized or malformed chat templates are refused explicitly.
 
 ### Quantization Formats
 
-- **Metal**: `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, `Q6_K`, `MXFP4`.
+- **Metal**: `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_K`, `IQ4_NL`, `IQ4_XS`, `MXFP4`.
 - **Host-streamed off-GPU tables**: `F8_E4M3` (plus all supported dequant types, e.g., `qwen4exp`, `gemma4`, and `deepseek41` `per_layer_token_embd.weight` — zero GPU VRAM).
-- **CPU (scalar oracle + aarch64 NEON)**: `F32`, `F16`, `BF16`, `F8_E4M3`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, `Q6_K`, `MXFP4`.
+- **CPU (scalar oracle + aarch64 NEON)**: `F32`, `F16`, `BF16`, `F8_E4M3`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_K`, `IQ4_NL`, `IQ4_XS`, `MXFP4`.
 - **Container**: single-file and multi-shard split GGUF (`-00001-of-0000N.gguf`).
-- **Unsupported (typed error)**: `Q2_K`, `Q3_K`, `Q8_K`, and `IQ*`.
+- **Unsupported (typed error)**: `IQ1_*`, `IQ2_*`, `IQ3_*`, `TQ*`.
 
 ### Runtime Features
 
@@ -109,9 +111,11 @@ Built-in chat templates: `gemma4-turns` (tools), `gpt-oss-harmony` (tools), `qwe
 - **KV cache precision (`--kv-precision`)**: `f16` (default), `f32`, or `q8_0` on Metal (46.9% KV memory savings vs. `f16`; adaptive chunking keeps attention score scratch ≤ 64 MiB at 16K–64K context).
 - **Prefix caching**: Live multi-turn continuation, partial-prefix LCP reuse (dense/windowed families), bounded host-RAM multi-conversation LRU snapshot cache (128 MiB / 8 slots, governor-evictable under memory pressure), bounded SHA-256-checksummed SSD cold tier (2 GiB / 64 entries, survives RAM eviction and restarts with bit-identical TTFT; `BAWLEY_PREFIX_DISK_BYTES` / `BAWLEY_PREFIX_DISK_DIR`), and chunk-boundary GDN restore (`qwen35`).
 - **Concurrent decode batching (`--decode-slots 1..=8`)**: Priced into admission upfront, 4×4 register-tiled small-batch `mul_mv`, per-member cancel, and mid-batch crash recovery.
-- **Speculative decoding**: Universal n-gram prompt lookup (`--speculative-lookup`), artifact-native MTP head (`--speculative`), and an extensible `SpeculativeDrafter` trait — token-identical at greedy (`temperature = 0`), exact Leviathan/Chen rejection sampling at `temperature > 0`, and per-Mac auto-calibrated draft caps persisted in `calibration.json`.
+- **Speculative decoding**: Universal n-gram prompt lookup (`--speculative-lookup`), artifact-native MTP head (`--speculative`), external small draft GGUF models (`--draft-model <model>`), and an extensible `SpeculativeDrafter` trait — token-identical at greedy (`temperature = 0`), exact Leviathan/Chen rejection sampling at `temperature > 0`, and per-Mac auto-calibrated draft caps persisted in `calibration.json`.
+- **Vision / multimodal inputs (`--mmproj`)**: Loads GGUF `mmproj` ViT projectors, decodes PNG/JPEG/WebP/BMP/GIF/TIFF/HEIC natively via Apple ImageIO (plus PPM P6), prefills vision embeddings directly into the Metal engine, and accepts multimodal image payloads on OpenAI `/v1/chat/completions`, Anthropic `/v1/messages`, Ollama `/api/chat` & `/api/generate`, and `bawley run --image`.
 - **Streaming execution (`StreamedDense` & `StreamedMoe`)**: `StreamedDense` holds leading layers resident and streams tail layers through a bounded GPU pool behind completion fences; `StreamedMoe` keeps all non-expert weights GPU-resident and streams routed MoE experts on demand through a bounded GPU LRU `ExpertCachePool` behind completion fences (exact top-K, zero dropped experts).
-- **Embeddings**: Final-norm last-token pooling on Metal (0 extra GPU bytes, preserves host-RAM prefix LRU) and CPU oracle.
+- **Embeddings**: Dedicated bidirectional encoders (`bert`, `nomic-bert`, `bge` with native WordPiece and Mean/CLS pooling) plus decoder final-norm last-token pooling on Metal (0 extra GPU bytes, preserves host-RAM prefix LRU) and CPU oracle.
+- **Hardening & Robustness**: Deterministic GGUF/Safetensors mutation & overflow fuzzing, SSD prefix-cache tamper/truncation/eviction soak, worker crash/pressure soak, and mid-stream SSE/NDJSON TCP disconnect recovery tests.
 - **Governor**: Driven by macOS memory-pressure and thermal signals; supports `--keep-alive` (`5m`, `0`, `forever`), per-request `keep_alive`/`ttl`, and `--max-loaded-models`.
 
 ### Workload Measurements (MacBook Air M3, 8 GB)
@@ -126,9 +130,8 @@ Built-in chat templates: `gemma4-turns` (tools), `gpt-oss-harmony` (tools), `qwe
 
 ### Roadmap / Not Built Yet
 
-- Dedicated bidirectional encoder adapters (e.g. `bert` / `nomic-bert`)
-- Vision / multimodal inputs
-- `Q2_K`, `Q3_K`, `Q8_K`, and `IQ*` quantizations
+- Sub-3-bit / ternary experimental quantizations (`IQ1_*`, `IQ2_*`, `IQ3_*`, `TQ*`)
+- Multi-tier hardware certification measurements on 16–64 GB Macs (harness shipped in `scripts/bench-multitier.sh`)
 
 ---
 
@@ -176,4 +179,5 @@ InferenceBackend (crates/backend)
 | `scripts/verify-harnesses.sh <model.gguf> [budget]` | Live Metal verification of all CLI commands and OpenAI/Anthropic/Ollama HTTP routes |
 | `scripts/fetch-llama.sh` | Builds pinned `llama.cpp` `b13122` + reference shim into `.deps/` (gitignored) |
 | `scripts/bench-baseline.sh <model.gguf>` | Paired ABBA benchmark comparing BawleyCore Metal vs. pinned `llama.cpp` Metal |
+| `scripts/bench-multitier.sh <model.gguf>` | Multi-tier Apple Silicon benchmark runner (baseline, `--draft-model`/`--speculative-lookup`, `q8_0` KV, optional `llama.cpp` pairing) |
 | `scripts/package-macos.sh` | Builds standalone Apple Silicon macOS release tarball + SHA-256 (`otool -L` system-only check) |

@@ -11,6 +11,7 @@
 //! added only after profiling identifies measurable gaps.
 
 pub mod completion;
+pub mod encoder;
 pub mod engine;
 pub mod forward;
 pub mod kernels;
@@ -23,6 +24,7 @@ pub mod qwen35_kv;
 pub mod qwen35_ops;
 pub mod tensor;
 pub mod tokenizer;
+pub mod vision;
 
 /// Deterministic sampling transforms and the RNG live in the backend
 /// contract (`bawley_backend::sampling`) so every engine selects tokens

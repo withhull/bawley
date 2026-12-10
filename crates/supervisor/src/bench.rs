@@ -179,6 +179,7 @@ pub fn run_standard_bench(
                 ignore_eos: options.ignore_eos,
                 keep_alive: None,
                 response_format: None,
+                images: Vec::new(),
             },
         )?;
 

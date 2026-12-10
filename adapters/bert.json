@@ -1,0 +1,45 @@
+{
+  "schema_version": 2,
+  "id": "bert",
+  "display_name": "BERT / BGE / E5 / MiniLM bidirectional encoder (GGUF)",
+  "family": "bert",
+  "architecture": "bert",
+  "traits": {
+    "dense": true,
+    "moe": false,
+    "hybrid_linear_attention": false,
+    "ternary_quantized": false
+  },
+  "status": "specified",
+  "certification": {
+    "state": "unmeasured",
+    "notes": [
+      "Dedicated bidirectional embedding encoder (BERT, BGE, E5, all-MiniLM).",
+      "Supports WordPiece tokenization, absolute positional + token-type embeddings, post-LayerNorm bidirectional attention, GELU FFN, and mean/CLS pooling."
+    ]
+  },
+  "required_kernels": ["K01", "K02", "K03", "K08"],
+  "required_transforms": [],
+  "metadata_requirements": [
+    { "key": "general.architecture", "kind": "string", "required": true },
+    { "key": "bert.block_count", "kind": "u32", "required": true },
+    { "key": "bert.context_length", "kind": "u32", "required": true },
+    { "key": "bert.embedding_length", "kind": "u32", "required": true },
+    { "key": "bert.attention.head_count", "kind": "u32", "required": true },
+    { "key": "bert.feed_forward_length", "kind": "u32", "required": true },
+    { "key": "bert.attention.layer_norm_epsilon", "kind": "f32", "required": false },
+    { "key": "bert.pooling_type", "kind": "u32", "required": false },
+    { "key": "general.name", "kind": "string", "required": false },
+    { "key": "tokenizer.ggml.tokens", "kind": "array", "required": true },
+    { "key": "tokenizer.ggml.model", "kind": "string", "required": false }
+  ],
+  "kv": {
+    "layers_key": "bert.block_count",
+    "head_count_key": "bert.attention.head_count",
+    "kv_head_count_key": "bert.attention.head_count",
+    "embedding_key": "bert.embedding_length"
+  },
+  "notes": [
+    "Encoder-only bidirectional architecture; serves embeddings via bawley embed, /v1/embeddings, and /api/embed, and refuses text generation explicitly."
+  ]
+}

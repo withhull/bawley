@@ -6831,3 +6831,589 @@ kernel void ch_mxfp4_row_indirect_f32(device const uchar *w [[buffer(0)]],
     const uint nib = elem < 16u ? (blk[1u + elem] & 0x0fu) : (blk[1u + elem - 16u] >> 4u);
     out[gid] = (float)CH_KVALUES_MXFP4[nib] * d;
 }
+
+/* ---------- Q2_K (10), Q3_K (11), Q8_K (15), IQ4_NL (20), IQ4_XS (23) ---------- */
+
+constant int8_t CH_KVALUES_IQ4NL[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113
+};
+
+static inline float ch_read_f16_le(const device uchar *p) {
+    ushort bits = (ushort)p[0] | ((ushort)p[1] << 8u);
+    return (float)as_type<half>(bits);
+}
+
+static inline float ch_read_f32_le(const device uchar *p) {
+    uint bits = (uint)p[0] | ((uint)p[1] << 8u) |
+                ((uint)p[2] << 16u) | ((uint)p[3] << 24u);
+    return as_type<float>(bits);
+}
+
+static inline int ch_q3k_scale(const device uchar *scales, uint is) {
+    uint raw;
+    if (is < 4u) {
+        raw = (uint)(scales[is] & 0x0fu) | (((uint)(scales[8u + is] & 0x03u)) << 4u);
+    } else if (is < 8u) {
+        raw = (uint)(scales[is] & 0x0fu) | (((uint)((scales[4u + is] >> 2u) & 0x03u)) << 4u);
+    } else if (is < 12u) {
+        raw = (uint)(scales[is - 8u] >> 4u) | (((uint)((scales[is] >> 4u) & 0x03u)) << 4u);
+    } else {
+        raw = (uint)(scales[is - 8u] >> 4u) | (((uint)((scales[is - 4u] >> 6u) & 0x03u)) << 4u);
+    }
+    return (int)raw - 32;
+}
+
+/* Q2_K (type 10): [uchar scales; 16][uchar qs; 64][half d][half dmin] = 84 B / 256 elems */
+kernel void ch_q2_k_gemv(device const uchar *w [[buffer(0)]],
+                         device const float *x [[buffer(1)]],
+                         device float *y [[buffer(2)]],
+                         constant uint &rows [[buffer(3)]],
+                         constant uint &cols [[buffer(4)]],
+                         uint tg [[threadgroup_position_in_grid]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+    if (tg >= rows) { return; }
+    const uint blocks = cols / 256u;
+    const size_t row_bytes = (size_t)blocks * 84u;
+    const device uchar *wrow = w + (size_t)tg * row_bytes;
+    float acc = 0.0f;
+    for (uint b = 0; b < blocks; ++b) {
+        const device uchar *blk = wrow + (size_t)b * 84u;
+        const device uchar *scales = blk;
+        const device uchar *qs = blk + 16u;
+        const float d = ch_read_f16_le(blk + 80u);
+        const float dmin = ch_read_f16_le(blk + 82u);
+        const device float *xb = x + (size_t)b * 256u;
+        const uchar q0 = qs[lane];
+        const uchar q1 = qs[32u + lane];
+        const uint hi16 = lane >= 16u ? 1u : 0u;
+        for (uint g = 0; g < 8u; ++g) {
+            const uchar qbyte = g < 4u ? q0 : q1;
+            const uint shift = 2u * (g & 3u);
+            const float q2 = (float)((qbyte >> shift) & 0x03u);
+            const uchar sb = scales[g * 2u + hi16];
+            const float val = d * (float)(sb & 0x0fu) * q2 - dmin * (float)(sb >> 4u);
+            acc += val * xb[g * 32u + lane];
+        }
+    }
+    const float total = simd_sum(acc);
+    if (lane == 0u) { y[tg] = total; }
+}
+
+kernel void ch_q2_k_gemm(device const uchar *w [[buffer(0)]],
+                         device const float *x [[buffer(1)]],
+                         device float *y [[buffer(2)]],
+                         constant uint &rows [[buffer(3)]],
+                         constant uint &cols [[buffer(4)]],
+                         constant uint &batch [[buffer(5)]],
+                         constant uint &x_off [[buffer(6)]],
+                         constant uint &y_off [[buffer(7)]],
+                         uint tg [[threadgroup_position_in_grid]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+    const uint row = tg / batch;
+    const uint b_tok = tg % batch;
+    if (row >= rows || b_tok >= batch) { return; }
+    const uint blocks = cols / 256u;
+    const size_t row_bytes = (size_t)blocks * 84u;
+    const device uchar *wrow = w + (size_t)row * row_bytes;
+    const device float *xt = x + (size_t)x_off + (size_t)b_tok * (size_t)cols;
+    float acc = 0.0f;
+    for (uint b = 0; b < blocks; ++b) {
+        const device uchar *blk = wrow + (size_t)b * 84u;
+        const device uchar *scales = blk;
+        const device uchar *qs = blk + 16u;
+        const float d = ch_read_f16_le(blk + 80u);
+        const float dmin = ch_read_f16_le(blk + 82u);
+        const device float *xb = xt + (size_t)b * 256u;
+        const uchar q0 = qs[lane];
+        const uchar q1 = qs[32u + lane];
+        const uint hi16 = lane >= 16u ? 1u : 0u;
+        for (uint g = 0; g < 8u; ++g) {
+            const uchar qbyte = g < 4u ? q0 : q1;
+            const uint shift = 2u * (g & 3u);
+            const float q2 = (float)((qbyte >> shift) & 0x03u);
+            const uchar sb = scales[g * 2u + hi16];
+            const float val = d * (float)(sb & 0x0fu) * q2 - dmin * (float)(sb >> 4u);
+            acc += val * xb[g * 32u + lane];
+        }
+    }
+    const float total = simd_sum(acc);
+    if (lane == 0u) {
+        y[(size_t)y_off + (size_t)b_tok * (size_t)rows + row] = total;
+    }
+}
+
+static inline float ch_q2_k_elem(const device uchar *blk, uint v) {
+    const uint half_idx = v / 128u;
+    const uint sub32 = (v % 128u) / 32u;
+    const uint in32 = v % 32u;
+    const uchar sb = blk[v / 16u];
+    const float d = ch_read_f16_le(blk + 80u);
+    const float dmin = ch_read_f16_le(blk + 82u);
+    const float q2 = (float)((blk[16u + 32u * half_idx + in32] >> (2u * sub32)) & 0x03u);
+    return d * (float)(sb & 0x0fu) * q2 - dmin * (float)(sb >> 4u);
+}
+
+kernel void ch_q2_k_row_f32(device const uchar *w [[buffer(0)]],
+                            device float *out [[buffer(1)]],
+                            constant uint &row [[buffer(2)]],
+                            constant uint &cols [[buffer(3)]],
+                            constant uint &out_off [[buffer(4)]],
+                            uint gid [[thread_position_in_grid]]) {
+    if (gid >= cols) { return; }
+    const uint blocks = cols / 256u;
+    const device uchar *blk = w + ((size_t)row * (size_t)blocks + gid / 256u) * 84u;
+    out[out_off + gid] = ch_q2_k_elem(blk, gid % 256u);
+}
+
+kernel void ch_q2_k_row_indirect_f32(device const uchar *w [[buffer(0)]],
+                                     device float *out [[buffer(1)]],
+                                     device const uint *ids [[buffer(2)]],
+                                     constant uint &slot [[buffer(3)]],
+                                     constant uint &rows [[buffer(4)]],
+                                     constant uint &cols [[buffer(5)]],
+                                     uint gid [[thread_position_in_grid]]) {
+    if (gid >= cols) { return; }
+    const uint row = ids[slot];
+    if (row >= rows) { out[gid] = 0.0f; return; }
+    const uint blocks = cols / 256u;
+    const device uchar *blk = w + ((size_t)row * (size_t)blocks + gid / 256u) * 84u;
+    out[gid] = ch_q2_k_elem(blk, gid % 256u);
+}
+
+/* Q3_K (type 11): [uchar hmask; 32][uchar qs; 64][uchar scales; 12][half d] = 110 B / 256 elems */
+kernel void ch_q3_k_gemv(device const uchar *w [[buffer(0)]],
+                         device const float *x [[buffer(1)]],
+                         device float *y [[buffer(2)]],
+                         constant uint &rows [[buffer(3)]],
+                         constant uint &cols [[buffer(4)]],
+                         uint tg [[threadgroup_position_in_grid]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+    if (tg >= rows) { return; }
+    const uint blocks = cols / 256u;
+    const size_t row_bytes = (size_t)blocks * 110u;
+    const device uchar *wrow = w + (size_t)tg * row_bytes;
+    float acc = 0.0f;
+    for (uint b = 0; b < blocks; ++b) {
+        const device uchar *blk = wrow + (size_t)b * 110u;
+        const uchar hm = blk[lane];
+        const uchar q0 = blk[32u + lane];
+        const uchar q1 = blk[64u + lane];
+        const device uchar *scales = blk + 96u;
+        const float d = ch_read_f16_le(blk + 108u);
+        const device float *xb = x + (size_t)b * 256u;
+        const uint hi16 = lane >= 16u ? 1u : 0u;
+        for (uint g = 0; g < 8u; ++g) {
+            const uchar qbyte = g < 4u ? q0 : q1;
+            const int q_low = (int)((qbyte >> (2u * (g & 3u))) & 0x03u);
+            const int q3 = q_low - (((hm >> g) & 1u) ? 0 : 4);
+            const int sc = ch_q3k_scale(scales, g * 2u + hi16);
+            acc += (d * (float)sc * (float)q3) * xb[g * 32u + lane];
+        }
+    }
+    const float total = simd_sum(acc);
+    if (lane == 0u) { y[tg] = total; }
+}
+
+kernel void ch_q3_k_gemm(device const uchar *w [[buffer(0)]],
+                         device const float *x [[buffer(1)]],
+                         device float *y [[buffer(2)]],
+                         constant uint &rows [[buffer(3)]],
+                         constant uint &cols [[buffer(4)]],
+                         constant uint &batch [[buffer(5)]],
+                         constant uint &x_off [[buffer(6)]],
+                         constant uint &y_off [[buffer(7)]],
+                         uint tg [[threadgroup_position_in_grid]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+    const uint row = tg / batch;
+    const uint b_tok = tg % batch;
+    if (row >= rows || b_tok >= batch) { return; }
+    const uint blocks = cols / 256u;
+    const size_t row_bytes = (size_t)blocks * 110u;
+    const device uchar *wrow = w + (size_t)row * row_bytes;
+    const device float *xt = x + (size_t)x_off + (size_t)b_tok * (size_t)cols;
+    float acc = 0.0f;
+    for (uint b = 0; b < blocks; ++b) {
+        const device uchar *blk = wrow + (size_t)b * 110u;
+        const uchar hm = blk[lane];
+        const uchar q0 = blk[32u + lane];
+        const uchar q1 = blk[64u + lane];
+        const device uchar *scales = blk + 96u;
+        const float d = ch_read_f16_le(blk + 108u);
+        const device float *xb = xt + (size_t)b * 256u;
+        const uint hi16 = lane >= 16u ? 1u : 0u;
+        for (uint g = 0; g < 8u; ++g) {
+            const uchar qbyte = g < 4u ? q0 : q1;
+            const int q_low = (int)((qbyte >> (2u * (g & 3u))) & 0x03u);
+            const int q3 = q_low - (((hm >> g) & 1u) ? 0 : 4);
+            const int sc = ch_q3k_scale(scales, g * 2u + hi16);
+            acc += (d * (float)sc * (float)q3) * xb[g * 32u + lane];
+        }
+    }
+    const float total = simd_sum(acc);
+    if (lane == 0u) {
+        y[(size_t)y_off + (size_t)b_tok * (size_t)rows + row] = total;
+    }
+}
+
+static inline float ch_q3_k_elem(const device uchar *blk, uint v) {
+    const uint half_idx = v / 128u;
+    const uint sub32 = (v % 128u) / 32u;
+    const uint in32 = v % 32u;
+    const uint hbit = (blk[in32] >> (v / 32u)) & 1u;
+    const int q_low = (int)((blk[32u + 32u * half_idx + in32] >> (2u * sub32)) & 0x03u);
+    const int q3 = q_low - (hbit ? 0 : 4);
+    const int sc = ch_q3k_scale(blk + 96u, v / 16u);
+    return ch_read_f16_le(blk + 108u) * (float)sc * (float)q3;
+}
+
+kernel void ch_q3_k_row_f32(device const uchar *w [[buffer(0)]],
+                            device float *out [[buffer(1)]],
+                            constant uint &row [[buffer(2)]],
+                            constant uint &cols [[buffer(3)]],
+                            constant uint &out_off [[buffer(4)]],
+                            uint gid [[thread_position_in_grid]]) {
+    if (gid >= cols) { return; }
+    const uint blocks = cols / 256u;
+    const device uchar *blk = w + ((size_t)row * (size_t)blocks + gid / 256u) * 110u;
+    out[out_off + gid] = ch_q3_k_elem(blk, gid % 256u);
+}
+
+kernel void ch_q3_k_row_indirect_f32(device const uchar *w [[buffer(0)]],
+                                     device float *out [[buffer(1)]],
+                                     device const uint *ids [[buffer(2)]],
+                                     constant uint &slot [[buffer(3)]],
+                                     constant uint &rows [[buffer(4)]],
+                                     constant uint &cols [[buffer(5)]],
+                                     uint gid [[thread_position_in_grid]]) {
+    if (gid >= cols) { return; }
+    const uint row = ids[slot];
+    if (row >= rows) { out[gid] = 0.0f; return; }
+    const uint blocks = cols / 256u;
+    const device uchar *blk = w + ((size_t)row * (size_t)blocks + gid / 256u) * 110u;
+    out[gid] = ch_q3_k_elem(blk, gid % 256u);
+}
+
+/* Q8_K (type 15): [float d][char qs; 256][short bsums; 16] = 292 B / 256 elems */
+kernel void ch_q8_k_gemv(device const uchar *w [[buffer(0)]],
+                         device const float *x [[buffer(1)]],
+                         device float *y [[buffer(2)]],
+                         constant uint &rows [[buffer(3)]],
+                         constant uint &cols [[buffer(4)]],
+                         uint tg [[threadgroup_position_in_grid]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+    if (tg >= rows) { return; }
+    const uint blocks = cols / 256u;
+    const size_t row_bytes = (size_t)blocks * 292u;
+    const device uchar *wrow = w + (size_t)tg * row_bytes;
+    float acc = 0.0f;
+    for (uint b = 0; b < blocks; ++b) {
+        const device uchar *blk = wrow + (size_t)b * 292u;
+        const float d = ch_read_f32_le(blk);
+        const device char *qs = (const device char *)(blk + 4u);
+        const device float *xb = x + (size_t)b * 256u;
+        float s = 0.0f;
+        for (uint g = 0; g < 8u; ++g) {
+            const uint v = g * 32u + lane;
+            s += (float)qs[v] * xb[v];
+        }
+        acc += d * s;
+    }
+    const float total = simd_sum(acc);
+    if (lane == 0u) { y[tg] = total; }
+}
+
+kernel void ch_q8_k_gemm(device const uchar *w [[buffer(0)]],
+                         device const float *x [[buffer(1)]],
+                         device float *y [[buffer(2)]],
+                         constant uint &rows [[buffer(3)]],
+                         constant uint &cols [[buffer(4)]],
+                         constant uint &batch [[buffer(5)]],
+                         constant uint &x_off [[buffer(6)]],
+                         constant uint &y_off [[buffer(7)]],
+                         uint tg [[threadgroup_position_in_grid]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+    const uint row = tg / batch;
+    const uint b_tok = tg % batch;
+    if (row >= rows || b_tok >= batch) { return; }
+    const uint blocks = cols / 256u;
+    const size_t row_bytes = (size_t)blocks * 292u;
+    const device uchar *wrow = w + (size_t)row * row_bytes;
+    const device float *xt = x + (size_t)x_off + (size_t)b_tok * (size_t)cols;
+    float acc = 0.0f;
+    for (uint b = 0; b < blocks; ++b) {
+        const device uchar *blk = wrow + (size_t)b * 292u;
+        const float d = ch_read_f32_le(blk);
+        const device char *qs = (const device char *)(blk + 4u);
+        const device float *xb = xt + (size_t)b * 256u;
+        float s = 0.0f;
+        for (uint g = 0; g < 8u; ++g) {
+            const uint v = g * 32u + lane;
+            s += (float)qs[v] * xb[v];
+        }
+        acc += d * s;
+    }
+    const float total = simd_sum(acc);
+    if (lane == 0u) {
+        y[(size_t)y_off + (size_t)b_tok * (size_t)rows + row] = total;
+    }
+}
+
+kernel void ch_q8_k_row_f32(device const uchar *w [[buffer(0)]],
+                            device float *out [[buffer(1)]],
+                            constant uint &row [[buffer(2)]],
+                            constant uint &cols [[buffer(3)]],
+                            constant uint &out_off [[buffer(4)]],
+                            uint gid [[thread_position_in_grid]]) {
+    if (gid >= cols) { return; }
+    const uint blocks = cols / 256u;
+    const device uchar *blk = w + ((size_t)row * (size_t)blocks + gid / 256u) * 292u;
+    const float d = ch_read_f32_le(blk);
+    out[out_off + gid] = d * (float)((char)blk[4u + (gid % 256u)]);
+}
+
+kernel void ch_q8_k_row_indirect_f32(device const uchar *w [[buffer(0)]],
+                                     device float *out [[buffer(1)]],
+                                     device const uint *ids [[buffer(2)]],
+                                     constant uint &slot [[buffer(3)]],
+                                     constant uint &rows [[buffer(4)]],
+                                     constant uint &cols [[buffer(5)]],
+                                     uint gid [[thread_position_in_grid]]) {
+    if (gid >= cols) { return; }
+    const uint row = ids[slot];
+    if (row >= rows) { out[gid] = 0.0f; return; }
+    const uint blocks = cols / 256u;
+    const device uchar *blk = w + ((size_t)row * (size_t)blocks + gid / 256u) * 292u;
+    const float d = ch_read_f32_le(blk);
+    out[gid] = d * (float)((char)blk[4u + (gid % 256u)]);
+}
+
+/* IQ4_NL (type 20): [half d][uchar qs; 16] = 18 B / 32 elems */
+kernel void ch_iq4_nl_gemv(device const uchar *w [[buffer(0)]],
+                           device const float *x [[buffer(1)]],
+                           device float *y [[buffer(2)]],
+                           constant uint &rows [[buffer(3)]],
+                           constant uint &cols [[buffer(4)]],
+                           uint tg [[threadgroup_position_in_grid]],
+                           uint sg [[simdgroup_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+    const uint blocks = cols / 32u;
+    const size_t row_bytes = (size_t)blocks * 18u;
+    const uint first = (tg * CH_Q8_SG + sg) * CH_Q8_ROWS;
+    if (first >= rows) { return; }
+    const uint sub = lane % 4u;
+    const uint lane_blk = lane / 4u;
+    const uint j0 = (sub % 2u) * 8u;
+    const bool hi = sub >= 2u;
+
+    float acc[CH_Q8_ROWS] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint b = lane_blk; b < blocks; b += 8u) {
+        const device float *xb = x + (size_t)b * 32u + sub * 8u;
+        float xv[8];
+        for (uint k = 0; k < 8u; ++k) { xv[k] = xb[k]; }
+        for (uint r = 0; r < CH_Q8_ROWS; ++r) {
+            const uint row = first + r;
+            if (row >= rows) { break; }
+            const device uchar *blk = w + (size_t)row * row_bytes + (size_t)b * 18u;
+            const float d = ch_read_f16_le(blk);
+            const device uchar *qs = blk + 2u;
+            float s = 0.0f;
+            for (uint k = 0; k < 8u; ++k) {
+                const uint j = j0 + k;
+                const uint nib = hi ? (qs[j] >> 4u) : (qs[j] & 0x0fu);
+                s += ((float)CH_KVALUES_IQ4NL[nib] * d) * xv[k];
+            }
+            acc[r] += s;
+        }
+    }
+    for (uint r = 0; r < CH_Q8_ROWS; ++r) {
+        const float total = simd_sum(acc[r]);
+        const uint row = first + r;
+        if (lane == 0u && row < rows) { y[row] = total; }
+    }
+}
+
+kernel void ch_iq4_nl_gemm(device const uchar *w [[buffer(0)]],
+                           device const float *x [[buffer(1)]],
+                           device float *y [[buffer(2)]],
+                           constant uint &rows [[buffer(3)]],
+                           constant uint &cols [[buffer(4)]],
+                           constant uint &batch [[buffer(5)]],
+                           constant uint &x_off [[buffer(6)]],
+                           constant uint &y_off [[buffer(7)]],
+                           uint tg [[threadgroup_position_in_grid]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+    const uint row = tg / batch;
+    const uint b_tok = tg % batch;
+    if (row >= rows || b_tok >= batch) { return; }
+    const uint blocks = cols / 32u;
+    const size_t row_bytes = (size_t)blocks * 18u;
+    const device uchar *wrow = w + (size_t)row * row_bytes;
+    const device float *xt = x + (size_t)x_off + (size_t)b_tok * (size_t)cols;
+    const uint sub = lane % 4u;
+    const uint lane_blk = lane / 4u;
+    const uint j0 = (sub % 2u) * 8u;
+    const bool hi = sub >= 2u;
+    float acc = 0.0f;
+    for (uint b = lane_blk; b < blocks; b += 8u) {
+        const device float *xb = xt + (size_t)b * 32u + sub * 8u;
+        const device uchar *blk = wrow + (size_t)b * 18u;
+        const float d = ch_read_f16_le(blk);
+        const device uchar *qs = blk + 2u;
+        for (uint k = 0; k < 8u; ++k) {
+            const uint j = j0 + k;
+            const uint nib = hi ? (qs[j] >> 4u) : (qs[j] & 0x0fu);
+            acc += ((float)CH_KVALUES_IQ4NL[nib] * d) * xb[k];
+        }
+    }
+    const float total = simd_sum(acc);
+    if (lane == 0u) {
+        y[(size_t)y_off + (size_t)b_tok * (size_t)rows + row] = total;
+    }
+}
+
+kernel void ch_iq4_nl_row_f32(device const uchar *w [[buffer(0)]],
+                              device float *out [[buffer(1)]],
+                              constant uint &row [[buffer(2)]],
+                              constant uint &cols [[buffer(3)]],
+                              constant uint &out_off [[buffer(4)]],
+                              uint gid [[thread_position_in_grid]]) {
+    if (gid >= cols) { return; }
+    const uint blocks = cols / 32u;
+    const device uchar *blk = w + ((size_t)row * (size_t)blocks + gid / 32u) * 18u;
+    const float d = ch_read_f16_le(blk);
+    const uint elem = gid % 32u;
+    const uint nib = elem < 16u ? (blk[2u + elem] & 0x0fu) : (blk[2u + elem - 16u] >> 4u);
+    out[out_off + gid] = (float)CH_KVALUES_IQ4NL[nib] * d;
+}
+
+kernel void ch_iq4_nl_row_indirect_f32(device const uchar *w [[buffer(0)]],
+                                       device float *out [[buffer(1)]],
+                                       device const uint *ids [[buffer(2)]],
+                                       constant uint &slot [[buffer(3)]],
+                                       constant uint &rows [[buffer(4)]],
+                                       constant uint &cols [[buffer(5)]],
+                                       uint gid [[thread_position_in_grid]]) {
+    if (gid >= cols) { return; }
+    const uint row = ids[slot];
+    if (row >= rows) { out[gid] = 0.0f; return; }
+    const uint blocks = cols / 32u;
+    const device uchar *blk = w + ((size_t)row * (size_t)blocks + gid / 32u) * 18u;
+    const float d = ch_read_f16_le(blk);
+    const uint elem = gid % 32u;
+    const uint nib = elem < 16u ? (blk[2u + elem] & 0x0fu) : (blk[2u + elem - 16u] >> 4u);
+    out[gid] = (float)CH_KVALUES_IQ4NL[nib] * d;
+}
+
+/* IQ4_XS (type 23): [half d][ushort scales_h][uchar scales_l; 4][uchar qs; 128] = 136 B / 256 elems */
+kernel void ch_iq4_xs_gemv(device const uchar *w [[buffer(0)]],
+                           device const float *x [[buffer(1)]],
+                           device float *y [[buffer(2)]],
+                           constant uint &rows [[buffer(3)]],
+                           constant uint &cols [[buffer(4)]],
+                           uint tg [[threadgroup_position_in_grid]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+    if (tg >= rows) { return; }
+    const uint blocks = cols / 256u;
+    const size_t row_bytes = (size_t)blocks * 136u;
+    const device uchar *wrow = w + (size_t)tg * row_bytes;
+    float acc = 0.0f;
+    for (uint b = 0; b < blocks; ++b) {
+        const device uchar *blk = wrow + (size_t)b * 136u;
+        const float d = ch_read_f16_le(blk);
+        const ushort scales_h = (ushort)blk[2] | ((ushort)blk[3] << 8u);
+        const device uchar *scales_l = blk + 4u;
+        const device uchar *qs = blk + 8u;
+        const device float *xb = x + (size_t)b * 256u;
+        for (uint ib = 0; ib < 8u; ++ib) {
+            const uint ls = (uint)((scales_l[ib >> 1u] >> (4u * (ib & 1u))) & 0x0fu) |
+                            (((uint)((scales_h >> (2u * ib)) & 0x03u)) << 4u);
+            const float dl = d * (float)((int)ls - 32);
+            const device uchar *q = qs + 16u * ib;
+            const uint nib = lane < 16u ? (q[lane] & 0x0fu) : (q[lane - 16u] >> 4u);
+            acc += (dl * (float)CH_KVALUES_IQ4NL[nib]) * xb[ib * 32u + lane];
+        }
+    }
+    const float total = simd_sum(acc);
+    if (lane == 0u) { y[tg] = total; }
+}
+
+kernel void ch_iq4_xs_gemm(device const uchar *w [[buffer(0)]],
+                           device const float *x [[buffer(1)]],
+                           device float *y [[buffer(2)]],
+                           constant uint &rows [[buffer(3)]],
+                           constant uint &cols [[buffer(4)]],
+                           constant uint &batch [[buffer(5)]],
+                           constant uint &x_off [[buffer(6)]],
+                           constant uint &y_off [[buffer(7)]],
+                           uint tg [[threadgroup_position_in_grid]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+    const uint row = tg / batch;
+    const uint b_tok = tg % batch;
+    if (row >= rows || b_tok >= batch) { return; }
+    const uint blocks = cols / 256u;
+    const size_t row_bytes = (size_t)blocks * 136u;
+    const device uchar *wrow = w + (size_t)row * row_bytes;
+    const device float *xt = x + (size_t)x_off + (size_t)b_tok * (size_t)cols;
+    float acc = 0.0f;
+    for (uint b = 0; b < blocks; ++b) {
+        const device uchar *blk = wrow + (size_t)b * 136u;
+        const float d = ch_read_f16_le(blk);
+        const ushort scales_h = (ushort)blk[2] | ((ushort)blk[3] << 8u);
+        const device uchar *scales_l = blk + 4u;
+        const device uchar *qs = blk + 8u;
+        const device float *xb = xt + (size_t)b * 256u;
+        for (uint ib = 0; ib < 8u; ++ib) {
+            const uint ls = (uint)((scales_l[ib >> 1u] >> (4u * (ib & 1u))) & 0x0fu) |
+                            (((uint)((scales_h >> (2u * ib)) & 0x03u)) << 4u);
+            const float dl = d * (float)((int)ls - 32);
+            const device uchar *q = qs + 16u * ib;
+            const uint nib = lane < 16u ? (q[lane] & 0x0fu) : (q[lane - 16u] >> 4u);
+            acc += (dl * (float)CH_KVALUES_IQ4NL[nib]) * xb[ib * 32u + lane];
+        }
+    }
+    const float total = simd_sum(acc);
+    if (lane == 0u) {
+        y[(size_t)y_off + (size_t)b_tok * (size_t)rows + row] = total;
+    }
+}
+
+static inline float ch_iq4_xs_elem(const device uchar *blk, uint v) {
+    const float d = ch_read_f16_le(blk);
+    const ushort scales_h = (ushort)blk[2] | ((ushort)blk[3] << 8u);
+    const uint ib = v / 32u;
+    const uint in32 = v % 32u;
+    const uint ls = (uint)((blk[4u + (ib >> 1u)] >> (4u * (ib & 1u))) & 0x0fu) |
+                    (((uint)((scales_h >> (2u * ib)) & 0x03u)) << 4u);
+    const float dl = d * (float)((int)ls - 32);
+    const device uchar *q = blk + 8u + 16u * ib;
+    const uint nib = in32 < 16u ? (q[in32] & 0x0fu) : (q[in32 - 16u] >> 4u);
+    return dl * (float)CH_KVALUES_IQ4NL[nib];
+}
+
+kernel void ch_iq4_xs_row_f32(device const uchar *w [[buffer(0)]],
+                              device float *out [[buffer(1)]],
+                              constant uint &row [[buffer(2)]],
+                              constant uint &cols [[buffer(3)]],
+                              constant uint &out_off [[buffer(4)]],
+                              uint gid [[thread_position_in_grid]]) {
+    if (gid >= cols) { return; }
+    const uint blocks = cols / 256u;
+    const device uchar *blk = w + ((size_t)row * (size_t)blocks + gid / 256u) * 136u;
+    out[out_off + gid] = ch_iq4_xs_elem(blk, gid % 256u);
+}
+
+kernel void ch_iq4_xs_row_indirect_f32(device const uchar *w [[buffer(0)]],
+                                       device float *out [[buffer(1)]],
+                                       device const uint *ids [[buffer(2)]],
+                                       constant uint &slot [[buffer(3)]],
+                                       constant uint &rows [[buffer(4)]],
+                                       constant uint &cols [[buffer(5)]],
+                                       uint gid [[thread_position_in_grid]]) {
+    if (gid >= cols) { return; }
+    const uint row = ids[slot];
+    if (row >= rows) { out[gid] = 0.0f; return; }
+    const uint blocks = cols / 256u;
+    const device uchar *blk = w + ((size_t)row * (size_t)blocks + gid / 256u) * 136u;
+    out[gid] = ch_iq4_xs_elem(blk, gid % 256u);
+}

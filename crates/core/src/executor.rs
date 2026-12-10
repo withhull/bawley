@@ -96,6 +96,15 @@ struct BawleyCoreOptions {
     /// `prefix_cache` in this build.
     #[serde(default)]
     decode_slots: Option<u32>,
+    /// External small draft GGUF model path for speculative decoding
+    /// (ADR-014 item 3): token-identical greedy + exact Leviathan/Chen
+    /// stochastic rejection sampling at temperature > 0.
+    #[serde(default)]
+    draft_model: Option<String>,
+    /// Optional GGUF multimodal vision projector (`mmproj`) path for image
+    /// inputs on OpenAI/Anthropic/Ollama APIs and CLI.
+    #[serde(default)]
+    mmproj: Option<String>,
 }
 
 struct Loaded {
@@ -129,6 +138,12 @@ struct Loaded {
 struct EngineLoaded {
     /// The graph executed by the unified engine.
     model: EngineModel,
+    /// Optional external small draft model for speculative decoding
+    /// (`--draft-model`), vocabulary-verified and budget-checked at load.
+    draft_model: Option<EngineModel>,
+    /// Optional multimodal vision encoder (`--mmproj`) producing
+    /// `[n_patches, hidden]` image embeddings for `EngineModel::prefill_embeds`.
+    vision: Option<crate::vision::VisionEncoder>,
     /// Declared KV cache precision of the attention layers.
     kv: KvCache,
     /// Kernel identity reported in records.
@@ -161,6 +176,8 @@ pub struct BawleyCore {
     /// A model served by the unified engine on Metal (qwen35, and dense
     /// qwen3 with `--kernels metal`).
     engine: Option<EngineLoaded>,
+    /// Dedicated bidirectional embedding encoder (`bert` / `nomic-bert`).
+    encoder: Option<crate::encoder::BidirectionalEncoder>,
     /// Optional artificial per-token pacing (tests only; real forward work is
     /// its own pacing).
     pub per_token_delay: Duration,
@@ -181,6 +198,7 @@ impl BawleyCore {
         Self {
             loaded: None,
             engine: None,
+            encoder: None,
             per_token_delay: Duration::ZERO,
             trim_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             applied_trim_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -188,7 +206,7 @@ impl BawleyCore {
     }
 
     pub fn is_loaded(&self) -> bool {
-        self.loaded.is_some() || self.engine.is_some()
+        self.loaded.is_some() || self.engine.is_some() || self.encoder.is_some()
     }
 
     /// Applies a pending cache trim if the governor asked for one; returns
@@ -383,6 +401,26 @@ impl InferenceBackend for BawleyCore {
                 "speculative (MTP) and speculative_lookup cannot be enabled together",
             ));
         }
+        if opts.draft_model.is_some() {
+            if !metal_mode {
+                return Err(BawleyError::new(
+                    ErrorCode::InvalidRequest,
+                    "draft_model applies only to the Metal kernel path",
+                ));
+            }
+            if opts.speculative == Some(true) || opts.speculative_lookup == Some(true) {
+                return Err(BawleyError::new(
+                    ErrorCode::InvalidRequest,
+                    "draft_model cannot be combined with speculative (MTP) or speculative_lookup",
+                ));
+            }
+            if opts.decode_slots.is_some_and(|s| s > 1) {
+                return Err(BawleyError::new(
+                    ErrorCode::InvalidRequest,
+                    "draft_model cannot be combined with decode_slots > 1",
+                ));
+            }
+        }
         if metal_mode && storage_selection != StorageSelection::Auto {
             return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
@@ -557,6 +595,24 @@ impl InferenceBackend for BawleyCore {
             }
         }
         let payload: u64 = insp.tensors.iter().map(|t| t.byte_size).sum();
+        if matches!(insp.arch_id().as_deref(), Some("bert" | "nomic-bert")) {
+            let enc = crate::encoder::BidirectionalEncoder::load(
+                &insp,
+                path,
+                plan.context.total_context as usize,
+            )?;
+            let note = format!(
+                "bawleycore: dedicated bidirectional embedding encoder ({}, {} layers, hidden {}, {} weights)",
+                enc.architecture(),
+                enc.layer_count(),
+                enc.hidden(),
+                Bytes(enc.weight_bytes())
+            );
+            self.loaded = None;
+            self.engine = None;
+            self.encoder = Some(enc);
+            return Ok(note);
+        }
         if insp.arch_id().as_deref() == Some("qwen35") {
             let note = self.load_qwen35(
                 plan,
@@ -570,6 +626,8 @@ impl InferenceBackend for BawleyCore {
                     content_verified,
                     counters,
                     load_start,
+                    draft_model: opts.draft_model.clone(),
+                    mmproj: opts.mmproj.clone(),
                 },
             )?;
             return Ok(note);
@@ -587,6 +645,8 @@ impl InferenceBackend for BawleyCore {
                     content_verified,
                     counters,
                     load_start,
+                    draft_model: opts.draft_model.clone(),
+                    mmproj: opts.mmproj.clone(),
                 },
             );
         }
@@ -603,6 +663,8 @@ impl InferenceBackend for BawleyCore {
                     content_verified,
                     counters,
                     load_start,
+                    draft_model: opts.draft_model.clone(),
+                    mmproj: opts.mmproj.clone(),
                 },
             );
         }
@@ -619,6 +681,8 @@ impl InferenceBackend for BawleyCore {
                     content_verified,
                     counters,
                     load_start,
+                    draft_model: opts.draft_model.clone(),
+                    mmproj: opts.mmproj.clone(),
                 },
             );
         }
@@ -656,6 +720,8 @@ impl InferenceBackend for BawleyCore {
                     content_verified,
                     counters,
                     load_start,
+                    draft_model: opts.draft_model.clone(),
+                    mmproj: opts.mmproj.clone(),
                 },
             );
         }
@@ -672,6 +738,8 @@ impl InferenceBackend for BawleyCore {
                     content_verified,
                     counters,
                     load_start,
+                    draft_model: opts.draft_model.clone(),
+                    mmproj: opts.mmproj.clone(),
                 },
             );
         }
@@ -688,6 +756,8 @@ impl InferenceBackend for BawleyCore {
                     content_verified,
                     counters,
                     load_start,
+                    draft_model: opts.draft_model.clone(),
+                    mmproj: opts.mmproj.clone(),
                 },
             );
         }
@@ -704,6 +774,8 @@ impl InferenceBackend for BawleyCore {
                     content_verified,
                     counters,
                     load_start,
+                    draft_model: opts.draft_model.clone(),
+                    mmproj: opts.mmproj.clone(),
                 },
             );
         }
@@ -722,6 +794,8 @@ impl InferenceBackend for BawleyCore {
                     content_verified,
                     counters,
                     load_start,
+                    draft_model: opts.draft_model.clone(),
+                    mmproj: opts.mmproj.clone(),
                 },
             );
         }
@@ -861,6 +935,16 @@ impl InferenceBackend for BawleyCore {
     }
 
     fn generate(&mut self, req: &GenerateRequest, ctl: &mut GenControl<'_>) -> Result<GenOutcome> {
+        if let Some(enc) = &self.encoder {
+            return Err(BawleyError::new(
+                ErrorCode::InvalidRequest,
+                format!(
+                    "model architecture '{}' is a bidirectional embedding encoder and does not support text generation",
+                    enc.architecture()
+                ),
+            )
+            .with_action("Use `bawley embed`, `/v1/embeddings`, or `/api/embed` instead."));
+        }
         let context_total = match (&self.loaded, &self.engine) {
             (Some(l), _) => l.context_total,
             (None, Some(h)) => h.context_total,
@@ -895,6 +979,53 @@ impl InferenceBackend for BawleyCore {
         }
 
         if let Some(hybrid) = &self.engine {
+            if !req.images.is_empty() {
+                let Some(vision) = hybrid.vision.as_ref() else {
+                    return Err(BawleyError::new(
+                        ErrorCode::InvalidRequest,
+                        "image inputs require loading a vision projector (--mmproj <mmproj.gguf>)",
+                    )
+                    .with_action("Pass --mmproj <path/to/mmproj.gguf> when loading the model."));
+                };
+                let mut total_img_tokens = 0usize;
+                let mut all_embeds: Vec<f32> = Vec::new();
+                for img_bytes in &req.images {
+                    let (n_toks, embeds) = vision.encode_image(img_bytes)?;
+                    total_img_tokens += n_toks;
+                    all_embeds.extend_from_slice(&embeds);
+                }
+                if (total_img_tokens as u64) + prompt_len + req.max_output_tokens > context_total {
+                    return Err(BawleyError::new(
+                        ErrorCode::ContextExceedsBudget,
+                        format!(
+                            "image tokens ({total_img_tokens}) + prompt ({prompt_len}) + max output ({}) exceeds admitted context {context_total}",
+                            req.max_output_tokens
+                        ),
+                    ));
+                }
+                hybrid.model.reset()?;
+                hybrid.last_prefix_hit.store(0, Ordering::Relaxed);
+                hybrid
+                    .session_kv_bytes
+                    .store(hybrid.alloc.state, Ordering::Relaxed);
+                let mut discard = Vec::new();
+                hybrid
+                    .model
+                    .prefill_embeds(&all_embeds, total_img_tokens, false, &mut discard)?;
+                let mut engine = StepEngine::Engine {
+                    model: &hybrid.model,
+                };
+                let spec = SessionSpec {
+                    tokenizer: &hybrid.tokenizer,
+                    eos_token_id: hybrid.eos_token_id,
+                    prefill_batch: hybrid.model.prefill_batch(),
+                    start: 0,
+                    pos_offset: total_img_tokens,
+                    per_token_delay: self.per_token_delay,
+                    draft_model: None,
+                };
+                return run_session(&mut engine, &spec, req, ctl);
+            }
             // Every request starts from a reset session, except that with
             // the prefix cache a prompt extending the snapshotted prefix
             // resumes from the snapshot (state that is exactly what a cold
@@ -914,7 +1045,9 @@ impl InferenceBackend for BawleyCore {
                 eos_token_id: hybrid.eos_token_id,
                 prefill_batch: hybrid.model.prefill_batch(),
                 start,
+                pos_offset: 0,
                 per_token_delay: self.per_token_delay,
+                draft_model: hybrid.draft_model.as_ref(),
             };
             return run_session(&mut engine, &spec, req, ctl);
         }
@@ -924,6 +1057,12 @@ impl InferenceBackend for BawleyCore {
                 "bawleycore has no loaded artifact",
             ));
         };
+        if !req.images.is_empty() {
+            return Err(BawleyError::new(
+                ErrorCode::InvalidRequest,
+                "image inputs require the Metal engine with --mmproj <mmproj.gguf>",
+            ));
+        }
         // Control closure for the forward loops: services external input
         // (poll) and applies governor-ordered cache trims at safe points.
         // `poll` is copied out so the closure never borrows `ctl` mutably.
@@ -967,7 +1106,9 @@ impl InferenceBackend for BawleyCore {
             eos_token_id: loaded.weights.cfg.eos_token_id,
             prefill_batch: 1,
             start: 0,
+            pos_offset: 0,
             per_token_delay: self.per_token_delay,
+            draft_model: None,
         };
         run_session(&mut engine, &spec, req, ctl)
     }
@@ -1129,6 +1270,9 @@ impl InferenceBackend for BawleyCore {
     }
 
     fn embed(&mut self, tokens: &[u32], normalize: bool) -> Result<Vec<f32>> {
+        if let Some(enc) = &self.encoder {
+            return enc.embed_tokens(tokens, normalize);
+        }
         if let Some(hybrid) = &self.engine {
             return hybrid.model.embed_tokens(tokens, normalize);
         }
@@ -1239,6 +1383,7 @@ impl InferenceBackend for BawleyCore {
 
     fn shutdown(&mut self) {
         self.engine = None;
+        self.encoder = None;
         if let Some(loaded) = self.loaded.take() {
             loaded.loader.evict_all();
             // Leases must have drained; anything left would be a bug.
@@ -1255,7 +1400,12 @@ struct SessionSpec<'a> {
     /// Prompt positions already in the session (a prefix-cache hit);
     /// prefill starts here.
     start: usize,
+    /// Leading positions already occupied by multimodal image embeddings.
+    pos_offset: usize,
     per_token_delay: Duration,
+    /// Optional external draft model (`--draft-model`) for lossless greedy and
+    /// exact stochastic rejection sampling.
+    draft_model: Option<&'a EngineModel>,
 }
 
 /// The request loop shared by every model family: chunked prefill, typed
@@ -1315,9 +1465,15 @@ fn run_session(
     // at temperature > 0 (when `device_greedy` is false).
     let mut sampled_next: Option<u32> = None;
     // Universal n-gram lookup speculation history (prompt + emitted tokens);
-    // works for both greedy (token-identical) and temperature > 0 (exact
-    // Leviathan/Chen rejection sampling) whenever no grammar constraint is active.
-    let use_lookup = constraint.is_none()
+    // disabled when an external draft model is attached (external drafter
+    // takes precedence).
+    let use_lookup = spec.draft_model.is_none()
+        && constraint.is_none()
+        && engine
+            .engine_model()
+            .is_some_and(|m| m.can_lookup_speculate());
+    let use_external_draft = spec.draft_model.is_some()
+        && constraint.is_none()
         && engine
             .engine_model()
             .is_some_and(|m| m.can_lookup_speculate());
@@ -1328,6 +1484,21 @@ fn run_session(
         Vec::new()
     };
     let prompt_tokens = &req.prompt_tokens;
+    // Sync external draft model KV cache to `prompt_tokens` up front.
+    if use_external_draft {
+        if let Some(draft) = spec.draft_model {
+            let d_start = draft.begin_request(prompt_tokens)?;
+            let d_batch = draft.prefill_batch();
+            let mut d_pos = d_start;
+            let mut d_logits_discard = Vec::new();
+            while d_pos < prompt_tokens.len() {
+                let d_take = d_batch.min(prompt_tokens.len() - d_pos);
+                let chunk = &prompt_tokens[d_pos..d_pos + d_take];
+                draft.prefill_chunk(chunk, false, &mut d_logits_discard)?;
+                d_pos += d_take;
+            }
+        }
+    }
     let mut pos = spec.start;
     while pos < prompt_tokens.len() {
         let next_boundary = (pos / prefill_batch + 1) * prefill_batch;
@@ -1339,7 +1510,7 @@ fn run_session(
         let chunk = &prompt_tokens[pos..pos + take];
         let result = if device_greedy {
             engine
-                .prefill_chunk_greedy(chunk, pos, want, &cancelled)
+                .prefill_chunk_greedy(chunk, pos + spec.pos_offset, want, &cancelled)
                 .map(|choice| {
                     if choice.is_some() {
                         next = choice;
@@ -1347,7 +1518,7 @@ fn run_session(
                     None
                 })
         } else {
-            engine.prefill_chunk(chunk, pos, want, &cancelled)
+            engine.prefill_chunk(chunk, pos + spec.pos_offset, want, &cancelled)
         };
         match result {
             Ok(Some(l)) => logits = l,
@@ -1489,8 +1660,8 @@ fn run_session(
                 }
             }
             if i + 1 < req.max_output_tokens {
-                // The generated token i occupies position prompt_len + i.
-                let pos = (prompt_len + i) as usize;
+                // The generated token i occupies position pos_offset + prompt_len + i.
+                let pos = spec.pos_offset + (prompt_len + i) as usize;
                 let result = match (device_greedy, engine.engine_model()) {
                     // Pipelined: queue step i+1 (reading step i's choice on
                     // the device) before waiting for step i, so the host's
@@ -1520,6 +1691,50 @@ fn run_session(
                             next = Some(Some(it.next().expect("a cycle commits a token")));
                             verified = it.collect::<std::collections::VecDeque<_>>();
                             return Ok(());
+                        }
+                        if use_external_draft && in_flight.is_none() {
+                            if let Some(draft) = spec.draft_model {
+                                let remaining = (req.max_output_tokens - (i + 1)) as usize;
+                                let k = remaining
+                                    .saturating_sub(1)
+                                    .min(model.lookup_draft_room())
+                                    .min(draft.capacity().saturating_sub(pos + 2));
+                                if k > 0 {
+                                    if draft.has_gdn() {
+                                        draft.snapshot_live_state()?;
+                                    }
+                                    let mut drafts = Vec::with_capacity(k);
+                                    let mut prev = token;
+                                    for _ in 0..k {
+                                        let Some(d) = draft.forward_token_greedy(prev)? else {
+                                            break;
+                                        };
+                                        drafts.push(d);
+                                        prev = d;
+                                    }
+                                    if !drafts.is_empty() {
+                                        let step = model.verify_drafts_greedy(token, &drafts)?;
+                                        let a = step.accepted;
+                                        if a == drafts.len() {
+                                            let _ = draft
+                                                .forward_token_greedy(*drafts.last().unwrap())?;
+                                        } else if !draft.has_gdn() {
+                                            draft.rewind_to(pos + a + 1)?;
+                                        } else {
+                                            draft.restore_live_state(pos)?;
+                                            let _ = draft.forward_token_greedy(token)?;
+                                            for &acc_tok in &drafts[..a] {
+                                                let _ = draft.forward_token_greedy(acc_tok)?;
+                                            }
+                                        }
+                                        let mut it = step.tokens.into_iter();
+                                        next =
+                                            Some(Some(it.next().expect("a cycle commits a token")));
+                                        verified = it.collect::<std::collections::VecDeque<_>>();
+                                        return Ok(());
+                                    }
+                                }
+                            }
                         }
                         let lookup_max = if use_lookup {
                             let remaining = (req.max_output_tokens - (i + 1)) as usize;
@@ -1563,6 +1778,7 @@ fn run_session(
                     (false, Some(model))
                         if constraint.is_none()
                             && (use_lookup
+                                || use_external_draft
                                 || model.can_speculate_sampled()
                                 || !verified.is_empty()) =>
                     {
@@ -1587,6 +1803,71 @@ fn run_session(
                                 sampled_next = Some(it.next().expect("a cycle commits a token"));
                                 verified = it.collect::<std::collections::VecDeque<_>>();
                                 return Ok(());
+                            }
+                            if use_external_draft {
+                                if let Some(draft) = spec.draft_model {
+                                    let remaining = (req.max_output_tokens - (i + 1)) as usize;
+                                    let k = remaining
+                                        .saturating_sub(1)
+                                        .min(model.lookup_draft_room())
+                                        .min(draft.capacity().saturating_sub(pos + 2));
+                                    if k > 0 {
+                                        if draft.has_gdn() {
+                                            draft.snapshot_live_state()?;
+                                        }
+                                        let mut drafts = Vec::with_capacity(k);
+                                        let mut draft_dists: Vec<Vec<(u32, f64)>> =
+                                            Vec::with_capacity(k);
+                                        let mut d_logits = Vec::new();
+                                        let mut prev = token;
+                                        for _ in 0..k {
+                                            draft.forward_token(prev, &mut d_logits)?;
+                                            let Some(q) =
+                                                sampling::distribution(&d_logits, &sampling_cfg)
+                                            else {
+                                                break;
+                                            };
+                                            let Some(d) =
+                                                sampling::draw_from_distribution(&q, &mut rng)
+                                            else {
+                                                break;
+                                            };
+                                            drafts.push(d);
+                                            draft_dists.push(q);
+                                            prev = d;
+                                        }
+                                        if !drafts.is_empty() {
+                                            let step = model.verify_drafts_sampled(
+                                                token,
+                                                &drafts,
+                                                Some(&draft_dists),
+                                                &sampling_cfg,
+                                                &mut rng,
+                                            )?;
+                                            let a = step.accepted;
+                                            if a == drafts.len() {
+                                                draft.forward_token(
+                                                    *drafts.last().unwrap(),
+                                                    &mut d_logits,
+                                                )?;
+                                            } else if !draft.has_gdn() {
+                                                draft.rewind_to(pos + a + 1)?;
+                                            } else {
+                                                draft.restore_live_state(pos)?;
+                                                draft.forward_token(token, &mut d_logits)?;
+                                                for &acc_tok in &drafts[..a] {
+                                                    draft.forward_token(acc_tok, &mut d_logits)?;
+                                                }
+                                            }
+                                            let mut it = step.tokens.into_iter();
+                                            sampled_next =
+                                                Some(it.next().expect("a cycle commits a token"));
+                                            verified =
+                                                it.collect::<std::collections::VecDeque<_>>();
+                                            return Ok(());
+                                        }
+                                    }
+                                }
                             }
                             let lookup_max = if use_lookup {
                                 let remaining = (req.max_output_tokens - (i + 1)) as usize;
@@ -2234,8 +2515,18 @@ fn dominant_weight_quant(insp: &bawley_manifest::gguf::GgufInspection) -> &'stat
         ("Q8_0", "q8_0"),
         ("Q4_0", "q4_0"),
         ("Q4_1", "q4_1"),
+        ("Q5_0", "q5_0"),
+        ("Q5_1", "q5_1"),
+        ("Q2_K", "q2_k"),
+        ("Q3_K", "q3_k"),
         ("Q4_K", "q4_k"),
+        ("Q5_K", "q5_k"),
         ("Q6_K", "q6_k"),
+        ("Q8_K", "q8_k"),
+        ("IQ4_NL", "iq4_nl"),
+        ("IQ4_XS", "iq4_xs"),
+        ("MXFP4", "mxfp4"),
+        ("BF16", "bf16"),
     ]
     .into_iter()
     .max_by_key(|(name, _)| stats.by_type.get(*name).copied().unwrap_or(0))
@@ -2484,6 +2775,159 @@ struct EngineLoadContext {
     content_verified: bool,
     counters: ProfileCounters,
     load_start: Instant,
+    draft_model: Option<String>,
+    mmproj: Option<String>,
+}
+
+/// Build a unified-engine [`ModelGraph`] + [`WeightSource`] for an external
+/// speculative draft GGUF artifact (supports all unified-engine families).
+fn load_external_draft_model(
+    draft_path: &std::path::Path,
+    target_vocab: usize,
+    target_alloc: u64,
+    budget_bytes: u64,
+    capacity: usize,
+    kv: KvCache,
+    gemm_f16_operands: bool,
+) -> Result<(EngineModel, u64)> {
+    let insp =
+        bawley_manifest::gguf::inspect(draft_path, &bawley_manifest::gguf::Limits::default())?;
+    let draft_file = std::fs::File::open(draft_path)?;
+    let arch = insp.arch_id().ok_or_else(|| {
+        BawleyError::new(
+            ErrorCode::InvalidArtifact,
+            "external draft model is missing general.architecture",
+        )
+    })?;
+    let (graph, source): (
+        crate::engine::ModelGraph,
+        Box<dyn crate::engine::WeightSource + Send>,
+    ) = match arch.as_str() {
+        "qwen35" => {
+            let src =
+                crate::qwen35_forward::ArtifactTensorSource::with_inspection(&draft_file, &insp)?;
+            let g = crate::engine::adapters::qwen35(src.config(), src.layout());
+            (g, Box::new(src))
+        }
+        "qwen3" => {
+            let reg = bawley_manifest::adapter::AdapterRegistry::builtin()?;
+            let (cfg, _) = crate::model::resolve(&insp, &reg)?;
+            let mut names = crate::model::TensorNames::for_layers(cfg.layers);
+            names.resolve(&insp)?;
+            let g = crate::engine::adapters::qwen3(&cfg, &names, &insp)?;
+            let src = crate::engine::GgufWeights::with_inspection(&draft_file, &insp)?;
+            (g, Box::new(src))
+        }
+        "qwen2" => (
+            crate::engine::adapters::qwen2(&insp)?,
+            Box::new(crate::engine::GgufWeights::with_inspection(
+                &draft_file,
+                &insp,
+            )?),
+        ),
+        "gemma3" => (
+            crate::engine::adapters::gemma3(&insp)?,
+            Box::new(crate::engine::GgufWeights::with_inspection(
+                &draft_file,
+                &insp,
+            )?),
+        ),
+        "gemma4" => (
+            crate::engine::adapters::gemma4(&insp)?,
+            Box::new(crate::engine::GgufWeights::with_inspection(
+                &draft_file,
+                &insp,
+            )?),
+        ),
+        "llama" => (
+            crate::engine::adapters::llama(&insp)?,
+            Box::new(crate::engine::GgufWeights::with_inspection(
+                &draft_file,
+                &insp,
+            )?),
+        ),
+        "glm4" => (
+            crate::engine::adapters::glm4(&insp)?,
+            Box::new(crate::engine::GgufWeights::with_inspection(
+                &draft_file,
+                &insp,
+            )?),
+        ),
+        "qwen3moe" => (
+            crate::engine::adapters::qwen3moe(&insp)?,
+            Box::new(crate::engine::GgufWeights::with_inspection(
+                &draft_file,
+                &insp,
+            )?),
+        ),
+        "qwen35moe" => (
+            crate::engine::adapters::qwen35moe(&insp)?,
+            Box::new(crate::engine::GgufWeights::with_inspection(
+                &draft_file,
+                &insp,
+            )?),
+        ),
+        "gpt-oss" => (
+            crate::engine::adapters::gpt_oss(&insp)?,
+            Box::new(crate::engine::GgufWeights::with_inspection(
+                &draft_file,
+                &insp,
+            )?),
+        ),
+        other => {
+            return Err(BawleyError::new(
+                ErrorCode::UnsupportedArchitecture,
+                format!("external draft model architecture {other:?} is not supported"),
+            ))
+        }
+    };
+    if graph.vocab != target_vocab {
+        return Err(BawleyError::new(
+            ErrorCode::InvalidRequest,
+            format!(
+                "external draft model vocabulary ({}) does not match target model vocabulary ({target_vocab})",
+                graph.vocab
+            ),
+        )
+        .with_action("Select a draft model from the same tokenizer family as the target model."));
+    }
+    let draft_opts = EngineOptions {
+        kv,
+        // Enable snapshot buffers so even hybrid GDN draft models can roll back cleanly.
+        prefix_cache: true,
+        mtp: false,
+        mtp_drafts: 1,
+        lookup_drafts: 0,
+        gemm_f16_operands,
+        decode_slots: 1,
+        resident_layers: None,
+        max_prefill_batch: None,
+        expert_cache_bytes: None,
+    };
+    let draft_alloc = engine_metal::alloc_plan_with(&graph, source.as_ref(), capacity, draft_opts)?;
+    let combined = target_alloc.saturating_add(draft_alloc.total());
+    if budget_bytes > 0 && combined > budget_bytes {
+        return Err(BawleyError::new(
+            ErrorCode::ContextExceedsBudget,
+            format!(
+                "target ({}) + external draft model ({}) requires {}, exceeding budget {}",
+                Bytes(target_alloc),
+                Bytes(draft_alloc.total()),
+                Bytes(combined),
+                Bytes(budget_bytes)
+            ),
+        )
+        .with_action("Raise --memory-budget or choose a smaller draft model."));
+    }
+    let draft = EngineModel::load_with_streamed(
+        Qwen35Gpu::open()?,
+        graph,
+        source,
+        capacity,
+        draft_alloc.total(),
+        draft_opts,
+    )?;
+    Ok((draft, draft_alloc.total()))
 }
 
 impl BawleyCore {
@@ -3057,6 +3501,7 @@ impl BawleyCore {
         } else {
             reserved.weights.bytes()
         };
+        let need_verify_bufs = speculative_lookup || ctx.draft_model.is_some();
         let (engine_opts, alloc) = if streamed_moe {
             if speculative || speculative_lookup {
                 return Err(BawleyError::new(
@@ -3141,7 +3586,7 @@ impl BawleyCore {
                 }
             }
             chosen.expect("0..=layers.len() is non-empty")
-        } else if speculative_lookup {
+        } else if need_verify_bufs {
             if let Some(explicit) = engine_lookup_drafts_override()? {
                 let opts = EngineOptions {
                     lookup_drafts: explicit,
@@ -3273,6 +3718,29 @@ impl BawleyCore {
             }
         }
         let lookup_drafts = model.lookup_drafts();
+        let external_draft = if let Some(ref draft_path) = ctx.draft_model {
+            let (draft, draft_bytes) = load_external_draft_model(
+                std::path::Path::new(draft_path),
+                model.graph().vocab,
+                alloc.total(),
+                plan.budget.requested_budget.bytes(),
+                capacity,
+                kv,
+                gemm_f16_operands,
+            )?;
+            Some((draft, draft_path.clone(), draft_bytes))
+        } else {
+            None
+        };
+        let vision_loaded = if let Some(ref mmproj_path) = ctx.mmproj {
+            let enc = crate::vision::VisionEncoder::load(
+                std::path::Path::new(mmproj_path),
+                model.graph().hidden,
+            )?;
+            Some((enc, mmproj_path.clone()))
+        } else {
+            None
+        };
         let tokenizer = DecodeVocab::from_gguf(insp)?;
         let kv_note = match kv {
             KvCache::F16 => "kv f16 packed",
@@ -3325,6 +3793,19 @@ impl BawleyCore {
                 "; universal n-gram prompt-lookup speculative decoding (up to {lookup_drafts} drafts verified per pass; token-identical greedy + exact Leviathan/Chen rejection sampling at temperature > 0)"
             ));
         }
+        if let Some((_, ref draft_path, draft_bytes)) = external_draft {
+            note.push_str(&format!(
+                "; external draft-model speculative decoding ({draft_path}, {}, up to {lookup_drafts} drafts/pass; token-identical greedy + exact Leviathan/Chen rejection sampling at temperature > 0)",
+                Bytes(draft_bytes)
+            ));
+        }
+        if let Some((ref enc, ref mmproj_path)) = vision_loaded {
+            note.push_str(&format!(
+                "; multimodal vision projector ({mmproj_path}, {} image tokens/frame, {})",
+                enc.image_tokens(),
+                Bytes(enc.weight_bytes())
+            ));
+        }
         if engine_opts.decode_slots > 1 {
             note.push_str(&format!(
                 "; concurrent decode batching prepared for up to {} slots (ADR-014 item 1)",
@@ -3337,9 +3818,12 @@ impl BawleyCore {
         }
         ProfileCounters::record(&ctx.counters.load_nanos, ctx.load_start);
         self.loaded = None;
+        self.encoder = None;
         self.engine = Some(EngineLoaded {
             eos_token_id: model.graph().eos_token_id,
             model,
+            draft_model: external_draft.map(|(d, _, _)| d),
+            vision: vision_loaded.map(|(v, _)| v),
             kv,
             kernel_id: kernel_id.to_string(),
             tokenizer,
@@ -3592,6 +4076,7 @@ mod tests {
             sampling,
             ignore_eos: false,
             response_format: None,
+            images: Vec::new(),
         };
         let outcome = engine.generate(&req, &mut ctl).unwrap();
         (outcome, texts)
@@ -3668,6 +4153,7 @@ mod tests {
                 sampling: bawley_backend::SamplingPolicy::default(),
                 ignore_eos: false,
                 response_format: None,
+                images: Vec::new(),
             };
             engine.generate(&req, &mut ctl).unwrap_err()
         };
@@ -4379,6 +4865,7 @@ mod tests {
                 sampling: bad,
                 ignore_eos: false,
                 response_format: None,
+                images: Vec::new(),
             };
             engine.generate(&req, &mut ctl).unwrap_err()
         };
@@ -4412,6 +4899,7 @@ mod tests {
             sampling: bawley_backend::SamplingPolicy::default(),
             ignore_eos: false,
             response_format: None,
+            images: Vec::new(),
         };
         let outcome = engine.generate(&req, &mut ctl).unwrap();
         assert_eq!(outcome.finish_reason, FinishReason::Cancelled);
@@ -4529,6 +5017,7 @@ mod tests {
             sampling: bawley_backend::SamplingPolicy::default(),
             ignore_eos: false,
             response_format: None,
+            images: Vec::new(),
         };
         let before = engine.stats().evictions;
         let outcome = engine.generate(&req, &mut ctl).unwrap();
@@ -4592,6 +5081,7 @@ mod tests {
                 schema,
                 strict: true,
             }),
+            images: Vec::new(),
         };
         let outcome = engine.generate(&req, &mut ctl).unwrap();
         assert_eq!(
@@ -4799,5 +5289,222 @@ mod tests {
             a, b,
             "sampled speculative lookup must be deterministic for a fixed seed"
         );
+    }
+
+    #[test]
+    fn metal_external_draft_model_is_greedy_exact_and_sampled_deterministic() {
+        if !bawley_metal::probe().available {
+            return;
+        }
+        use bawley_manifest::records::{ReservationBreakdown, ReserveClass};
+        use bawley_manifest::units::MIB;
+        let dir = tempfile::tempdir().unwrap();
+        let target_path = dir.path().join("q3_target.gguf");
+        let draft_path = dir.path().join("q3_draft.gguf");
+        let bad_vocab_path = dir.path().join("q3_bad_vocab.gguf");
+
+        let mut target_cfg = SyntheticConfig::tiny_qwen3();
+        target_cfg.layers = 3;
+        write_synthetic(&target_path, &target_cfg).unwrap();
+
+        let mut draft_cfg = SyntheticConfig::tiny_qwen3();
+        draft_cfg.layers = 1;
+        write_synthetic(&draft_path, &draft_cfg).unwrap();
+
+        let mut bad_cfg = SyntheticConfig::tiny_qwen3();
+        bad_cfg.vocab = target_cfg.vocab + 16;
+        write_synthetic(&bad_vocab_path, &bad_cfg).unwrap();
+
+        let insp =
+            bawley_manifest::gguf::inspect(&target_path, &bawley_manifest::gguf::Limits::default())
+                .unwrap();
+        let artifact = ArtifactRef {
+            path: target_path.display().to_string(),
+            file_bytes: insp.file_len,
+            metadata_hash: insp.metadata_hash().unwrap().as_str().to_string(),
+            tensor_index_hash: insp.tensor_index_hash().unwrap().as_str().to_string(),
+            tokenizer_hash: insp
+                .tokenizer_hash()
+                .unwrap()
+                .map(|h| h.as_str().to_string()),
+            arch_id: Some("qwen3".into()),
+            content_hash: None,
+        };
+        let mut plan = Plan::new_skeleton(
+            Id::new("a".repeat(64)).unwrap(),
+            Id::new("b".repeat(64)).unwrap(),
+            "qwen3".into(),
+        );
+        plan.mode = ExecutionMode::Resident;
+        plan.context = PlanContext::new(64, 16);
+        let mut bd = ReservationBreakdown::default();
+        bd.add(ReserveClass::Weights, Bytes(128 * MIB));
+        bd.add(ReserveClass::KvState, Bytes(32 * MIB));
+        bd.add(ReserveClass::Workspaces, Bytes(192 * MIB));
+        plan.budget.reservation_breakdown = bd;
+        plan.budget.reservation = plan.budget.reservation_breakdown.total();
+        plan.budget.requested_budget = Bytes(plan.budget.reservation.bytes() + 256 * MIB);
+        plan.plan_id = plan.compute_id().unwrap();
+
+        // 1. Mismatched vocabulary draft model must fail closed with InvalidRequest.
+        let mut bad_core = BawleyCore::new();
+        let err = bad_core
+            .load(
+                &plan,
+                &artifact,
+                Some(&serde_json::json!({
+                    "kernels": "metal",
+                    "kv_precision": "f16",
+                    "draft_model": bad_vocab_path.display().to_string()
+                })),
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidRequest);
+
+        // 2. Plain greedy vs. external draft model greedy must be 100% token-identical.
+        let prompt = vec![1, 2, 3, 4, 5, 6];
+        let mut plain_core = BawleyCore::new();
+        plain_core
+            .load(
+                &plan,
+                &artifact,
+                Some(&serde_json::json!({"kernels": "metal", "kv_precision": "f16"})),
+            )
+            .unwrap();
+        let (_, plain_text) = run_generate(&mut plain_core, prompt.clone(), 12);
+
+        let draft_opts = serde_json::json!({
+            "kernels": "metal",
+            "kv_precision": "f16",
+            "draft_model": draft_path.display().to_string()
+        });
+        let mut draft_core = BawleyCore::new();
+        let note = draft_core
+            .load(&plan, &artifact, Some(&draft_opts))
+            .unwrap();
+        assert!(
+            note.contains("external draft-model speculative decoding"),
+            "{note}"
+        );
+        let (_, draft_greedy_text) = run_generate(&mut draft_core, prompt.clone(), 12);
+        assert_eq!(
+            draft_greedy_text, plain_text,
+            "external draft model greedy output must be 100% token-identical to plain target"
+        );
+
+        // 3. Sampled rejection sampling (temperature > 0) must be deterministic for a fixed seed.
+        let run_sampled = || -> Vec<String> {
+            let mut c = BawleyCore::new();
+            c.load(&plan, &artifact, Some(&draft_opts)).unwrap();
+            let (_, texts) = run_generate_with(
+                &mut c,
+                prompt.clone(),
+                10,
+                vec![],
+                7777,
+                SamplingPolicy {
+                    temperature: 0.8,
+                    top_p: Some(0.9),
+                },
+            );
+            texts
+        };
+        assert_eq!(run_sampled(), run_sampled());
+    }
+
+    #[test]
+    fn metal_multimodal_mmproj_prefills_image_embeddings_and_refuses_without_mmproj() {
+        if !bawley_metal::probe().available {
+            return;
+        }
+        use bawley_manifest::records::{ReservationBreakdown, ReserveClass};
+        use bawley_manifest::units::MIB;
+        let dir = tempfile::tempdir().unwrap();
+        let model_path = dir.path().join("q3_mm.gguf");
+        let mmproj_path = dir.path().join("mmproj.gguf");
+
+        let cfg = SyntheticConfig::tiny_qwen3();
+        write_synthetic(&model_path, &cfg).unwrap();
+        crate::vision::tests::write_synthetic_mmproj(&mmproj_path, cfg.hidden as usize);
+
+        let insp =
+            bawley_manifest::gguf::inspect(&model_path, &bawley_manifest::gguf::Limits::default())
+                .unwrap();
+        let artifact = ArtifactRef {
+            path: model_path.display().to_string(),
+            file_bytes: insp.file_len,
+            metadata_hash: insp.metadata_hash().unwrap().as_str().to_string(),
+            tensor_index_hash: insp.tensor_index_hash().unwrap().as_str().to_string(),
+            tokenizer_hash: insp
+                .tokenizer_hash()
+                .unwrap()
+                .map(|h| h.as_str().to_string()),
+            arch_id: Some("qwen3".into()),
+            content_hash: None,
+        };
+        let mut plan = Plan::new_skeleton(
+            Id::new("a".repeat(64)).unwrap(),
+            Id::new("b".repeat(64)).unwrap(),
+            "qwen3".into(),
+        );
+        plan.mode = ExecutionMode::Resident;
+        plan.context = PlanContext::new(64, 16);
+        let mut bd = ReservationBreakdown::default();
+        bd.add(ReserveClass::Weights, Bytes(128 * MIB));
+        bd.add(ReserveClass::KvState, Bytes(32 * MIB));
+        bd.add(ReserveClass::Workspaces, Bytes(192 * MIB));
+        plan.budget.reservation_breakdown = bd;
+        plan.budget.reservation = plan.budget.reservation_breakdown.total();
+        plan.budget.requested_budget = Bytes(plan.budget.reservation.bytes() + 64 * MIB);
+        plan.plan_id = plan.compute_id().unwrap();
+
+        let mut ppm = b"P6\n4 4\n255\n".to_vec();
+        ppm.extend((0..4 * 4 * 3).map(|i| (i * 7) as u8));
+
+        // 1. Without --mmproj, attaching an image fails closed with InvalidRequest.
+        let mut no_mm = BawleyCore::new();
+        no_mm
+            .load(
+                &plan,
+                &artifact,
+                Some(&serde_json::json!({"kernels": "metal", "kv_precision": "f16"})),
+            )
+            .unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(false));
+        let mut on_tok = |_i: u64, _t: &str| true;
+        let mut on_state = |_s: RunState| {};
+        let mut ctl = GenControl::new(cancel.clone(), paused.clone(), &mut on_tok, &mut on_state);
+        let req = GenerateRequest {
+            request_id: "mm-1".into(),
+            prompt_tokens: vec![1, 2, 3],
+            max_output_tokens: 4,
+            stop: vec![],
+            seed: 1,
+            sampling: SamplingPolicy::default(),
+            ignore_eos: false,
+            response_format: None,
+            images: vec![ppm.clone()],
+        };
+        let err = no_mm.generate(&req, &mut ctl).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidRequest);
+
+        // 2. With --mmproj, image embeddings prefill onto Metal and generate cleanly.
+        let mut with_mm = BawleyCore::new();
+        let note = with_mm
+            .load(
+                &plan,
+                &artifact,
+                Some(&serde_json::json!({
+                    "kernels": "metal",
+                    "kv_precision": "f16",
+                    "mmproj": mmproj_path.display().to_string()
+                })),
+            )
+            .unwrap();
+        assert!(note.contains("multimodal vision projector"), "{note}");
+        let mut ctl2 = GenControl::new(cancel, paused, &mut on_tok, &mut on_state);
+        let outcome = with_mm.generate(&req, &mut ctl2).unwrap();
+        assert!(outcome.generated >= 1);
     }
 }

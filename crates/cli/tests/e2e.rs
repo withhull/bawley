@@ -1821,6 +1821,7 @@ fn serve_concurrent_batch_with_cancel_and_crash_injection() {
                     ignore_eos: true,
                     keep_alive: None,
                     response_format: None,
+                    images: Vec::new(),
                 },
             )
             .unwrap()
@@ -1877,6 +1878,7 @@ fn serve_concurrent_batch_with_cancel_and_crash_injection() {
                     ignore_eos: true,
                     keep_alive: None,
                     response_format: None,
+                    images: Vec::new(),
                 },
             )
             .unwrap()

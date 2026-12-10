@@ -167,6 +167,10 @@ pub struct GenerateRequest {
     /// or `JsonSchema`, backends must enforce the constraint over token logits
     /// during decoding (never silently dropping it).
     pub response_format: Option<ResponseFormat>,
+    /// Raw image payloads (PNG/JPEG/WebP/BMP/PPM/HEIC) attached to a
+    /// multimodal request. Backends without a loaded vision projector
+    /// (`--mmproj`) must refuse non-empty image inputs with a typed error.
+    pub images: Vec<Vec<u8>>,
 }
 
 fn default_strict_true() -> bool {

@@ -68,16 +68,35 @@ pub fn e8m0_to_fp32_half(x: u8) -> f32 {
 
 const KVALUES_MXFP4: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
 
+/// Non-linear 4-bit quantization table shared by `IQ4_NL` (type 20) and `IQ4_XS` (type 23).
+const KVALUES_IQ4NL: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
+
+/// Unpack one 6-bit unsigned scale (`0..63`) from a 12-byte `Q3_K` scales array.
+#[inline]
+fn q3k_scale_raw(scales: &[u8], is: usize) -> u32 {
+    if is < 4 {
+        (scales[is] & 0x0f) as u32 | (((scales[8 + is] & 0x03) as u32) << 4)
+    } else if is < 8 {
+        (scales[is] & 0x0f) as u32 | ((((scales[4 + is] >> 2) & 0x03) as u32) << 4)
+    } else if is < 12 {
+        (scales[is - 8] >> 4) as u32 | ((((scales[is] >> 4) & 0x03) as u32) << 4)
+    } else {
+        (scales[is - 8] >> 4) as u32 | ((((scales[is - 4] >> 6) & 0x03) as u32) << 4)
+    }
+}
+
 /// Types Bawley executes (plus F8_E4M3 for host-streamed lookup tables).
 pub fn is_supported(type_id: u32) -> bool {
     matches!(
         type_id,
-        0 | 1 | 2 | 3 | 6 | 7 | 8 | 12 | 13 | 14 | 30 | 39 | 43
+        0 | 1 | 2 | 3 | 6 | 7 | 8 | 10 | 11 | 12 | 13 | 14 | 15 | 20 | 23 | 30 | 39 | 43
     )
 }
 
 pub fn supported_type_names() -> &'static str {
-    "F32, F16, BF16, F8_E4M3, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K, MXFP4"
+    "F32, F16, BF16, F8_E4M3, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_K, IQ4_NL, IQ4_XS, MXFP4"
 }
 
 /// Decode one 6-bit (scale, min) pair from a Q4_K/Q5_K scale block
@@ -320,6 +339,96 @@ pub fn dequant_into(type_id: u32, bytes: &[u8], out: &mut Vec<f32>) -> Result<us
                 }
             }
         }
+        10 => {
+            // Q2_K: [u8 scales; 16][u8 qs; 64][f16 d][f16 dmin] = 84 bytes per 256 elements.
+            let (chunks, rest) = bytes.as_chunks::<84>();
+            debug_assert!(rest.is_empty(), "block-aligned above");
+            for block in chunks {
+                let scales = &block[0..16];
+                let qs = &block[16..80];
+                let d = f16_to_f32(read_u16(block, 80));
+                let dmin = f16_to_f32(read_u16(block, 82));
+                for v in 0..256usize {
+                    let half = v / 128;
+                    let sub32 = (v % 128) / 32;
+                    let in32 = v % 32;
+                    let sc = (scales[v / 16] & 0x0f) as f32;
+                    let mn = (scales[v / 16] >> 4) as f32;
+                    let q2 = ((qs[32 * half + in32] >> (2 * sub32)) & 0x03) as f32;
+                    out.push(d * sc * q2 - dmin * mn);
+                }
+            }
+        }
+        11 => {
+            // Q3_K: [u8 hmask; 32][u8 qs; 64][u8 scales; 12][f16 d] = 110 bytes per 256 elements.
+            let (chunks, rest) = bytes.as_chunks::<110>();
+            debug_assert!(rest.is_empty(), "block-aligned above");
+            for block in chunks {
+                let hmask = &block[0..32];
+                let qs = &block[32..96];
+                let scales = &block[96..108];
+                let d = f16_to_f32(read_u16(block, 108));
+                for v in 0..256usize {
+                    let half = v / 128;
+                    let sub32 = (v % 128) / 32;
+                    let in32 = v % 32;
+                    let hbit = (hmask[in32] >> (v / 32)) & 1;
+                    let q_low = ((qs[32 * half + in32] >> (2 * sub32)) & 0x03) as i32;
+                    let q3 = q_low - if hbit != 0 { 0 } else { 4 };
+                    let sc = q3k_scale_raw(scales, v / 16) as i32 - 32;
+                    out.push(d * (sc as f32) * (q3 as f32));
+                }
+            }
+        }
+        15 => {
+            // Q8_K: [f32 d][i8 qs; 256][i16 bsums; 16] = 292 bytes per 256 elements.
+            let (chunks, rest) = bytes.as_chunks::<292>();
+            debug_assert!(rest.is_empty(), "block-aligned above");
+            for block in chunks {
+                let d = f32::from_le_bytes([block[0], block[1], block[2], block[3]]);
+                for &q in &block[4..260] {
+                    out.push(d * (q as i8 as f32));
+                }
+            }
+        }
+        20 => {
+            // IQ4_NL: [f16 d][u8 qs; 16] = 18 bytes per 32 elements.
+            let (chunks, rest) = bytes.as_chunks::<18>();
+            debug_assert!(rest.is_empty(), "block-aligned above");
+            for block in chunks {
+                let d = f16_to_f32(read_u16(block, 0));
+                let qs = &block[2..18];
+                for &b in qs {
+                    out.push(d * (KVALUES_IQ4NL[(b & 0x0f) as usize] as f32));
+                }
+                for &b in qs {
+                    out.push(d * (KVALUES_IQ4NL[(b >> 4) as usize] as f32));
+                }
+            }
+        }
+        23 => {
+            // IQ4_XS: [f16 d][u16 scales_h][u8 scales_l; 4][u8 qs; 128] = 136 bytes per 256 elements.
+            let (chunks, rest) = bytes.as_chunks::<136>();
+            debug_assert!(rest.is_empty(), "block-aligned above");
+            for block in chunks {
+                let d = f16_to_f32(read_u16(block, 0));
+                let scales_h = read_u16(block, 2);
+                let scales_l = &block[4..8];
+                let qs = &block[8..136];
+                for ib in 0..8usize {
+                    let ls_lo = ((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0f) as u32;
+                    let ls_hi = (((scales_h >> (2 * ib)) & 0x03) as u32) << 4;
+                    let dl = d * ((ls_lo | ls_hi) as i32 - 32) as f32;
+                    let q = &qs[16 * ib..16 * (ib + 1)];
+                    for &b in q {
+                        out.push(dl * (KVALUES_IQ4NL[(b & 0x0f) as usize] as f32));
+                    }
+                    for &b in q {
+                        out.push(dl * (KVALUES_IQ4NL[(b >> 4) as usize] as f32));
+                    }
+                }
+            }
+        }
         3 => {
             // Q4_1: [f16 d][f16 m][u8 qs; 16]; x = d*q + m.
             let (chunks, rest) = bytes.as_chunks::<20>();
@@ -551,14 +660,15 @@ mod tests {
 
     #[test]
     fn unsupported_types_are_refused_with_the_supported_list() {
-        // Q8_K (type 15) is known to the layout table but outside the
+        // IQ2_XXS (type 16) is known to the layout table but outside the
         // executed set; the message must list what IS supported.
-        let err = dequant_into(15, &[0u8; 292], &mut Vec::new()).unwrap_err();
+        let err = dequant_into(16, &[0u8; 66], &mut Vec::new()).unwrap_err();
         assert_eq!(err.code(), ErrorCode::UnsupportedQuantization);
         assert!(err.message().contains("F16"), "{}", err.message());
         assert!(err.message().contains("Q4_K"), "{}", err.message());
         assert!(err.message().contains("Q6_K"), "{}", err.message());
-        assert!(!err.message().contains("Q8_K;"), "{}", err.message());
+        assert!(err.message().contains("IQ4_XS"), "{}", err.message());
+        assert!(!err.message().contains("IQ2_XXS;"), "{}", err.message());
     }
 
     #[test]

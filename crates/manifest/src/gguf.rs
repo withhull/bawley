@@ -1189,4 +1189,117 @@ mod tests {
     fn unicode_and_hash_helpers() {
         assert_eq!(crate::ids::hex(&[0x00, 0xff]), "00ff");
     }
+
+    #[test]
+    fn fuzz_gguf_parser_never_panics_on_mutations_and_adversarial_headers() {
+        let base = synthetic_qwen3_bytes(&SyntheticConfig::tiny_qwen3());
+        let limits = Limits::default();
+
+        // 1. Every truncated prefix of a real GGUF must fail closed cleanly.
+        for cut in (0..base.len().min(600)).step_by(3) {
+            let slice = &base[..cut];
+            let mut cur = std::io::Cursor::new(slice);
+            let _ = inspect_reader(&mut cur, slice.len() as u64, &limits, None);
+        }
+
+        // 2. Deterministic bit-flip and byte-splice mutations across header, KV,
+        //    and tensor directory regions (400 cases): zero panics, zero OOM.
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_u64 = || -> u64 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let header_span = base.len().min(4096);
+        for _ in 0..400 {
+            let mut buf = base.clone();
+            let flips = (next_u64() % 4) as usize + 1;
+            for _ in 0..flips {
+                let idx = (next_u64() as usize) % header_span;
+                buf[idx] ^= (next_u64() & 0xff) as u8 | 1;
+            }
+            let len = buf.len() as u64;
+            let mut cur = std::io::Cursor::new(buf);
+            let _ = inspect_reader(&mut cur, len, &limits, Some(2 * 1024 * 1024));
+        }
+
+        // 3. Adversarial integer overflows / impossible counts / invalid UTF-8 keys.
+        let adversarial: Vec<Vec<u8>> = vec![
+            // u64::MAX tensor count
+            [
+                &b"GGUF"[..],
+                &3u32.to_le_bytes(),
+                &u64::MAX.to_le_bytes(),
+                &0u64.to_le_bytes(),
+            ]
+            .concat(),
+            // u64::MAX kv count
+            [
+                &b"GGUF"[..],
+                &3u32.to_le_bytes(),
+                &0u64.to_le_bytes(),
+                &u64::MAX.to_le_bytes(),
+            ]
+            .concat(),
+            // Huge string length in KV key
+            [
+                &b"GGUF"[..],
+                &3u32.to_le_bytes(),
+                &0u64.to_le_bytes(),
+                &1u64.to_le_bytes(),
+                &u64::MAX.to_le_bytes(),
+            ]
+            .concat(),
+            // Invalid UTF-8 in KV key
+            [
+                &b"GGUF"[..],
+                &3u32.to_le_bytes(),
+                &0u64.to_le_bytes(),
+                &1u64.to_le_bytes(),
+                &4u64.to_le_bytes(),
+                &[0xff, 0xfe, 0xfd, 0xfc],
+                &4u32.to_le_bytes(),
+                &0u32.to_le_bytes(),
+            ]
+            .concat(),
+            // Array value with u64::MAX element count
+            [
+                &b"GGUF"[..],
+                &3u32.to_le_bytes(),
+                &0u64.to_le_bytes(),
+                &1u64.to_le_bytes(),
+                &1u64.to_le_bytes(),
+                &b"a"[..],
+                &9u32.to_le_bytes(), // array
+                &4u32.to_le_bytes(), // uint32
+                &u64::MAX.to_le_bytes(),
+            ]
+            .concat(),
+            // Tensor with dimension overflow (u64::MAX * u64::MAX)
+            [
+                &b"GGUF"[..],
+                &3u32.to_le_bytes(),
+                &1u64.to_le_bytes(),
+                &0u64.to_le_bytes(),
+                &1u64.to_le_bytes(),
+                &b"t"[..],
+                &2u32.to_le_bytes(),
+                &u64::MAX.to_le_bytes(),
+                &u64::MAX.to_le_bytes(),
+                &0u32.to_le_bytes(),
+                &0u64.to_le_bytes(),
+            ]
+            .concat(),
+        ];
+        for (i, payload) in adversarial.into_iter().enumerate() {
+            let len = payload.len() as u64;
+            let mut cur = std::io::Cursor::new(payload);
+            let res = inspect_reader(&mut cur, len, &limits, None);
+            assert!(
+                res.is_err(),
+                "adversarial GGUF case {i} must be refused with a typed error"
+            );
+        }
+    }
 }

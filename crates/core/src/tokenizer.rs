@@ -49,6 +49,10 @@ pub enum TokenizerModel {
     /// `▁` space escaping, newline-only pre-splitting, merge ranks, and
     /// `<0xHH>` byte fallback (`llama.cpp` `LLAMA_VOCAB_PRE_TYPE_GEMMA4`).
     Gemma4Bpe,
+    /// WordPiece (`tokenizer.ggml.model = "bert"`): BERT, BGE, E5, MiniLM,
+    /// Nomic-BERT embedding encoders (greedy longest-prefix with `##`
+    /// continuation subwords and `[CLS]`/`[SEP]`/`[UNK]` special tokens).
+    WordPiece,
 }
 
 impl TokenizerModel {
@@ -57,6 +61,7 @@ impl TokenizerModel {
             TokenizerModel::Gpt2 => "gpt2",
             TokenizerModel::SentencePiece => "llama",
             TokenizerModel::Gemma4Bpe => "gemma4",
+            TokenizerModel::WordPiece => "bert",
         }
     }
 }
@@ -118,11 +123,12 @@ impl Tokenizer {
             "gpt2" => TokenizerModel::Gpt2,
             "llama" => TokenizerModel::SentencePiece,
             "gemma4" => TokenizerModel::Gemma4Bpe,
+            "bert" => TokenizerModel::WordPiece,
             _ => {
                 return Err(BawleyError::new(
                     ErrorCode::UnsupportedArchitecture,
                     format!(
-                        "tokenizer model {model_str:?} is not supported in this build (\"gpt2\" byte-level BPE, \"llama\" SentencePiece BPE, and \"gemma4\" BPE only); no text was tokenized"
+                        "tokenizer model {model_str:?} is not supported in this build (\"gpt2\" byte-level BPE, \"llama\" SentencePiece BPE, \"gemma4\" BPE, and \"bert\" WordPiece only); no text was tokenized"
                     ),
                 )
                 .with_action("Use an artifact with a supported tokenizer, or configure BAWLEY_LLAMA_LIB."));
@@ -293,18 +299,36 @@ impl Tokenizer {
                     seen.iter().all(|&x| x)
                 }
             }
+            TokenizerModel::WordPiece => true,
         };
 
         let special = SpecialTokens {
-            bos: meta_u32(inspection, "tokenizer.ggml.bos_token_id"),
-            eos: meta_u32(inspection, "tokenizer.ggml.eos_token_id"),
+            bos: meta_u32(inspection, "tokenizer.ggml.bos_token_id")
+                .or_else(|| meta_u32(inspection, "tokenizer.ggml.cls_token_id"))
+                .or_else(|| {
+                    (model == TokenizerModel::WordPiece)
+                        .then(|| piece_ids.get("[CLS]").copied())
+                        .flatten()
+                }),
+            eos: meta_u32(inspection, "tokenizer.ggml.eos_token_id")
+                .or_else(|| meta_u32(inspection, "tokenizer.ggml.sep_token_id"))
+                .or_else(|| {
+                    (model == TokenizerModel::WordPiece)
+                        .then(|| piece_ids.get("[SEP]").copied())
+                        .flatten()
+                }),
             pad: meta_u32(inspection, "tokenizer.ggml.padding_token_id"),
-            unk: meta_u32(inspection, "tokenizer.ggml.unknown_token_id"),
+            unk: meta_u32(inspection, "tokenizer.ggml.unknown_token_id").or_else(|| {
+                (model == TokenizerModel::WordPiece)
+                    .then(|| piece_ids.get("[UNK]").copied())
+                    .flatten()
+            }),
         };
         let pretokenizer = inspection
             .get_str("tokenizer.ggml.pre")
             .unwrap_or(match model {
                 TokenizerModel::Gemma4Bpe => "gemma4",
+                TokenizerModel::WordPiece => "bert",
                 _ => "gpt2",
             })
             .to_string();
@@ -399,6 +423,7 @@ impl Tokenizer {
                 )
             }
             TokenizerModel::SentencePiece | TokenizerModel::Gemma4Bpe => self.byte_coverage,
+            TokenizerModel::WordPiece => true,
         }
     }
 
@@ -474,6 +499,13 @@ impl Tokenizer {
         if plain_start < text.len() {
             self.encode_span(&text[plain_start..], first_span, &mut ids)?;
         }
+        if self.model == TokenizerModel::WordPiece && add_bos {
+            if let Some(sep) = self.special.eos {
+                if ids.last() != Some(&sep) {
+                    ids.push(sep);
+                }
+            }
+        }
         Ok(ids)
     }
 
@@ -516,7 +548,96 @@ impl Tokenizer {
             }
             TokenizerModel::SentencePiece => self.encode_spm_span(span, first_span, ids),
             TokenizerModel::Gemma4Bpe => self.encode_gemma4_span(span, first_span, ids),
+            TokenizerModel::WordPiece => self.encode_wordpiece_span(span, ids),
         }
+    }
+
+    /// BERT / Nomic-BERT / BGE WordPiece tokenization: lowercases when the
+    /// vocabulary is uncased, splits on whitespace and punctuation, and
+    /// applies greedy longest-match subword splitting with `##` continuation
+    /// prefixes (falling back to `[UNK]` for unknown words).
+    fn encode_wordpiece_span(&self, span: &str, ids: &mut Vec<u32>) -> Result<()> {
+        let is_cased = self
+            .tokens
+            .iter()
+            .any(|t| !t.starts_with('[') && t.chars().any(|c| c.is_ascii_uppercase()));
+        let normalized = if is_cased {
+            span.to_string()
+        } else {
+            span.to_lowercase()
+        };
+        let unk = self
+            .special
+            .unk
+            .or_else(|| self.piece_ids.get("[UNK]").copied())
+            .unwrap_or(0);
+
+        // Basic tokenization: split on whitespace and isolate ASCII punctuation / CJK chars.
+        let mut words: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        for ch in normalized.chars() {
+            if ch.is_whitespace() || ch.is_control() {
+                if !cur.is_empty() {
+                    words.push(std::mem::take(&mut cur));
+                }
+            } else if ch.is_ascii_punctuation() {
+                if !cur.is_empty() {
+                    words.push(std::mem::take(&mut cur));
+                }
+                words.push(ch.to_string());
+            } else {
+                cur.push(ch);
+            }
+        }
+        if !cur.is_empty() {
+            words.push(cur);
+        }
+
+        // Greedy longest-match WordPiece per basic token.
+        for word in words {
+            if let Some(&id) = self.piece_ids.get(word.as_str()) {
+                ids.push(id);
+                continue;
+            }
+            let chars: Vec<(usize, char)> = word.char_indices().collect();
+            let mut start_idx = 0usize;
+            let mut sub_ids = Vec::new();
+            let mut failed = false;
+            while start_idx < chars.len() {
+                let start_byte = chars[start_idx].0;
+                let mut found: Option<(usize, u32)> = None;
+                for end_idx in (start_idx + 1..=chars.len()).rev() {
+                    let end_byte = if end_idx == chars.len() {
+                        word.len()
+                    } else {
+                        chars[end_idx].0
+                    };
+                    let slice = &word[start_byte..end_byte];
+                    let cand = if start_idx == 0 {
+                        std::borrow::Cow::Borrowed(slice)
+                    } else {
+                        std::borrow::Cow::Owned(format!("##{slice}"))
+                    };
+                    if let Some(&id) = self.piece_ids.get(cand.as_ref()) {
+                        found = Some((end_idx, id));
+                        break;
+                    }
+                }
+                if let Some((next_idx, id)) = found {
+                    sub_ids.push(id);
+                    start_idx = next_idx;
+                } else {
+                    failed = true;
+                    break;
+                }
+            }
+            if failed || sub_ids.is_empty() {
+                ids.push(unk);
+            } else {
+                ids.extend(sub_ids);
+            }
+        }
+        Ok(())
     }
 
     /// Gemma 4 BPE (`llama.cpp` `LLAMA_VOCAB_PRE_TYPE_GEMMA4`): replaces `' '`

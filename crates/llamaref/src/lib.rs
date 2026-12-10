@@ -1588,6 +1588,7 @@ mod tests {
             sampling: bawley_backend::SamplingPolicy::default(),
             ignore_eos: false,
             response_format: None,
+            images: Vec::new(),
         };
         let outcome = backend.generate(&req, &mut ctl).unwrap();
         assert_eq!(outcome.finish_reason, FinishReason::Length);

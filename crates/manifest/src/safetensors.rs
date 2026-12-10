@@ -313,4 +313,52 @@ mod tests {
         let err = inspect_bytes(&bytes[..bytes.len() - 4]).unwrap_err();
         assert_eq!(err.code(), ErrorCode::InvalidArtifact);
     }
+
+    #[test]
+    fn fuzz_safetensors_parser_never_panics_on_mutations_and_adversarial_headers() {
+        let base = synthetic_safetensors_bytes();
+        for cut in 0..base.len() {
+            let _ = inspect_bytes(&base[..cut]);
+        }
+
+        // Adversarial headers: huge length, inverted offsets, overflowing shape, overlapping spans.
+        let mut huge_hdr = Vec::new();
+        huge_hdr.extend_from_slice(&u64::MAX.to_le_bytes());
+        huge_hdr.extend_from_slice(b"{}");
+        assert!(inspect_bytes(&huge_hdr).is_err());
+
+        for bad_json in [
+            serde_json::json!({"a": {"dtype": "F32", "shape": [1], "data_offsets": [8, 4]}}),
+            serde_json::json!({"a": {"dtype": "F32", "shape": [u64::MAX, u64::MAX], "data_offsets": [0, 4]}}),
+            serde_json::json!({
+                "a": {"dtype": "F16", "shape": [4], "data_offsets": [0, 8]},
+                "b": {"dtype": "F16", "shape": [4], "data_offsets": [4, 12]}
+            }),
+            serde_json::json!({"a": "not-an-object"}),
+        ] {
+            let hb = serde_json::to_vec(&bad_json).unwrap();
+            let mut out = Vec::new();
+            out.extend_from_slice(&(hb.len() as u64).to_le_bytes());
+            out.extend_from_slice(&hb);
+            out.extend_from_slice(&[0u8; 32]);
+            assert!(
+                inspect_bytes(&out).is_err(),
+                "adversarial safetensors header must be rejected: {bad_json}"
+            );
+        }
+
+        let mut state = 0xD1B5_4A32_D192_ED03u64;
+        let mut next_u64 = || -> u64 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..200 {
+            let mut buf = base.clone();
+            let idx = (next_u64() as usize) % buf.len();
+            buf[idx] ^= (next_u64() & 0xff) as u8 | 1;
+            let _ = inspect_bytes(&buf);
+        }
+    }
 }

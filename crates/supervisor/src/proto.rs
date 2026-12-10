@@ -95,6 +95,9 @@ pub enum WorkerFrame {
         /// v10: optional structured-output JSON / JSON-Schema constraint.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         response_format: Option<bawley_backend::ResponseFormat>,
+        /// v11: optional raw image payloads attached to a multimodal request.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<Vec<u8>>,
     },
     /// v9: concurrent decode batch (ADR-014 item 1). Each member carries its
     /// own request_id, prompt, sampling policy, stop sequences, and seed;
@@ -358,6 +361,7 @@ mod tests {
                 },
                 ignore_eos: true,
                 response_format: None,
+                images: Vec::new(),
             },
             WorkerFrame::GenerateBatch {
                 batch_id: "batch_1".into(),

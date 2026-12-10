@@ -530,11 +530,14 @@ impl Matrix {
                 format!("tensor {} is 1-D; vectors use the f32 path", t.index),
             ));
         }
-        if !matches!(type_id, 0 | 1 | 2 | 3 | 6 | 7 | 8 | 12 | 13 | 14 | 30 | 39) {
+        if !matches!(
+            type_id,
+            0 | 1 | 2 | 3 | 6 | 7 | 8 | 10 | 11 | 12 | 13 | 14 | 15 | 20 | 23 | 30 | 39
+        ) {
             return Err(BawleyError::new(
                 ErrorCode::UnsupportedQuantization,
                 format!(
-                    "engine matrices must be F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K or MXFP4; tensor {} is type {type_id}",
+                    "engine matrices must be F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_K, IQ4_NL, IQ4_XS or MXFP4; tensor {} is type {type_id}",
                     t.index
                 ),
             ));
@@ -707,7 +710,9 @@ impl Matrix {
             12 => ctx.q4_k_gemv(&self.buf, x, y, rows, cols),
             13 => ctx.q5_k_gemv(&self.buf, x, y, rows, cols),
             14 => ctx.q6_k_gemv(&self.buf, x, y, rows, cols),
-            6 | 7 | 30 | 39 => ctx.gemv_off(self.type_id, &self.buf, 0, x, 0, y, 0, rows, cols),
+            6 | 7 | 10 | 11 | 15 | 20 | 23 | 30 | 39 => {
+                ctx.gemv_off(self.type_id, &self.buf, 0, x, 0, y, 0, rows, cols)
+            }
             other => Err(unsupported_type(other)),
         }
     }
@@ -782,7 +787,7 @@ impl Matrix {
                 12 => ctx.q4_k_gemm(&self.buf, x, y, rows, cols, n, x_off, y_off)?,
                 13 => ctx.q5_k_gemm(&self.buf, x, y, rows, cols, n, x_off, y_off)?,
                 14 => ctx.q6_k_gemm(&self.buf, x, y, rows, cols, n, x_off, y_off)?,
-                6 | 7 | 30 | 39 => {
+                6 | 7 | 10 | 11 | 15 | 20 | 23 | 30 | 39 => {
                     ctx.gemm_type(self.type_id, &self.buf, x, y, rows, cols, n, x_off, y_off)?
                 }
                 other => return Err(unsupported_type(other)),
@@ -829,7 +834,7 @@ impl Matrix {
             12 => ctx.q4_k_row_f32(&self.buf, out, row, self.in_dim as u32, out_off),
             13 => ctx.q5_k_row_f32(&self.buf, out, row, self.in_dim as u32, out_off),
             14 => ctx.q6_k_row_f32(&self.buf, out, row, self.in_dim as u32, out_off),
-            6 | 7 | 30 | 39 => ctx.row_f32_type(
+            6 | 7 | 10 | 11 | 15 | 20 | 23 | 30 | 39 => ctx.row_f32_type(
                 self.type_id,
                 &self.buf,
                 out,
@@ -1361,7 +1366,10 @@ impl StackedMatrix {
                 ),
             ));
         }
-        if !matches!(type_id, 0 | 1 | 2 | 3 | 6 | 7 | 8 | 12 | 13 | 14 | 30 | 39) {
+        if !matches!(
+            type_id,
+            0 | 1 | 2 | 3 | 6 | 7 | 8 | 10 | 11 | 12 | 13 | 14 | 15 | 20 | 23 | 30 | 39
+        ) {
             return Err(BawleyError::new(
                 ErrorCode::UnsupportedQuantization,
                 format!(
@@ -1436,7 +1444,10 @@ impl StackedMatrix {
                 ),
             ));
         };
-        if !matches!(type_id, 0 | 1 | 2 | 3 | 6 | 7 | 8 | 12 | 13 | 14 | 30 | 39) {
+        if !matches!(
+            type_id,
+            0 | 1 | 2 | 3 | 6 | 7 | 8 | 10 | 11 | 12 | 13 | 14 | 15 | 20 | 23 | 30 | 39
+        ) {
             return Err(BawleyError::new(
                 ErrorCode::UnsupportedQuantization,
                 format!(
@@ -16535,6 +16546,169 @@ impl EngineModel {
                 p.tokens = p.planned.take().unwrap_or_default();
                 p.valid = true;
             }
+            Ok(())
+        })();
+        self.finish(result)
+    }
+
+    /// True when any layer is a Gated DeltaNet recurrent block.
+    pub fn has_gdn(&self) -> bool {
+        self.has_gdn
+    }
+
+    /// Current live session position on slot 0.
+    pub fn position(&self) -> usize {
+        self.positions.borrow()[0]
+    }
+
+    /// Admitted context capacity of this loaded engine.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// O(1) KV-cache rewind for attention-only draft models during external
+    /// speculative decoding (zero GPU copy). Refuses hybrid GDN models whose
+    /// recurrent state requires snapshot restore instead.
+    pub fn rewind_to(&self, pos: usize) -> Result<()> {
+        self.ensure_valid()?;
+        if self.has_gdn {
+            return Err(BawleyError::new(
+                ErrorCode::Internal,
+                "rewind_to cannot rewind a GDN model without snapshot restore",
+            ));
+        }
+        let cur = self.positions.borrow()[0];
+        if pos > cur {
+            return Err(BawleyError::new(
+                ErrorCode::Internal,
+                format!("rewind_to({pos}) exceeds current position {cur}"),
+            ));
+        }
+        self.drain()?;
+        self.prefill_in_flight.borrow_mut().clear();
+        self.mtp_pending.borrow_mut().clear();
+        self.mtp_ready_for_sampled.set(false);
+        self.positions.borrow_mut()[0] = pos;
+        let mut p = self.prefix.borrow_mut();
+        p.live_tokens.truncate(pos);
+        p.planned = None;
+        self.ple_tokens.borrow_mut().truncate(pos);
+        Ok(())
+    }
+
+    /// Save live GDN/layer snapshots on GPU (used when a hybrid GDN model acts
+    /// as an external speculative drafter).
+    pub fn snapshot_live_state(&self) -> Result<()> {
+        self.ensure_valid()?;
+        self.drain()?;
+        self.gpu.grouped(|| {
+            for layer in &self.layers {
+                layer.copy_snapshot(&self.gpu, true)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Restore live GDN/layer snapshots saved by [`Self::snapshot_live_state`]
+    /// and rewind slot 0 to `pos`.
+    pub fn restore_live_state(&self, pos: usize) -> Result<()> {
+        self.ensure_valid()?;
+        self.drain()?;
+        self.prefill_in_flight.borrow_mut().clear();
+        self.mtp_pending.borrow_mut().clear();
+        self.mtp_ready_for_sampled.set(false);
+        self.gpu.grouped(|| {
+            for layer in &self.layers {
+                layer.copy_snapshot(&self.gpu, false)?;
+            }
+            Ok(())
+        })?;
+        self.positions.borrow_mut()[0] = pos;
+        let mut p = self.prefix.borrow_mut();
+        p.live_tokens.truncate(pos);
+        p.planned = None;
+        self.ple_tokens.borrow_mut().truncate(pos);
+        Ok(())
+    }
+
+    /// Prefill pre-computed multimodal embeddings `[n_tokens, hidden]` (e.g.
+    /// vision tokens emitted by a GGUF `mmproj` projector) directly into the
+    /// unified Metal engine's residual stream, advancing slot 0 by `n_tokens`.
+    pub fn prefill_embeds(
+        &self,
+        embeds: &[f32],
+        n_tokens: usize,
+        want_logits: bool,
+        logits: &mut Vec<f32>,
+    ) -> Result<()> {
+        self.ensure_valid()?;
+        let hidden = self.graph.hidden;
+        if n_tokens == 0 || embeds.len() != n_tokens * hidden {
+            return Err(BawleyError::new(
+                ErrorCode::InvalidRequest,
+                format!(
+                    "prefill_embeds expected {} floats ({n_tokens} x {hidden}), got {}",
+                    n_tokens * hidden,
+                    embeds.len()
+                ),
+            ));
+        }
+        let result = (|| {
+            let mut offset = 0usize;
+            while offset < n_tokens {
+                let chunk_n = self.prefill_batch.min(n_tokens - offset);
+                let is_last = offset + chunk_n == n_tokens;
+                let pos = self.positions.borrow()[0];
+                if pos + chunk_n > self.capacity {
+                    return Err(BawleyError::new(
+                        ErrorCode::ContextExceedsBudget,
+                        format!(
+                            "multimodal embeddings ({} + {chunk_n}) exceed admitted context {}",
+                            pos, self.capacity
+                        ),
+                    ));
+                }
+                let slice = &embeds[offset * hidden..(offset + chunk_n) * hidden];
+                self.bound_prefill_in_flight();
+                let s = &self.prefill;
+                s.x.upload(0, &f32_bytes(slice))?;
+                let mode = ChunkMode::prefill(self.chunk_core.get());
+                let encode = || -> Result<()> {
+                    self.init_hc_from(&s.x, chunk_n)?;
+                    self.run_prefill_layers(s, chunk_n, pos, 0, mode, None)?;
+                    if is_last && want_logits {
+                        let ctx = self.gpu.context();
+                        let hh = hidden as u32;
+                        if self.hc_head.is_none() {
+                            ctx.copy_f32(&s.x, ((chunk_n - 1) * hidden) as u32, &self.x, 0, hh)?;
+                        }
+                        self.apply_final_norm_single(&self.x, &self.h, chunk_n - 1)?;
+                        self.head().gemv(&self.gpu, &self.h, &self.logits_buf)?;
+                        self.softcap_logits(&self.logits_buf, self.graph.vocab as u32)?;
+                    }
+                    Ok(())
+                };
+                if self.grouped.get() {
+                    self.gpu.grouped(encode)?;
+                } else {
+                    encode()?;
+                }
+                if is_last && want_logits {
+                    self.download_logits(logits)?;
+                    self.prefill_in_flight.borrow_mut().clear();
+                } else {
+                    self.prefill_in_flight
+                        .borrow_mut()
+                        .push_back(self.gpu.context().committed_dispatches());
+                }
+                self.positions.borrow_mut()[0] = pos + chunk_n;
+                offset += chunk_n;
+            }
+            // Multimodal sequences cannot be keyed by plain token IDs alone.
+            self.prefix.borrow_mut().live_tokens.clear();
+            self.prefix.borrow_mut().planned = None;
+            self.mtp_pending.borrow_mut().clear();
+            self.mtp_ready_for_sampled.set(false);
             Ok(())
         })();
         self.finish(result)
@@ -33680,5 +33854,192 @@ mod lookup_tests {
         let mut logits = Vec::new();
         model.prefill_chunk(&[1, 2, 3], true, &mut logits).unwrap();
         assert!(!logits.is_empty());
+    }
+
+    #[test]
+    fn metal_q2k_q3k_q8k_iq4_kernels_match_cpu_dequant() {
+        use crate::tensor::{dequant_into, f32_to_f16_bits};
+        let gpu = Qwen35Gpu::open().expect("Metal device required");
+        let ctx = gpu.context();
+        let rows = 9u32;
+        let cols = 512u32; // multiple of 256 for K-quants & IQ4_XS and 32 for IQ4_NL
+        let batch = 3u32;
+        let x_host: Vec<f32> = (0..(batch * cols) as usize)
+            .map(|i| (((i * 31 + 7) % 29) as f32 - 14.0) * 0.04)
+            .collect();
+        let x_buf = gpu.buffer(x_host.len() * 4).unwrap();
+        x_buf.upload(0, &f32_bytes(&x_host)).unwrap();
+
+        let cases: &[(u32, &str, Vec<u8>)] = &[
+            (
+                10,
+                "Q2_K",
+                (0..(rows * (cols / 256)) as usize)
+                    .flat_map(|b| {
+                        let mut blk = [0u8; 84];
+                        for (i, dst) in blk.iter_mut().enumerate().take(16) {
+                            *dst = ((b * 7 + i * 19 + 3) & 0xff) as u8;
+                        }
+                        for i in 0..64 {
+                            blk[16 + i] = ((b * 13 + i * 29 + 5) & 0xff) as u8;
+                        }
+                        let d = 0.03125 * (1.0 + (b % 4) as f32 * 0.25);
+                        let dmin = 0.015625 * (1.0 + (b % 3) as f32 * 0.5);
+                        blk[80..82].copy_from_slice(&f32_to_f16_bits(d).to_le_bytes());
+                        blk[82..84].copy_from_slice(&f32_to_f16_bits(dmin).to_le_bytes());
+                        blk
+                    })
+                    .collect(),
+            ),
+            (
+                11,
+                "Q3_K",
+                (0..(rows * (cols / 256)) as usize)
+                    .flat_map(|b| {
+                        let mut blk = [0u8; 110];
+                        for (i, dst) in blk.iter_mut().enumerate().take(32) {
+                            *dst = ((b * 17 + i * 23 + 11) & 0xff) as u8;
+                        }
+                        for i in 0..64 {
+                            blk[32 + i] = ((b * 11 + i * 37 + 1) & 0xff) as u8;
+                        }
+                        for i in 0..12 {
+                            blk[96 + i] = ((b * 5 + i * 41 + 9) & 0xff) as u8;
+                        }
+                        let d = 0.0078125 * (1.0 + (b % 5) as f32 * 0.25);
+                        blk[108..110].copy_from_slice(&f32_to_f16_bits(d).to_le_bytes());
+                        blk
+                    })
+                    .collect(),
+            ),
+            (
+                15,
+                "Q8_K",
+                (0..(rows * (cols / 256)) as usize)
+                    .flat_map(|b| {
+                        let mut blk = [0u8; 292];
+                        let d = 0.005f32 * (1.0 + (b % 5) as f32 * 0.3);
+                        blk[0..4].copy_from_slice(&d.to_le_bytes());
+                        for i in 0..256 {
+                            blk[4 + i] = (((b * 29 + i * 17) % 251) as i32 - 125) as i8 as u8;
+                        }
+                        blk
+                    })
+                    .collect(),
+            ),
+            (
+                20,
+                "IQ4_NL",
+                (0..(rows * (cols / 32)) as usize)
+                    .flat_map(|b| {
+                        let mut blk = [0u8; 18];
+                        let d = 0.0078125 * (1.0 + (b % 4) as f32 * 0.25);
+                        blk[0..2].copy_from_slice(&f32_to_f16_bits(d).to_le_bytes());
+                        for j in 0..16 {
+                            blk[2 + j] = ((b * 19 + j * 13 + 7) & 0xff) as u8;
+                        }
+                        blk
+                    })
+                    .collect(),
+            ),
+            (
+                23,
+                "IQ4_XS",
+                (0..(rows * (cols / 256)) as usize)
+                    .flat_map(|b| {
+                        let mut blk = [0u8; 136];
+                        let d = 0.00390625 * (1.0 + (b % 4) as f32 * 0.25);
+                        blk[0..2].copy_from_slice(&f32_to_f16_bits(d).to_le_bytes());
+                        let scales_h = ((b as u16).wrapping_mul(0x39A5)) ^ 0x55AA;
+                        blk[2..4].copy_from_slice(&scales_h.to_le_bytes());
+                        for j in 0..4 {
+                            blk[4 + j] = ((b * 23 + j * 31 + 3) & 0xff) as u8;
+                        }
+                        for j in 0..128 {
+                            blk[8 + j] = ((b * 13 + j * 29 + 17) & 0xff) as u8;
+                        }
+                        blk
+                    })
+                    .collect(),
+            ),
+        ];
+
+        for (type_id, name, raw) in cases {
+            let mut w_f32 = Vec::with_capacity((rows * cols) as usize);
+            dequant_into(*type_id, raw, &mut w_f32).unwrap();
+            assert_eq!(w_f32.len(), (rows * cols) as usize);
+
+            let w_buf = gpu.buffer(raw.len()).unwrap();
+            w_buf.upload(0, raw).unwrap();
+
+            // 1. row_f32_type & row_indirect_f32 match CPU dequant bit-for-bit.
+            let target_row = 5u32;
+            let row_out = gpu.buffer(cols as usize * 4).unwrap();
+            ctx.row_f32_type(*type_id, &w_buf, &row_out, target_row, cols, 0)
+                .unwrap();
+            let mut row_bytes = vec![0u8; cols as usize * 4];
+            row_out.download(0, &mut row_bytes).unwrap();
+            let row_gpu = bytes_f32(&row_bytes);
+            let row_cpu = &w_f32
+                [target_row as usize * cols as usize..(target_row as usize + 1) * cols as usize];
+            for c in 0..cols as usize {
+                assert!(
+                    (row_gpu[c] - row_cpu[c]).abs() < 1e-5,
+                    "{name} row_f32 mismatch at col {c}: gpu={} cpu={}",
+                    row_gpu[c],
+                    row_cpu[c]
+                );
+            }
+
+            let ids_buf = gpu.buffer(4).unwrap();
+            ids_buf.upload(0, &target_row.to_le_bytes()).unwrap();
+            let ind_out = gpu.buffer(cols as usize * 4).unwrap();
+            ctx.row_indirect_f32(&w_buf, *type_id, rows, cols, &ids_buf, 0, &ind_out)
+                .unwrap();
+            ind_out.download(0, &mut row_bytes).unwrap();
+            let ind_gpu = bytes_f32(&row_bytes);
+            assert_eq!(ind_gpu, row_gpu, "{name} row_indirect != row_f32");
+
+            // 2. gemv_off matches CPU matvec.
+            let y_buf = gpu.buffer(rows as usize * 4).unwrap();
+            ctx.gemv_off(*type_id, &w_buf, 0, &x_buf, 0, &y_buf, 0, rows, cols)
+                .unwrap();
+            let mut y_bytes = vec![0u8; rows as usize * 4];
+            y_buf.download(0, &mut y_bytes).unwrap();
+            let y_gpu = bytes_f32(&y_bytes);
+            for r in 0..rows as usize {
+                let mut ref_sum = 0.0f64;
+                for c in 0..cols as usize {
+                    ref_sum += w_f32[r * cols as usize + c] as f64 * x_host[c] as f64;
+                }
+                assert!(
+                    (y_gpu[r] as f64 - ref_sum).abs() < 1e-3,
+                    "{name} gemv mismatch at row {r}: gpu={} cpu={ref_sum}",
+                    y_gpu[r]
+                );
+            }
+
+            // 3. gemm_type (batch=3) matches CPU matmul for every token row.
+            let ym_buf = gpu.buffer((batch * rows) as usize * 4).unwrap();
+            ctx.gemm_type(*type_id, &w_buf, &x_buf, &ym_buf, rows, cols, batch, 0, 0)
+                .unwrap();
+            let mut ym_bytes = vec![0u8; (batch * rows) as usize * 4];
+            ym_buf.download(0, &mut ym_bytes).unwrap();
+            let ym_gpu = bytes_f32(&ym_bytes);
+            for b in 0..batch as usize {
+                for r in 0..rows as usize {
+                    let mut ref_sum = 0.0f64;
+                    for c in 0..cols as usize {
+                        ref_sum += w_f32[r * cols as usize + c] as f64
+                            * x_host[b * cols as usize + c] as f64;
+                    }
+                    let got = ym_gpu[b * rows as usize + r] as f64;
+                    assert!(
+                        (got - ref_sum).abs() < 1e-3,
+                        "{name} gemm mismatch at batch {b} row {r}: gpu={got} cpu={ref_sum}"
+                    );
+                }
+            }
+        }
     }
 }

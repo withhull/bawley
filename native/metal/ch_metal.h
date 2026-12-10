@@ -663,6 +663,13 @@ int ch_metal_f32_axpy_off(ch_metal_ctx *ctx, ch_metal_buffer *a, uint64_t a_off_
                           ch_metal_buffer *y, uint64_t y_off_bytes, float alpha, uint32_t n,
                           char *err, size_t err_cap);
 
+/* Decode encoded image bytes (PNG, JPEG, WebP, BMP, HEIC, GIF, TIFF) into a
+ * packed 24-bit RGB buffer via Apple ImageIO/CoreGraphics. Caller frees
+ * *out_rgb with ch_metal_free_image_rgb(). */
+int ch_metal_decode_image_rgb(const uint8_t *data, size_t len, uint32_t *out_w, uint32_t *out_h,
+                              uint8_t **out_rgb, char *err, size_t err_cap);
+void ch_metal_free_image_rgb(uint8_t *buf);
+
 #ifdef __cplusplus
 }
 #endif

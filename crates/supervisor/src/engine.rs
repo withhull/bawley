@@ -424,6 +424,7 @@ mod tests {
             sampling: bawley_backend::SamplingPolicy::default(),
             ignore_eos: false,
             response_format: None,
+            images: Vec::new(),
         }
     }
 
