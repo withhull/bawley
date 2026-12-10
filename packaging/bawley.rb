@@ -11,11 +11,11 @@
 class Bawley < Formula
   desc "Run Qwen, Llama, Gemma, and other open-weight models locally on Apple Silicon"
   homepage "https://bawley.run"
-  version "0.2.3"
+  version "0.3.0"
   license "Apache-2.0"
 
   url "https://github.com/withhull/bawley/releases/download/v#{version}/bawley-#{version}-macos-arm64.tar.gz"
-  sha256 "3cdc95b0b6ddde5f45909fe0945f1f7f7d44ee5c887feba9a3332874e6187d2f"
+  sha256 "d0fa86db68bece297c89351050f1934e9706f21854a6ec64599501196398ebcf"
 
   head do
     url "https://github.com/withhull/bawley.git", branch: "main"
