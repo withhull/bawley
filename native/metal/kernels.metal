@@ -593,6 +593,36 @@ kernel void ch_silu_mul_f32(device const float *gate [[buffer(0)]],
     out[gid] = s * up[gid];
 }
 
+/* OpenAI SwiGLU (gpt-oss / minimax-m3; matches ggml_compute_forward_swiglu_oai_f32):
+ * x = min(gate[i], limit); y = clamp(up[i], -limit, limit);
+ * out[i] = (x / (1 + exp(alpha * (-x)))) * (y + 1). */
+kernel void ch_swiglu_oai_mul_f32(device const float *gate [[buffer(0)]],
+                                  device const float *up [[buffer(1)]],
+                                  device float *out [[buffer(2)]],
+                                  constant uint &n [[buffer(3)]],
+                                  constant float &alpha [[buffer(4)]],
+                                  constant float &limit [[buffer(5)]],
+                                  uint gid [[thread_position_in_grid]]) {
+    if (gid >= n) {
+        return;
+    }
+    const float x = min(gate[gid], limit);
+    const float y = clamp(up[gid], -limit, limit);
+    const float out_glu = x / (1.0f + exp(alpha * (-x)));
+    out[gid] = out_glu * (y + 1.0f);
+}
+
+/* Logit softcapping (gemma4 / inkling2): x[i] = cap * tanh(x[i] / cap). */
+kernel void ch_softcap_f32(device float *x [[buffer(0)]],
+                           constant uint &n [[buffer(1)]],
+                           constant float &cap [[buffer(2)]],
+                           uint gid [[thread_position_in_grid]]) {
+    if (gid >= n) {
+        return;
+    }
+    x[gid] = cap * precise::tanh(x[gid] / cap);
+}
+
 /* Dequantize one F16 matrix row to f32 (embedding rows for F16 artifacts). */
 kernel void ch_f16_row_f32(device const half *w [[buffer(0)]],
                            device float *out [[buffer(1)]],
@@ -1395,7 +1425,8 @@ template <typename C>
 inline void ch_q35_attend(const device float *qh, const device C *kc, const device C *vc,
                           device float *oh, device float *head_scratch, uint start, uint seq,
                           uint head_dim, float scale, uint tid, uint lane, uint simd_group,
-                          threadgroup float *reduce_scratch, threadgroup float *row_stats) {
+                          threadgroup float *reduce_scratch, threadgroup float *row_stats,
+                          bool has_sink = false, float sink_val = 0.0f) {
     for (uint j = start + simd_group; j < seq; j += 4u) {
         const device C *kr = kc + (size_t)j * (size_t)head_dim;
         float part = 0.0f;
@@ -1423,6 +1454,9 @@ inline void ch_q35_attend(const device float *qh, const device C *kc, const devi
         for (uint g = 1u; g < 4u; ++g) {
             m = max(m, reduce_scratch[g]);
         }
+        if (has_sink) {
+            m = max(m, sink_val);
+        }
         row_stats[0] = m;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1434,7 +1468,7 @@ inline void ch_q35_attend(const device float *qh, const device C *kc, const devi
     }
     const float denom = ch_reduce_sum_128(local_sum, reduce_scratch, lane, simd_group);
     if (tid == 0u) {
-        row_stats[1] = denom;
+        row_stats[1] = has_sink ? (denom + exp(sink_val - row_max)) : denom;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float norm = row_stats[1];
@@ -1533,6 +1567,155 @@ template [[host_name("ch_qwen35_attention_f16_chunk")]] kernel void
 ch_qwen35_attention_chunk<half>(CH_ATTN_CHUNK_ARGS(half));
 template [[host_name("ch_qwen35_attention_f32_chunk")]] kernel void
 ch_qwen35_attention_chunk<float>(CH_ATTN_CHUNK_ARGS(float));
+
+/* Causal/SWA attention with learned per-head attention sinks (gpt-oss):
+ * sinks[head] adds a virtual zero-value key with logit sinks[head]. */
+template <typename C>
+kernel void ch_attention_sinks_chunk(device const float *q [[buffer(0)]],
+                                     device const C *k_cache [[buffer(1)]],
+                                     device const C *v_cache [[buffer(2)]],
+                                     device float *out [[buffer(3)]],
+                                     device float *scratch [[buffer(4)]],
+                                     device const float *sinks [[buffer(5)]],
+                                     constant uint &pos0 [[buffer(6)]],
+                                     constant uint &cap [[buffer(7)]],
+                                     constant uint &head_dim [[buffer(8)]],
+                                     constant uint &group [[buffer(9)]],
+                                     constant float &scale [[buffer(10)]],
+                                     constant uint &heads [[buffer(11)]],
+                                     constant uint &window [[buffer(12)]],
+                                     uint2 tg [[threadgroup_position_in_grid]],
+                                     uint tid [[thread_index_in_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]],
+                                     uint simd_group [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float reduce_scratch[4];
+    threadgroup float row_stats[2];
+    const uint head = tg.x;
+    const uint t = tg.y;
+    const uint kv_head = head / group;
+    const size_t row = (size_t)t * heads + head;
+    const uint seq = pos0 + t + 1u;
+    ch_q35_attend(q + row * (size_t)head_dim,
+                  k_cache + ((size_t)kv_head * (size_t)cap) * (size_t)head_dim,
+                  v_cache + ((size_t)kv_head * (size_t)cap) * (size_t)head_dim,
+                  out + row * (size_t)head_dim, scratch + row * (size_t)cap,
+                  ch_attn_start(seq, window), seq, head_dim, scale, tid, lane, simd_group,
+                  reduce_scratch, row_stats, true, sinks[head]);
+}
+
+#define CH_ATTN_SINKS_ARGS(C)                                                               \
+    device const float *q [[buffer(0)]], device const C *k_cache [[buffer(1)]],             \
+        device const C *v_cache [[buffer(2)]], device float *out [[buffer(3)]],             \
+        device float *scratch [[buffer(4)]], device const float *sinks [[buffer(5)]],       \
+        constant uint &pos0 [[buffer(6)]], constant uint &cap [[buffer(7)]],                \
+        constant uint &head_dim [[buffer(8)]], constant uint &group [[buffer(9)]],          \
+        constant float &scale [[buffer(10)]], constant uint &heads [[buffer(11)]],          \
+        constant uint &window [[buffer(12)]], uint2 tg [[threadgroup_position_in_grid]],    \
+        uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],  \
+        uint simd_group [[simdgroup_index_in_threadgroup]]
+
+template [[host_name("ch_attention_sinks_f16_chunk")]] kernel void
+ch_attention_sinks_chunk<half>(CH_ATTN_SINKS_ARGS(half));
+template [[host_name("ch_attention_sinks_f32_chunk")]] kernel void
+ch_attention_sinks_chunk<float>(CH_ATTN_SINKS_ARGS(float));
+
+kernel void ch_attention_sinks_q8_0_chunk(device const float *q [[buffer(0)]],
+                                          device const uchar *k_cache [[buffer(1)]],
+                                          device const uchar *v_cache [[buffer(2)]],
+                                          device float *out [[buffer(3)]],
+                                          device float *scratch [[buffer(4)]],
+                                          device const float *sinks [[buffer(5)]],
+                                          constant uint &pos0 [[buffer(6)]],
+                                          constant uint &cap [[buffer(7)]],
+                                          constant uint &head_dim [[buffer(8)]],
+                                          constant uint &group [[buffer(9)]],
+                                          constant float &scale [[buffer(10)]],
+                                          constant uint &heads [[buffer(11)]],
+                                          constant uint &window [[buffer(12)]],
+                                          uint2 tg [[threadgroup_position_in_grid]],
+                                          uint tid [[thread_index_in_threadgroup]],
+                                          uint lane [[thread_index_in_simdgroup]],
+                                          uint simd_group [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float reduce_scratch[4];
+    threadgroup float row_stats[2];
+    const uint head = tg.x;
+    const uint t = tg.y;
+    const uint kv_head = head / group;
+    const size_t row = (size_t)t * heads + head;
+    const uint seq = pos0 + t + 1u;
+    const uint start = ch_attn_start(seq, window);
+    const uint blocks = head_dim / 32u;
+    const size_t row_bytes = (size_t)blocks * 34u;
+    const device float *qh = q + row * (size_t)head_dim;
+    const device uchar *kc = k_cache + (size_t)kv_head * (size_t)cap * row_bytes;
+    const device uchar *vc = v_cache + (size_t)kv_head * (size_t)cap * row_bytes;
+    device float *oh = out + row * (size_t)head_dim;
+    device float *head_scratch = scratch + row * (size_t)cap;
+    const float sink_val = sinks[head];
+
+    for (uint j = start + simd_group; j < seq; j += 4u) {
+        const device uchar *kr = kc + (size_t)j * row_bytes;
+        float part = 0.0f;
+        for (uint b = 0u; b < blocks; ++b) {
+            const device uchar *kblk = kr + (size_t)b * 34u;
+            const float kd = (float)(*(const device half *)kblk);
+            const float kq = (float)(char)kblk[2u + lane];
+            part += qh[b * 32u + lane] * (kd * kq);
+        }
+        const float s = simd_sum(part) * scale;
+        if (lane == 0u) {
+            head_scratch[j] = s;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+
+    float local_max = -INFINITY;
+    for (uint j = start + tid; j < seq; j += 128u) {
+        local_max = max(local_max, head_scratch[j]);
+    }
+    local_max = simd_max(local_max);
+    if (lane == 0u) {
+        reduce_scratch[simd_group] = local_max;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float m = reduce_scratch[0];
+        for (uint g = 1u; g < 4u; ++g) {
+            m = max(m, reduce_scratch[g]);
+        }
+        row_stats[0] = max(m, sink_val);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float row_max = row_stats[0];
+
+    float local_sum = 0.0f;
+    for (uint j = start + tid; j < seq; j += 128u) {
+        local_sum += exp(head_scratch[j] - row_max);
+    }
+    const float denom = ch_reduce_sum_128(local_sum, reduce_scratch, lane, simd_group);
+    if (tid == 0u) {
+        row_stats[1] = denom + exp(sink_val - row_max);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float norm = row_stats[1];
+    for (uint j = start + tid; j < seq; j += 128u) {
+        head_scratch[j] = exp(head_scratch[j] - row_max) / norm;
+    }
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+
+    for (uint d = tid; d < head_dim; d += 128u) {
+        const uint b = d >> 5u;
+        const uint off = d & 31u;
+        float accv = 0.0f;
+        for (uint j = start; j < seq; ++j) {
+            const device uchar *vblk = vc + (size_t)j * row_bytes + (size_t)b * 34u;
+            const float vd = (float)(*(const device half *)vblk);
+            const float vq = (float)(char)vblk[2u + off];
+            accv += head_scratch[j] * (vd * vq);
+        }
+        oh[d] = accv;
+    }
+}
 
 /* Generic chunk/decode causal attention over Q8_0 packed KV caches (ADR-014
  * item 4): 34 bytes per 32 elements ([half d][int8_t qs[32]]). Requires

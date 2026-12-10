@@ -1,6 +1,6 @@
 # Bawley
 
-Run Qwen, DeepSeek, GLM, Llama, Gemma, Mistral, and other open-weight models locally on Apple Silicon Macs with a native Metal engine.
+Run Gemma 4, GPT-OSS, Qwen3.5 / 3.6 / 4, DeepSeek, GLM, and other open-weight models locally on Apple Silicon Macs with a native Metal engine.
 
 Website: [bawley.run](https://bawley.run)
 
@@ -59,10 +59,16 @@ bawley launch codex --config --model qwen3.5:9b
 
 ## Models
 
-Run `bawley pull --list` to see all 33 built-in catalog tags, or pull any Hugging Face GGUF directly (`bawley pull org/repo:file.gguf`).
+Run `bawley pull --list` to see all 25 built-in catalog tags, or pull any Hugging Face GGUF directly (`bawley pull org/repo:file.gguf`).
 
 | Tag | Family | Quant | Size | Command |
 | --- | --- | --- | --- | --- |
+| `gemma4:e2b` | Gemma 4 (PLE) | `Q4_K_M` | ~3.1 GiB | `bawley pull gemma4:e2b` |
+| `gemma4:e4b` | Gemma 4 (PLE) | `Q4_K_M` | ~5.3 GiB | `bawley pull gemma4:e4b` |
+| `gemma4:26b-a4b` | Gemma 4 MoE | `UD-Q4_K_M` | ~16.8 GiB | `bawley pull gemma4:26b-a4b` |
+| `gemma4:31b` | Gemma 4 Dense | `Q4_K_M` | ~18.7 GiB | `bawley pull gemma4:31b` |
+| `gpt-oss:20b` | GPT-OSS MoE | `Q4_K_M` | ~11.6 GiB | `bawley pull gpt-oss:20b` |
+| `gpt-oss:120b` | GPT-OSS MoE | `Q4_K_M` | ~63 GiB | `bawley pull gpt-oss:120b` |
 | `qwen3.5:0.8b` | Qwen3.5 | `Q4_K_M` | ~524 MiB | `bawley pull qwen3.5:0.8b` |
 | `qwen3.5:2b` | Qwen3.5 | `Q4_K_M` | ~1.2 GiB | `bawley pull qwen3.5:2b` |
 | `qwen3.5:4b` | Qwen3.5 | `Q4_K_M` | ~2.7 GiB | `bawley pull qwen3.5:4b` |
@@ -71,17 +77,11 @@ Run `bawley pull --list` to see all 33 built-in catalog tags, or pull any Huggin
 | `qwen3.6:35b-a3b` | Qwen3.6 MoE | `Q4_K_M` | ~21 GiB | `bawley pull qwen3.6:35b-a3b` |
 | `qwen3:4b-thinking` | Qwen3 Thinking | `Q4_K_M` | ~2.5 GiB | `bawley pull qwen3:4b-thinking` |
 | `qwen3-coder:30b` | Qwen3-Coder MoE | `Q4_K_M` | ~18.6 GiB | `bawley pull qwen3-coder:30b` |
-| `qwen2.5-coder:7b` | Qwen2.5-Coder | `Q4_K_M` | ~4.7 GiB | `bawley pull qwen2.5-coder:7b` |
-| `deepseek-r1:7b` | DeepSeek-R1 Thinking | `Q4_K_M` | ~4.7 GiB | `bawley pull deepseek-r1:7b` |
 | `deepseek-r1:14b` | DeepSeek-R1 Thinking | `Q4_K_M` | ~9.0 GiB | `bawley pull deepseek-r1:14b` |
-| `glm4:9b` | GLM-4 | `Q4_K_M` | ~5.7 GiB | `bawley pull glm4:9b` |
 | `glm-z1:9b` | GLM-Z1 Thinking | `Q4_K_M` | ~5.7 GiB | `bawley pull glm-z1:9b` |
-| `gemma3:4b` | Gemma 3 | `Q4_K_M` | ~2.5 GiB | `bawley pull gemma3:4b` |
-| `llama3.2:3b` | Llama 3.2 | `Q4_K_M` | ~1.9 GiB | `bawley pull llama3.2:3b` |
-| `mistral:7b` | Mistral | `Q4_K_M` | ~4.4 GiB | `bawley pull mistral:7b` |
 
-Supported architectures: `qwen2`, `qwen2moe`, `qwen3`, `qwen3moe`, `qwen35`, `qwen35moe`, `qwen4exp`, `deepseek` (DeepSeek-MoE + DeepSeek-R1-Distill via `qwen2`/`llama`), `glm4`, `glm4moe`, `gemma3`, and `llama` (Llama / Mistral).  
-Supported quantizations: `F32`, `F16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q4_K`, `Q5_K`, `Q6_K` on Metal (plus off-GPU `F8_E4M3` for `qwen4exp` PLE tables), single-file and multi-shard GGUF (`-00001-of-0000N.gguf`).
+Supported architectures: `gemma4`, `gpt-oss`, `qwen4exp`, `qwen35`, `qwen35moe`, `qwen3`, `qwen3moe`, `qwen2`, `qwen2moe`, `deepseek`, `glm4`, `glm4moe`, `gemma3`, and `llama`.  
+Supported quantizations: `F32`, `F16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q4_K`, `Q5_K`, `Q6_K` on Metal (plus off-GPU `F8_E4M3` / host-streamed PLE tables for `gemma4` and `qwen4exp`), single-file and multi-shard GGUF (`-00001-of-0000N.gguf`).
 
 ## API
 

@@ -2,9 +2,9 @@
 //! adapter only describes; it never executes.
 
 use super::graph::{
-    AttentionSpec, FfnSpec, GatedDeltaNetSpec, HyperConnDownSpec, HyperConnSpec, LayerSpec,
-    MixerSpec, ModelGraph, MoeGateUpSpec, MoeGating, MtpSpec, PleSpec, QsaIndexerSpec,
-    SharedExpertSpec, Tensor,
+    AttentionSpec, FfnSpec, GatedDeltaNetSpec, GluActivation, HyperConnDownSpec, HyperConnSpec,
+    LayerSpec, MixerSpec, ModelGraph, MoeActivation, MoeGateUpSpec, MoeGating, MtpSpec, PleSpec,
+    QsaIndexerSpec, SharedExpertSpec, Tensor,
 };
 use crate::model::{Qwen3Config, TensorNames};
 use crate::qwen35::{Qwen35AttentionTensors, Qwen35Config, Qwen35Layout};
@@ -80,8 +80,13 @@ fn qwen35_layer(cfg: &Qwen35Config, layer: &crate::qwen35::Qwen35Layer) -> Layer
             q_bias: None,
             k_bias: None,
             v_bias: None,
+            o_bias: None,
             q_norm: Some(t(q_norm)),
             k_norm: Some(t(k_norm)),
+            v_norm_unweighted: false,
+            attn_sinks: None,
+            attn_scale: None,
+            kv_source_layer: None,
             heads: cfg.heads as usize,
             kv_heads: cfg.kv_heads as usize,
             head_dim: cfg.head_dim as usize,
@@ -108,6 +113,8 @@ fn qwen35_layer(cfg: &Qwen35Config, layer: &crate::qwen35::Qwen35Layer) -> Layer
             width: cfg.ffn as usize,
         },
         ffn_out_norm: None,
+        gemma4_ple_layer: None,
+        out_scale: None,
     }
 }
 
@@ -129,11 +136,13 @@ fn qwen35_graph(
         final_norm: Some(t(&layout.output_norm)),
         hc_head: None,
         ple: None,
+        gemma4_ple: None,
         head: layout
             .output
             .as_ref()
             .map(t)
             .unwrap_or(t(&layout.token_embd)),
+        final_logit_softcap: None,
         mtp,
         eos_token_id: cfg.eos_token_id,
     }
@@ -179,8 +188,13 @@ pub fn qwen3(cfg: &Qwen3Config, names: &TensorNames, insp: &GgufInspection) -> R
                 q_bias: None,
                 k_bias: None,
                 v_bias: None,
+                o_bias: None,
                 q_norm: Some(index(&names.attn_q_norm[l])?),
                 k_norm: Some(index(&names.attn_k_norm[l])?),
+                v_norm_unweighted: false,
+                attn_sinks: None,
+                attn_scale: None,
+                kv_source_layer: None,
                 heads: cfg.heads as usize,
                 kv_heads: cfg.kv_heads as usize,
                 head_dim: cfg.key_length as usize,
@@ -202,6 +216,8 @@ pub fn qwen3(cfg: &Qwen3Config, names: &TensorNames, insp: &GgufInspection) -> R
                 width: cfg.ffn as usize,
             },
             ffn_out_norm: None,
+            gemma4_ple_layer: None,
+            out_scale: None,
         });
     }
     let embedding = index(&names.token_embd)?;
@@ -221,6 +237,8 @@ pub fn qwen3(cfg: &Qwen3Config, names: &TensorNames, insp: &GgufInspection) -> R
             Some(output) => index(output)?,
             None => embedding,
         },
+        gemma4_ple: None,
+        final_logit_softcap: None,
         mtp: None,
         eos_token_id: cfg.eos_token_id,
     })
@@ -325,8 +343,13 @@ pub fn gemma3(insp: &GgufInspection) -> Result<ModelGraph> {
                 q_bias: None,
                 k_bias: None,
                 v_bias: None,
+                o_bias: None,
                 q_norm: Some(index(&p("attn_q_norm"))?),
                 k_norm: Some(index(&p("attn_k_norm"))?),
+                v_norm_unweighted: false,
+                attn_sinks: None,
+                attn_scale: None,
+                kv_source_layer: None,
                 heads,
                 kv_heads,
                 head_dim: key_len,
@@ -352,6 +375,8 @@ pub fn gemma3(insp: &GgufInspection) -> Result<ModelGraph> {
                 width: ffn,
             },
             ffn_out_norm: Some(index(&p("post_ffw_norm"))?),
+            gemma4_ple_layer: None,
+            out_scale: None,
         });
     }
     Ok(ModelGraph {
@@ -367,6 +392,352 @@ pub fn gemma3(insp: &GgufInspection) -> Result<ModelGraph> {
         hc_head: None,
         ple: None,
         head: embedding,
+        gemma4_ple: None,
+        final_logit_softcap: None,
+        mtp: None,
+        eos_token_id: insp
+            .get_u64("tokenizer.ggml.eos_token_id")
+            .map(|v| v as u32),
+    })
+}
+
+/// Google Gemma 4 (`general.architecture = "gemma4"`): E2B, E4B, 12B,
+/// 26B-A4B MoE, and 31B, derived verbatim from `llama.cpp b13122` (`gemma4.cpp`).
+/// Supports heterogeneous SWA vs. full-attention head dimensions, proportional
+/// RoPE (`rope_freqs.weight`), shared KV layers (`shared_kv_layers`), optional
+/// `attn_v` aliasing `attn_k`, unweighted V-RMSNorm, `attn_scale = 1.0`,
+/// sandwich norms, off-GPU Per-Layer Embeddings (PLE), double-wide MLPs,
+/// parallel shared GeGLU + routed GeGLU MoE (`26B-A4B`), per-layer output
+/// scale, and final logit softcapping.
+pub fn gemma4(insp: &GgufInspection) -> Result<ModelGraph> {
+    let refuse = |what: String| {
+        BawleyError::new(ErrorCode::UnsupportedArchitecture, what).with_action(
+            "Confirm the artifact with 'bawley inspect'; Gemma 4 parameters are never guessed.",
+        )
+    };
+    let get_u64_at = |key: &str, l: usize| -> Option<usize> {
+        match insp.get(key) {
+            Some(bawley_manifest::gguf::GgufValue::Array(arr)) => {
+                arr.get(l).and_then(|v| v.as_u64()).map(|v| v as usize)
+            }
+            Some(v) => v.as_u64().map(|v| v as usize),
+            None => None,
+        }
+    };
+    let req_u64 = |key: &str| -> Result<usize> {
+        insp.get_u64(key)
+            .filter(|&v| v > 0)
+            .map(|v| v as usize)
+            .ok_or_else(|| refuse(format!("gemma4 artifact is missing positive {key:?}")))
+    };
+
+    let n_layers = req_u64("gemma4.block_count")?;
+    let hidden = req_u64("gemma4.embedding_length")?;
+    let eps = insp
+        .get("gemma4.attention.layer_norm_rms_epsilon")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .unwrap_or(1e-6);
+    let swa_window = insp
+        .get_u64("gemma4.attention.sliding_window")
+        .filter(|&v| v > 0)
+        .map(|v| v as usize);
+    let swa_pattern: Vec<bool> = match insp.get("gemma4.attention.sliding_window_pattern") {
+        Some(bawley_manifest::gguf::GgufValue::Array(arr)) if arr.len() >= n_layers => arr
+            .iter()
+            .take(n_layers)
+            .map(|v| match v {
+                bawley_manifest::gguf::GgufValue::Bool(b) => Ok(*b),
+                other => Err(refuse(format!(
+                    "gemma4.attention.sliding_window_pattern entry must be bool, got {}",
+                    other.type_name()
+                ))),
+            })
+            .collect::<Result<Vec<_>>>()?,
+        _ => {
+            return Err(refuse(
+                "gemma4 artifact is missing boolean array gemma4.attention.sliding_window_pattern"
+                    .into(),
+            ));
+        }
+    };
+    let n_kv_shared = insp
+        .get_u64("gemma4.attention.shared_kv_layers")
+        .unwrap_or(0) as usize;
+    if n_kv_shared >= n_layers {
+        return Err(refuse(format!(
+            "gemma4.attention.shared_kv_layers ({n_kv_shared}) must be < block_count ({n_layers})"
+        )));
+    }
+    let n_layer_kv_from_start = n_layers - n_kv_shared;
+
+    let key_len_full_opt = insp
+        .get_u64("gemma4.attention.key_length")
+        .filter(|&v| v > 0)
+        .map(|v| v as usize);
+    let key_len_swa_opt = insp
+        .get_u64("gemma4.attention.key_length_swa")
+        .filter(|&v| v > 0)
+        .map(|v| v as usize);
+    let rope_base_full = insp
+        .get("gemma4.rope.freq_base")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .unwrap_or(1_000_000.0);
+    let rope_base_swa = insp
+        .get("gemma4.rope.freq_base_swa")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .unwrap_or(10_000.0);
+    let rope_dims_full_opt = insp
+        .get_u64("gemma4.rope.dimension_count")
+        .filter(|&v| v > 0)
+        .map(|v| v as usize);
+    let rope_dims_swa_opt = insp
+        .get_u64("gemma4.rope.dimension_count_swa")
+        .filter(|&v| v > 0)
+        .map(|v| v as usize);
+    let embd_per_layer = insp
+        .get_u64("gemma4.embedding_length_per_layer_input")
+        .unwrap_or(0) as usize;
+    let final_logit_softcap = insp
+        .get("gemma4.final_logit_softcapping")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .filter(|&v| v > 0.0);
+
+    let expert_count_meta = insp.get_u64("gemma4.expert_count").unwrap_or(0) as usize;
+    let expert_used_meta = insp.get_u64("gemma4.expert_used_count").unwrap_or(0) as usize;
+
+    let find = |name: &str| -> Option<Tensor> {
+        insp.tensors
+            .iter()
+            .position(|t| t.name == name)
+            .map(|index| Tensor { index })
+    };
+    let index = |name: &str| -> Result<Tensor> {
+        find(name).ok_or_else(|| refuse(format!("gemma4 artifact is missing tensor {name:?}")))
+    };
+
+    let embedding = index("token_embd.weight")?;
+    let head = find("output.weight").unwrap_or(embedding);
+    let final_norm = index("output_norm.weight")?;
+    let vocab = insp.tensors[embedding.index]
+        .dims
+        .get(1)
+        .copied()
+        .unwrap_or(0) as usize;
+    if vocab == 0 {
+        return Err(refuse(
+            "gemma4 token_embd.weight is missing vocab dim".into(),
+        ));
+    }
+
+    let gemma4_ple = if embd_per_layer > 0 {
+        Some(super::graph::Gemma4PleGlobalSpec {
+            tok_embd: index("per_layer_token_embd.weight")?,
+            model_proj: index("per_layer_model_proj.weight")?,
+            proj_norm: index("per_layer_proj_norm.weight")?,
+            embd_per_layer,
+        })
+    } else {
+        None
+    };
+
+    let mut layers = Vec::with_capacity(n_layers);
+    for (l, &is_swa) in swa_pattern.iter().enumerate() {
+        let pw = |s: &str| format!("blk.{l}.{s}.weight");
+        let heads = get_u64_at("gemma4.attention.head_count", l)
+            .filter(|&v| v > 0)
+            .ok_or_else(|| {
+                refuse(format!(
+                    "gemma4 artifact is missing positive attention.head_count for layer {l}"
+                ))
+            })?;
+        let kv_heads = get_u64_at("gemma4.attention.head_count_kv", l)
+            .filter(|&v| v > 0)
+            .ok_or_else(|| {
+                refuse(format!(
+                    "gemma4 artifact is missing positive attention.head_count_kv for layer {l}"
+                ))
+            })?;
+        let key_len_full = key_len_full_opt.unwrap_or(hidden / heads);
+        let key_len_swa = key_len_swa_opt.unwrap_or(key_len_full);
+        let head_dim = if is_swa { key_len_swa } else { key_len_full };
+        let rope_dims = if is_swa {
+            rope_dims_swa_opt.unwrap_or(head_dim).min(head_dim)
+        } else {
+            rope_dims_full_opt.unwrap_or(head_dim).min(head_dim)
+        };
+        let has_kv = l < n_layer_kv_from_start;
+        let kv_source_layer = if has_kv {
+            None
+        } else {
+            let src_idx = (0..n_layer_kv_from_start)
+                .rev()
+                .find(|&j| swa_pattern[j] == is_swa)
+                .ok_or_else(|| {
+                    refuse(format!(
+                        "gemma4 shared-KV layer {l} (is_swa={is_swa}) has no preceding KV-owning layer of the same attention type"
+                    ))
+                })?;
+            Some(src_idx)
+        };
+
+        let q = index(&pw("attn_q"))?;
+        let (k, v, k_norm) = if has_kv {
+            let kt = index(&pw("attn_k"))?;
+            let vt = find(&pw("attn_v")).unwrap_or(kt);
+            let kn = index(&pw("attn_k_norm"))?;
+            (kt, vt, Some(kn))
+        } else {
+            (q, q, None)
+        };
+        let rope_freqs = if !is_swa {
+            find(&pw("rope_freqs")).or_else(|| find("rope_freqs.weight"))
+        } else {
+            None
+        };
+
+        let ffn_gate = index(&pw("ffn_gate"))?;
+        let ffn_up = index(&pw("ffn_up"))?;
+        let ffn_down = index(&pw("ffn_down"))?;
+        let ffn_width = get_u64_at("gemma4.feed_forward_length", l)
+            .filter(|&v| v > 0)
+            .unwrap_or_else(|| insp.tensors[ffn_gate.index].dims[1] as usize);
+
+        let ffn = if let Some(router) = find(&pw("ffn_gate_inp")) {
+            let expert_count = if expert_count_meta > 0 {
+                expert_count_meta
+            } else {
+                insp.tensors[router.index].dims[1] as usize
+            };
+            let expert_used = if expert_used_meta > 0 {
+                expert_used_meta
+            } else {
+                return Err(refuse(
+                    "gemma4 MoE artifact is missing positive gemma4.expert_used_count".into(),
+                ));
+            };
+            let gate_up = if let Some(merged) = find(&pw("ffn_gate_up_exps")) {
+                MoeGateUpSpec::Merged(merged)
+            } else {
+                MoeGateUpSpec::Split {
+                    gate: index(&pw("ffn_gate_exps"))?,
+                    up: index(&pw("ffn_up_exps"))?,
+                }
+            };
+            let down_exps = index(&pw("ffn_down_exps"))?;
+            let exp_width = get_u64_at("gemma4.expert_feed_forward_length", l)
+                .filter(|&v| v > 0)
+                .unwrap_or_else(|| insp.tensors[down_exps.index].dims[0] as usize);
+            FfnSpec::Moe {
+                router,
+                router_bias: None,
+                router_scale: Some(index(&format!("blk.{l}.ffn_gate_inp.scale"))?),
+                gate_up,
+                down_exps,
+                gate_exps_bias: None,
+                up_exps_bias: None,
+                down_exps_bias: None,
+                down_exps_scale: find(&format!("blk.{l}.ffn_down_exps.scale")),
+                moe_pre_norm: Some(index(&pw("pre_ffw_norm_2"))?),
+                moe_out_norm: Some(index(&pw("post_ffw_norm_2"))?),
+                expert_count,
+                expert_used,
+                width: exp_width,
+                gating: MoeGating::Softmax,
+                activation: MoeActivation::GeluTanh,
+                exp_probs_bias: None,
+                norm_topk_prob: true,
+                weights_scale: 1.0,
+                shared: Some(SharedExpertSpec {
+                    gate: ffn_gate,
+                    up: ffn_up,
+                    down: ffn_down,
+                    gate_inp: None,
+                    activation: GluActivation::GeluTanh,
+                    out_norm: Some(index(&pw("post_ffw_norm_1"))?),
+                    width: ffn_width,
+                }),
+            }
+        } else {
+            FfnSpec::GeGlu {
+                gate: ffn_gate,
+                up: ffn_up,
+                down: ffn_down,
+                width: ffn_width,
+            }
+        };
+
+        let gemma4_ple_layer = if embd_per_layer > 0 {
+            Some(super::graph::Gemma4PleLayerSpec {
+                inp_gate: index(&pw("inp_gate"))?,
+                proj: index(&pw("proj"))?,
+                post_norm: index(&pw("post_norm"))?,
+            })
+        } else {
+            None
+        };
+
+        layers.push(LayerSpec {
+            pre_norm: Some(index(&pw("attn_norm"))?),
+            hc_attn: None,
+            mixer: MixerSpec::Attention(AttentionSpec {
+                q,
+                k,
+                v,
+                o: index(&pw("attn_output"))?,
+                q_bias: None,
+                k_bias: None,
+                v_bias: None,
+                o_bias: None,
+                q_norm: Some(index(&pw("attn_q_norm"))?),
+                k_norm,
+                v_norm_unweighted: has_kv,
+                attn_sinks: None,
+                attn_scale: Some(1.0),
+                kv_source_layer,
+                heads,
+                kv_heads,
+                head_dim,
+                rope_dims,
+                rope_base: if is_swa {
+                    rope_base_swa
+                } else {
+                    rope_base_full
+                },
+                rope_interleaved: false,
+                rope_freqs,
+                output_gate: false,
+                window: if is_swa { swa_window } else { None },
+                qsa: None,
+            }),
+            mixer_out_norm: Some(index(&pw("post_attention_norm"))?),
+            post_norm: Some(index(&pw("ffn_norm"))?),
+            hc_ffn: None,
+            ffn,
+            ffn_out_norm: Some(index(&pw("post_ffw_norm"))?),
+            gemma4_ple_layer,
+            out_scale: find(&pw("layer_output_scale")),
+        });
+    }
+
+    Ok(ModelGraph {
+        architecture: "gemma4".to_string(),
+        hidden,
+        vocab,
+        eps,
+        embedding,
+        embedding_scale: Some((hidden as f32).sqrt()),
+        hc_count: 1,
+        layers,
+        final_norm: Some(final_norm),
+        hc_head: None,
+        ple: None,
+        head,
+        gemma4_ple,
+        final_logit_softcap,
         mtp: None,
         eos_token_id: insp
             .get_u64("tokenizer.ggml.eos_token_id")
@@ -482,8 +853,13 @@ pub fn llama(insp: &GgufInspection) -> Result<ModelGraph> {
                 q_bias,
                 k_bias,
                 v_bias,
+                o_bias: None,
                 q_norm: find_opt(&p("attn_q_norm")),
                 k_norm: find_opt(&p("attn_k_norm")),
+                v_norm_unweighted: false,
+                attn_sinks: None,
+                attn_scale: None,
+                kv_source_layer: None,
                 heads,
                 kv_heads,
                 head_dim: key_len,
@@ -505,6 +881,8 @@ pub fn llama(insp: &GgufInspection) -> Result<ModelGraph> {
                 width: ffn,
             },
             ffn_out_norm: None,
+            gemma4_ple_layer: None,
+            out_scale: None,
         });
     }
     Ok(ModelGraph {
@@ -519,7 +897,9 @@ pub fn llama(insp: &GgufInspection) -> Result<ModelGraph> {
         final_norm: Some(index("output_norm.weight")?),
         hc_head: None,
         ple: None,
+        gemma4_ple: None,
         head,
+        final_logit_softcap: None,
         mtp: None,
         eos_token_id: insp
             .get_u64("tokenizer.ggml.eos_token_id")
@@ -635,8 +1015,13 @@ pub fn qwen2(insp: &GgufInspection) -> Result<ModelGraph> {
                 q_bias,
                 k_bias,
                 v_bias,
+                o_bias: None,
                 q_norm: find_opt(&p("attn_q_norm")),
                 k_norm: find_opt(&p("attn_k_norm")),
+                v_norm_unweighted: false,
+                attn_sinks: None,
+                attn_scale: None,
+                kv_source_layer: None,
                 heads,
                 kv_heads,
                 head_dim: key_len,
@@ -658,6 +1043,8 @@ pub fn qwen2(insp: &GgufInspection) -> Result<ModelGraph> {
                 width: ffn,
             },
             ffn_out_norm: None,
+            gemma4_ple_layer: None,
+            out_scale: None,
         });
     }
     Ok(ModelGraph {
@@ -672,7 +1059,9 @@ pub fn qwen2(insp: &GgufInspection) -> Result<ModelGraph> {
         final_norm: Some(index("output_norm.weight")?),
         hc_head: None,
         ple: None,
+        gemma4_ple: None,
         head,
+        final_logit_softcap: None,
         mtp: None,
         eos_token_id: insp
             .get_u64("tokenizer.ggml.eos_token_id")
@@ -783,6 +1172,8 @@ pub fn qwen3moe(insp: &GgufInspection) -> Result<ModelGraph> {
                 down,
                 width: shared_ffn,
                 gate_inp: find(&p("ffn_gate_inp_shexp")),
+                activation: GluActivation::Silu,
+                out_norm: None,
             }),
             _ => None,
         };
@@ -797,12 +1188,21 @@ pub fn qwen3moe(insp: &GgufInspection) -> Result<ModelGraph> {
             };
             FfnSpec::Moe {
                 router,
+                router_bias: None,
+                router_scale: None,
                 gate_up,
                 down_exps: index(&p("ffn_down_exps"))?,
+                gate_exps_bias: None,
+                up_exps_bias: None,
+                down_exps_bias: None,
+                down_exps_scale: None,
+                moe_pre_norm: None,
+                moe_out_norm: None,
                 expert_count,
                 expert_used,
                 width: exp_ffn,
                 gating: MoeGating::Softmax,
+                activation: MoeActivation::Silu,
                 exp_probs_bias: None,
                 norm_topk_prob,
                 weights_scale: 1.0,
@@ -832,8 +1232,13 @@ pub fn qwen3moe(insp: &GgufInspection) -> Result<ModelGraph> {
                 q_bias: None,
                 k_bias: None,
                 v_bias: None,
+                o_bias: None,
                 q_norm: find(&p("attn_q_norm")),
                 k_norm: find(&p("attn_k_norm")),
+                v_norm_unweighted: false,
+                attn_sinks: None,
+                attn_scale: None,
+                kv_source_layer: None,
                 heads,
                 kv_heads,
                 head_dim: key_len,
@@ -850,6 +1255,8 @@ pub fn qwen3moe(insp: &GgufInspection) -> Result<ModelGraph> {
             hc_ffn: None,
             ffn,
             ffn_out_norm: None,
+            gemma4_ple_layer: None,
+            out_scale: None,
         });
     }
     Ok(ModelGraph {
@@ -864,7 +1271,9 @@ pub fn qwen3moe(insp: &GgufInspection) -> Result<ModelGraph> {
         final_norm: Some(index("output_norm.weight")?),
         hc_head: None,
         ple: None,
+        gemma4_ple: None,
         head,
+        final_logit_softcap: None,
         mtp: None,
         eos_token_id: insp
             .get_u64("tokenizer.ggml.eos_token_id")
@@ -1056,17 +1465,28 @@ pub fn qwen35moe(insp: &GgufInspection) -> Result<ModelGraph> {
                 down,
                 width: shared_ffn,
                 gate_inp: find(&p("ffn_gate_inp_shexp")),
+                activation: GluActivation::Silu,
+                out_norm: None,
             }),
             _ => None,
         };
         Ok(FfnSpec::Moe {
             router,
+            router_bias: None,
+            router_scale: None,
             gate_up,
             down_exps,
+            gate_exps_bias: None,
+            up_exps_bias: None,
+            down_exps_bias: None,
+            down_exps_scale: None,
+            moe_pre_norm: None,
+            moe_out_norm: None,
             expert_count,
             expert_used,
             width: exp_ffn,
             gating: MoeGating::Softmax,
+            activation: MoeActivation::Silu,
             exp_probs_bias: None,
             norm_topk_prob,
             weights_scale: 1.0,
@@ -1084,8 +1504,13 @@ pub fn qwen35moe(insp: &GgufInspection) -> Result<ModelGraph> {
             q_bias: None,
             k_bias: None,
             v_bias: None,
+            o_bias: None,
             q_norm: Some(index(&p("attn_q_norm"))?),
             k_norm: Some(index(&p("attn_k_norm"))?),
+            v_norm_unweighted: false,
+            attn_sinks: None,
+            attn_scale: None,
+            kv_source_layer: None,
             heads,
             kv_heads,
             head_dim: key_len,
@@ -1142,6 +1567,8 @@ pub fn qwen35moe(insp: &GgufInspection) -> Result<ModelGraph> {
             hc_ffn: None,
             ffn: build_moe_ffn(l)?,
             ffn_out_norm: None,
+            gemma4_ple_layer: None,
+            out_scale: None,
         });
     }
 
@@ -1174,6 +1601,8 @@ pub fn qwen35moe(insp: &GgufInspection) -> Result<ModelGraph> {
                 hc_ffn: None,
                 ffn: build_moe_ffn(l)?,
                 ffn_out_norm: None,
+                gemma4_ple_layer: None,
+                out_scale: None,
             },
             final_norm,
         })
@@ -1193,7 +1622,9 @@ pub fn qwen35moe(insp: &GgufInspection) -> Result<ModelGraph> {
         final_norm: Some(output_norm),
         hc_head: None,
         ple: None,
+        gemma4_ple: None,
         head,
+        final_logit_softcap: None,
         mtp,
         eos_token_id: insp
             .get_u64("tokenizer.ggml.eos_token_id")
@@ -1586,8 +2017,13 @@ pub fn qwen4exp(insp: &GgufInspection) -> Result<ModelGraph> {
                 q_bias: None,
                 k_bias: None,
                 v_bias: None,
+                o_bias: None,
                 q_norm: Some(index(&p("attn_q_norm.weight"))?),
                 k_norm: Some(index(&p("attn_k_norm.weight"))?),
+                v_norm_unweighted: false,
+                attn_sinks: None,
+                attn_scale: None,
+                kv_source_layer: None,
                 heads,
                 kv_heads,
                 head_dim: key_len,
@@ -1623,17 +2059,28 @@ pub fn qwen4exp(insp: &GgufInspection) -> Result<ModelGraph> {
                     down,
                     width: sh_w,
                     gate_inp: find(&p("ffn_gate_inp_shexp.weight")),
+                    activation: GluActivation::Silu,
+                    out_norm: None,
                 }),
                 _ => None,
             };
             FfnSpec::Moe {
                 router,
+                router_bias: None,
+                router_scale: None,
                 gate_up,
                 down_exps: index(&p("ffn_down_exps.weight"))?,
+                gate_exps_bias: None,
+                up_exps_bias: None,
+                down_exps_bias: None,
+                down_exps_scale: None,
+                moe_pre_norm: None,
+                moe_out_norm: None,
                 expert_count,
                 expert_used,
                 width: exp_ffn,
                 gating: MoeGating::Softmax,
+                activation: MoeActivation::Silu,
                 exp_probs_bias: None,
                 norm_topk_prob,
                 weights_scale: 1.0,
@@ -1661,6 +2108,8 @@ pub fn qwen4exp(insp: &GgufInspection) -> Result<ModelGraph> {
             hc_ffn: Some(build_hc(l, "ffn")?),
             ffn,
             ffn_out_norm: None,
+            gemma4_ple_layer: None,
+            out_scale: None,
         });
     }
 
@@ -1676,7 +2125,9 @@ pub fn qwen4exp(insp: &GgufInspection) -> Result<ModelGraph> {
         final_norm: None,
         hc_head: Some(hc_head),
         ple,
+        gemma4_ple: None,
         head,
+        final_logit_softcap: None,
         mtp: None,
         eos_token_id: insp
             .get_u64("tokenizer.ggml.eos_token_id")
@@ -1796,6 +2247,8 @@ pub fn qwen2moe(insp: &GgufInspection) -> Result<ModelGraph> {
                 down,
                 width: shared_ffn,
                 gate_inp: find(&pw("ffn_gate_inp_shexp")),
+                activation: GluActivation::Silu,
+                out_norm: None,
             }),
             _ => None,
         };
@@ -1809,12 +2262,21 @@ pub fn qwen2moe(insp: &GgufInspection) -> Result<ModelGraph> {
         };
         let ffn = FfnSpec::Moe {
             router: index(&pw("ffn_gate_inp"))?,
+            router_bias: None,
+            router_scale: None,
             gate_up,
             down_exps: index(&pw("ffn_down_exps"))?,
+            gate_exps_bias: None,
+            up_exps_bias: None,
+            down_exps_bias: None,
+            down_exps_scale: None,
+            moe_pre_norm: None,
+            moe_out_norm: None,
             expert_count,
             expert_used,
             width: exp_ffn,
             gating: MoeGating::Softmax,
+            activation: MoeActivation::Silu,
             exp_probs_bias: None,
             norm_topk_prob: false,
             weights_scale,
@@ -1831,8 +2293,13 @@ pub fn qwen2moe(insp: &GgufInspection) -> Result<ModelGraph> {
                 q_bias: find(&pb("attn_q")),
                 k_bias: find(&pb("attn_k")),
                 v_bias: find(&pb("attn_v")),
+                o_bias: None,
                 q_norm: None,
                 k_norm: None,
+                v_norm_unweighted: false,
+                attn_sinks: None,
+                attn_scale: None,
+                kv_source_layer: None,
                 heads,
                 kv_heads,
                 head_dim: key_len,
@@ -1849,6 +2316,8 @@ pub fn qwen2moe(insp: &GgufInspection) -> Result<ModelGraph> {
             hc_ffn: None,
             ffn,
             ffn_out_norm: None,
+            gemma4_ple_layer: None,
+            out_scale: None,
         });
     }
     Ok(ModelGraph {
@@ -1863,7 +2332,9 @@ pub fn qwen2moe(insp: &GgufInspection) -> Result<ModelGraph> {
         final_norm: Some(final_norm),
         hc_head: None,
         ple: None,
+        gemma4_ple: None,
         head,
+        final_logit_softcap: None,
         mtp: None,
         eos_token_id: insp
             .get_u64("tokenizer.ggml.eos_token_id")
@@ -1995,6 +2466,8 @@ pub fn deepseek(insp: &GgufInspection) -> Result<ModelGraph> {
                     down,
                     width: shared_ffn,
                     gate_inp: None,
+                    activation: GluActivation::Silu,
+                    out_norm: None,
                 }),
                 _ => None,
             };
@@ -2008,15 +2481,24 @@ pub fn deepseek(insp: &GgufInspection) -> Result<ModelGraph> {
             };
             FfnSpec::Moe {
                 router: index(&pw("ffn_gate_inp"))?,
+                router_bias: None,
+                router_scale: None,
                 gate_up,
                 down_exps: index(&pw("ffn_down_exps"))?,
+                gate_exps_bias: None,
+                up_exps_bias: None,
+                down_exps_bias: None,
+                down_exps_scale: None,
                 expert_count,
                 expert_used,
                 width: exp_ffn,
                 gating: MoeGating::Softmax,
+                activation: MoeActivation::Silu,
                 exp_probs_bias: None,
                 norm_topk_prob: false,
                 weights_scale,
+                moe_pre_norm: None,
+                moe_out_norm: None,
                 shared,
             }
         };
@@ -2031,8 +2513,13 @@ pub fn deepseek(insp: &GgufInspection) -> Result<ModelGraph> {
                 q_bias: find(&pb("attn_q")),
                 k_bias: find(&pb("attn_k")),
                 v_bias: find(&pb("attn_v")),
+                o_bias: None,
                 q_norm: None,
                 k_norm: None,
+                v_norm_unweighted: false,
+                attn_sinks: None,
+                attn_scale: None,
+                kv_source_layer: None,
                 heads,
                 kv_heads,
                 head_dim: key_len,
@@ -2049,6 +2536,8 @@ pub fn deepseek(insp: &GgufInspection) -> Result<ModelGraph> {
             hc_ffn: None,
             ffn,
             ffn_out_norm: None,
+            gemma4_ple_layer: None,
+            out_scale: None,
         });
     }
     Ok(ModelGraph {
@@ -2063,7 +2552,9 @@ pub fn deepseek(insp: &GgufInspection) -> Result<ModelGraph> {
         final_norm: Some(final_norm),
         hc_head: None,
         ple: None,
+        gemma4_ple: None,
         head,
+        final_logit_softcap: None,
         mtp: None,
         eos_token_id: insp
             .get_u64("tokenizer.ggml.eos_token_id")
@@ -2172,8 +2663,13 @@ pub fn glm4(insp: &GgufInspection) -> Result<ModelGraph> {
                 q_bias: find(&pb("attn_q")),
                 k_bias: find(&pb("attn_k")),
                 v_bias: find(&pb("attn_v")),
+                o_bias: None,
                 q_norm: None,
                 k_norm: None,
+                v_norm_unweighted: false,
+                attn_sinks: None,
+                attn_scale: None,
+                kv_source_layer: None,
                 heads,
                 kv_heads,
                 head_dim: key_len,
@@ -2190,6 +2686,8 @@ pub fn glm4(insp: &GgufInspection) -> Result<ModelGraph> {
             hc_ffn: None,
             ffn,
             ffn_out_norm: Some(index(&pw("post_ffw_norm"))?),
+            gemma4_ple_layer: None,
+            out_scale: None,
         });
     }
     Ok(ModelGraph {
@@ -2204,7 +2702,9 @@ pub fn glm4(insp: &GgufInspection) -> Result<ModelGraph> {
         final_norm: Some(final_norm),
         hc_head: None,
         ple: None,
+        gemma4_ple: None,
         head,
+        final_logit_softcap: None,
         mtp: None,
         eos_token_id: insp
             .get_u64("tokenizer.ggml.eos_token_id")
@@ -2352,6 +2852,8 @@ pub fn glm4moe(insp: &GgufInspection) -> Result<ModelGraph> {
                     down,
                     width: shared_ffn,
                     gate_inp: None,
+                    activation: GluActivation::Silu,
+                    out_norm: None,
                 }),
                 _ => None,
             };
@@ -2365,12 +2867,21 @@ pub fn glm4moe(insp: &GgufInspection) -> Result<ModelGraph> {
             };
             FfnSpec::Moe {
                 router: index(&pw("ffn_gate_inp"))?,
+                router_bias: None,
+                router_scale: None,
                 gate_up,
                 down_exps: index(&pw("ffn_down_exps"))?,
+                gate_exps_bias: None,
+                up_exps_bias: None,
+                down_exps_bias: None,
+                down_exps_scale: None,
+                moe_pre_norm: None,
+                moe_out_norm: None,
                 expert_count,
                 expert_used,
                 width: exp_ffn,
                 gating,
+                activation: MoeActivation::Silu,
                 exp_probs_bias: find(&pb("exp_probs_b")),
                 norm_topk_prob,
                 weights_scale,
@@ -2397,8 +2908,13 @@ pub fn glm4moe(insp: &GgufInspection) -> Result<ModelGraph> {
                 q_bias: find(&pb("attn_q")),
                 k_bias: find(&pb("attn_k")),
                 v_bias: find(&pb("attn_v")),
+                o_bias: None,
                 q_norm: find(&pw("attn_q_norm")),
                 k_norm: find(&pw("attn_k_norm")),
+                v_norm_unweighted: false,
+                attn_sinks: None,
+                attn_scale: None,
+                kv_source_layer: None,
                 heads,
                 kv_heads,
                 head_dim: key_len,
@@ -2415,6 +2931,8 @@ pub fn glm4moe(insp: &GgufInspection) -> Result<ModelGraph> {
             hc_ffn: None,
             ffn,
             ffn_out_norm: None,
+            gemma4_ple_layer: None,
+            out_scale: None,
         });
     }
     Ok(ModelGraph {
@@ -2429,7 +2947,229 @@ pub fn glm4moe(insp: &GgufInspection) -> Result<ModelGraph> {
         final_norm: Some(final_norm),
         hc_head: None,
         ple: None,
+        gemma4_ple: None,
         head,
+        final_logit_softcap: None,
+        mtp: None,
+        eos_token_id: insp
+            .get_u64("tokenizer.ggml.eos_token_id")
+            .map(|v| v as u32),
+    })
+}
+
+/// OpenAI GPT-OSS (`gpt-oss`: 20B / 120B, derived verbatim from
+/// `llama.cpp/src/models/openai-moe.cpp`): alternating sliding-window and
+/// full-causal GQA with QKV+O biases and learned per-head `attn_sinks`,
+/// NeoX RoPE, `post_attention_norm` as pre-FFN norm, top-K-then-softmax
+/// routing (`SoftmaxTopK`) with router bias, and `SwiGLU-OAI(1.702, 7.0)`
+/// sparse MoE experts with per-expert gate/up/down biases.
+pub fn gpt_oss(insp: &GgufInspection) -> Result<ModelGraph> {
+    let refuse = |msg: String| BawleyError::new(ErrorCode::UnsupportedArchitecture, msg);
+    let u64_req = |key: &str| -> Result<usize> {
+        insp.get_u64(&format!("gpt-oss.{key}"))
+            .map(|v| v as usize)
+            .ok_or_else(|| refuse(format!("gpt-oss artifact lacks gpt-oss.{key}")))
+    };
+    let n_layers = u64_req("block_count")?;
+    let hidden = u64_req("embedding_length")?;
+    let heads = u64_req("attention.head_count")?;
+    let kv_heads = u64_req("attention.head_count_kv")?;
+    let expert_count = u64_req("expert_count")?;
+    let expert_used = u64_req("expert_used_count")?;
+    if heads == 0 || kv_heads == 0 || !heads.is_multiple_of(kv_heads) {
+        return Err(refuse(format!(
+            "gpt-oss invalid head geometry: heads {heads}, kv_heads {kv_heads}"
+        )));
+    }
+    if expert_count == 0 || expert_used == 0 || expert_used > expert_count {
+        return Err(refuse(format!(
+            "gpt-oss invalid expert geometry: expert_count {expert_count}, expert_used_count {expert_used}"
+        )));
+    }
+    let key_len = insp
+        .get_u64("gpt-oss.attention.key_length")
+        .or_else(|| insp.get_u64("gpt-oss.rope.dimension_count"))
+        .map(|v| v as usize)
+        .unwrap_or(hidden / heads);
+    let value_len = insp
+        .get_u64("gpt-oss.attention.value_length")
+        .map(|v| v as usize)
+        .unwrap_or(key_len);
+    if key_len != value_len {
+        return Err(refuse(format!(
+            "gpt-oss key_length {key_len} != value_length {value_len}"
+        )));
+    }
+    let exp_ffn = insp
+        .get_u64("gpt-oss.expert_feed_forward_length")
+        .or_else(|| insp.get_u64("gpt-oss.feed_forward_length"))
+        .map(|v| v as usize)
+        .ok_or_else(|| refuse("gpt-oss artifact lacks feed_forward_length".into()))?;
+    let swa_window = insp
+        .get_u64("gpt-oss.attention.sliding_window")
+        .map(|v| v as usize);
+    let swa_pattern: Vec<bool> = match insp.get("gpt-oss.attention.sliding_window_pattern") {
+        Some(bawley_manifest::gguf::GgufValue::Array(arr)) if arr.len() >= n_layers => arr
+            .iter()
+            .take(n_layers)
+            .map(|v| v.as_bool().unwrap_or(false))
+            .collect(),
+        _ => {
+            let pat = insp
+                .get_u64("gpt-oss.attention.sliding_window_pattern")
+                .map(|v| v as usize)
+                .unwrap_or(2);
+            (0..n_layers)
+                .map(|il| pat == 0 || (il % pat) < pat.saturating_sub(1))
+                .collect()
+        }
+    };
+    let eps = insp
+        .get("gpt-oss.attention.layer_norm_rms_epsilon")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .unwrap_or(1e-5);
+    let rope_base = insp
+        .get("gpt-oss.rope.freq_base")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .unwrap_or(150_000.0);
+    let rope_base_swa = insp
+        .get("gpt-oss.rope.freq_base_swa")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .unwrap_or(rope_base);
+    let rope_dims = insp
+        .get_u64("gpt-oss.rope.dimension_count")
+        .map(|v| v as usize)
+        .unwrap_or(key_len);
+    let weights_scale = insp
+        .get("gpt-oss.expert_weights_scale")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .unwrap_or(1.0);
+
+    let find = |name: &str| -> Option<Tensor> {
+        insp.tensors
+            .iter()
+            .position(|t| t.name == name)
+            .map(|index| Tensor { index })
+    };
+    let index = |name: &str| -> Result<Tensor> {
+        find(name).ok_or_else(|| refuse(format!("gpt-oss artifact is missing tensor {name:?}")))
+    };
+
+    let embedding = index("token_embd.weight")?;
+    let head = find("output.weight").unwrap_or(embedding);
+    let final_norm = index("output_norm.weight")?;
+    let vocab = insp.tensors[embedding.index]
+        .dims
+        .get(1)
+        .copied()
+        .unwrap_or(0) as usize;
+    if vocab == 0 {
+        return Err(refuse(
+            "gpt-oss token_embd.weight is missing vocab dim".into(),
+        ));
+    }
+
+    let mut layers = Vec::with_capacity(n_layers);
+    for (l, &is_swa) in swa_pattern.iter().enumerate() {
+        let pw = |s: &str| format!("blk.{l}.{s}.weight");
+        let pb = |s: &str| format!("blk.{l}.{s}.bias");
+        let gate_up = if let Some(merged) = find(&pw("ffn_gate_up_exps")) {
+            MoeGateUpSpec::Merged(merged)
+        } else {
+            MoeGateUpSpec::Split {
+                gate: index(&pw("ffn_gate_exps"))?,
+                up: index(&pw("ffn_up_exps"))?,
+            }
+        };
+        let ffn = FfnSpec::Moe {
+            router: index(&pw("ffn_gate_inp"))?,
+            router_bias: find(&pb("ffn_gate_inp")),
+            router_scale: None,
+            gate_up,
+            down_exps: index(&pw("ffn_down_exps"))?,
+            gate_exps_bias: find(&pb("ffn_gate_exps")),
+            up_exps_bias: find(&pb("ffn_up_exps")),
+            down_exps_bias: find(&pb("ffn_down_exps")),
+            down_exps_scale: None,
+            moe_pre_norm: None,
+            moe_out_norm: None,
+            expert_count,
+            expert_used,
+            width: exp_ffn,
+            gating: MoeGating::SoftmaxTopK,
+            activation: MoeActivation::SwiGluOai {
+                alpha: 1.702,
+                limit: 7.0,
+            },
+            exp_probs_bias: None,
+            norm_topk_prob: false,
+            weights_scale,
+            shared: None,
+        };
+        let post_norm = find(&pw("post_attention_norm"))
+            .or_else(|| find(&pw("ffn_norm")))
+            .ok_or_else(|| {
+                refuse(format!(
+                    "gpt-oss artifact is missing blk.{l}.post_attention_norm.weight"
+                ))
+            })?;
+        layers.push(LayerSpec {
+            pre_norm: Some(index(&pw("attn_norm"))?),
+            hc_attn: None,
+            mixer: MixerSpec::Attention(AttentionSpec {
+                q: index(&pw("attn_q"))?,
+                k: index(&pw("attn_k"))?,
+                v: index(&pw("attn_v"))?,
+                o: index(&pw("attn_output"))?,
+                q_bias: find(&pb("attn_q")),
+                k_bias: find(&pb("attn_k")),
+                v_bias: find(&pb("attn_v")),
+                o_bias: find(&pb("attn_output")),
+                q_norm: None,
+                k_norm: None,
+                v_norm_unweighted: false,
+                attn_sinks: find(&pw("attn_sinks")),
+                attn_scale: None,
+                kv_source_layer: None,
+                heads,
+                kv_heads,
+                head_dim: key_len,
+                rope_dims,
+                rope_base: if is_swa { rope_base_swa } else { rope_base },
+                rope_interleaved: false,
+                rope_freqs: find("rope_freqs.weight"),
+                output_gate: false,
+                window: if is_swa { swa_window } else { None },
+                qsa: None,
+            }),
+            mixer_out_norm: None,
+            post_norm: Some(post_norm),
+            hc_ffn: None,
+            ffn,
+            ffn_out_norm: None,
+            gemma4_ple_layer: None,
+            out_scale: None,
+        });
+    }
+    Ok(ModelGraph {
+        architecture: "gpt-oss".to_string(),
+        hidden,
+        vocab,
+        eps,
+        embedding,
+        embedding_scale: None,
+        hc_count: 1,
+        layers,
+        final_norm: Some(final_norm),
+        hc_head: None,
+        ple: None,
+        gemma4_ple: None,
+        head,
+        final_logit_softcap: None,
         mtp: None,
         eos_token_id: insp
             .get_u64("tokenizer.ggml.eos_token_id")

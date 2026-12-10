@@ -1,0 +1,48 @@
+{
+  "schema_version": 2,
+  "id": "gemma4",
+  "display_name": "Gemma 4 Dense / PLE / MoE (GGUF)",
+  "family": "gemma4",
+  "architecture": "gemma4",
+  "traits": {
+    "dense": true,
+    "moe": true,
+    "hybrid_linear_attention": false,
+    "ternary_quantized": false
+  },
+  "status": "implemented",
+  "certification": {
+    "state": "unmeasured",
+    "notes": [
+      "Google Gemma 4 (E2B, E4B, 12B, 26B-A4B MoE, 31B): heterogeneous SWA/full-attention head dims with proportional RoPE, shared KV layers, unweighted V-RMSNorm, optional off-GPU Per-Layer Embeddings (PLE), optional parallel GeGLU + routed GeGLU MoE, per-layer output scale, and final logit softcapping."
+    ]
+  },
+  "required_kernels": ["K01", "K02", "K03", "K08"],
+  "required_transforms": [],
+  "metadata_requirements": [
+    { "key": "general.architecture", "kind": "string", "required": true },
+    { "key": "gemma4.block_count", "kind": "u32", "required": true },
+    { "key": "gemma4.context_length", "kind": "u32", "required": true },
+    { "key": "gemma4.embedding_length", "kind": "u32", "required": true },
+    { "key": "gemma4.attention.head_count", "kind": "any", "required": true },
+    { "key": "gemma4.attention.head_count_kv", "kind": "any", "required": true },
+    { "key": "gemma4.attention.sliding_window_pattern", "kind": "array", "required": true },
+    { "key": "tokenizer.ggml.tokens", "kind": "array", "required": true }
+  ],
+  "kv": {
+    "layers_key": "gemma4.block_count",
+    "head_count_key": "gemma4.attention.head_count",
+    "kv_head_count_key": "gemma4.attention.head_count_kv",
+    "embedding_key": "gemma4.embedding_length",
+    "key_length_key": "gemma4.attention.key_length",
+    "value_length_key": "gemma4.attention.value_length",
+    "shared_kv_layers_key": "gemma4.attention.shared_kv_layers"
+  },
+  "expert_meta": {
+    "count_key": "gemma4.expert_count",
+    "used_key": "gemma4.expert_used_count"
+  },
+  "notes": [
+    "Supports E2B/E4B (off-GPU PLE + shared KV + double-wide MLP), 12B/31B (dense), and 26B-A4B (parallel shared GeGLU + 128-expert routed GeGLU MoE)."
+  ]
+}

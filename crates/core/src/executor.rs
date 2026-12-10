@@ -261,7 +261,9 @@ impl InferenceBackend for BawleyCore {
                 "deepseek".to_string(),
                 "glm4".to_string(),
                 "glm4moe".to_string(),
+                "gpt-oss".to_string(),
                 "gemma3".to_string(),
+                "gemma4".to_string(),
                 "llama".to_string(),
             ],
             moe: true,
@@ -612,7 +614,7 @@ impl InferenceBackend for BawleyCore {
         }
         if matches!(
             insp.arch_id().as_deref(),
-            Some("qwen2moe" | "deepseek" | "glm4" | "glm4moe")
+            Some("qwen2moe" | "deepseek" | "glm4" | "glm4moe" | "gpt-oss" | "gemma4")
         ) {
             return self.load_unified_metal_arch_engine(
                 insp.arch_id().as_deref().unwrap_or(""),
@@ -2559,6 +2561,8 @@ impl BawleyCore {
             "deepseek" => crate::engine::adapters::deepseek(insp)?,
             "glm4" => crate::engine::adapters::glm4(insp)?,
             "glm4moe" => crate::engine::adapters::glm4moe(insp)?,
+            "gpt-oss" => crate::engine::adapters::gpt_oss(insp)?,
+            "gemma4" => crate::engine::adapters::gemma4(insp)?,
             other => {
                 return Err(BawleyError::new(
                     ErrorCode::UnsupportedArchitecture,

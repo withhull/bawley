@@ -76,6 +76,27 @@ pub struct PleSpec {
     pub head_vocab_sizes: Vec<u32>,
 }
 
+/// Gemma 4 global per-layer embedding (PLE) projection tensors:
+/// `per_layer_token_embd.weight` stays off-GPU (host-indexed row lookup per
+/// token, zero VRAM) and combines with `rmsnorm(per_layer_model_proj @ inpL)`
+/// before feeding each layer's [`Gemma4PleLayerSpec`] gated residual block.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Gemma4PleGlobalSpec {
+    pub tok_embd: Tensor,
+    pub model_proj: Tensor,
+    pub proj_norm: Tensor,
+    pub embd_per_layer: usize,
+}
+
+/// Per-layer Gemma 4 PLE gated residual block (`gemma4.cpp`):
+/// `cur += rmsnorm(per_layer_proj(gelu_tanh(per_layer_inp_gate(cur)) * inp_per_layer[l]), post_norm)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Gemma4PleLayerSpec {
+    pub inp_gate: Tensor,
+    pub proj: Tensor,
+    pub post_norm: Tensor,
+}
+
 /// Grouped-query attention.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AttentionSpec {
@@ -85,13 +106,25 @@ pub struct AttentionSpec {
     pub k: Tensor,
     pub v: Tensor,
     pub o: Tensor,
-    /// Optional 1-D additive biases on Q, K, and V projections (e.g. Qwen2 / Qwen2.5).
+    /// Optional 1-D additive biases on Q, K, V, and O projections (Qwen2, GLM-4, GPT-OSS).
     pub q_bias: Option<Tensor>,
     pub k_bias: Option<Tensor>,
     pub v_bias: Option<Tensor>,
+    pub o_bias: Option<Tensor>,
     /// Per-head RMS norms of Q and K (weighted, before RoPE).
     pub q_norm: Option<Tensor>,
     pub k_norm: Option<Tensor>,
+    /// Unweighted per-head RMS norm on V before KV store (`gemma4`).
+    pub v_norm_unweighted: bool,
+    /// Optional learned per-head attention sink logits `[heads]` (`gpt-oss`).
+    pub attn_sinks: Option<Tensor>,
+    /// Explicit attention score scale (`gemma4` uses `Some(1.0)`); `None` uses
+    /// `1.0 / sqrt(head_dim)`.
+    pub attn_scale: Option<f32>,
+    /// Shared KV source layer (`gemma4`): when `Some(src_layer)`, this layer
+    /// projects only Q and attends over `src_layer`'s already-populated KV cache
+    /// (zero own K/V projection or KV cache allocation).
+    pub kv_source_layer: Option<usize>,
     pub heads: usize,
     pub kv_heads: usize,
     pub head_dim: usize,
@@ -103,7 +136,7 @@ pub struct AttentionSpec {
     /// when `true`; NeoX split-half `(x[i], x[i + half])` when `false`.
     pub rope_interleaved: bool,
     /// Optional per-pair RoPE frequency divisor tensor (`rope_freqs.weight`,
-    /// used by Llama 3.1 / 3.2 frequency scaling).
+    /// used by Llama 3.1 / 3.2 and Gemma 4 full-attention layers).
     pub rope_freqs: Option<Tensor>,
     /// Sigmoid gate on the attention output from the joint Q projection.
     pub output_gate: bool,
@@ -157,7 +190,7 @@ pub enum MixerSpec {
     GatedDeltaNet(GatedDeltaNetSpec),
 }
 
-/// Optional shared expert accompanying a routed MoE block (e.g. Qwen3.5-MoE).
+/// Optional shared expert accompanying a routed MoE block (e.g. Qwen3.5-MoE, Gemma 4 26B-A4B).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SharedExpertSpec {
     pub gate: Tensor,
@@ -166,6 +199,10 @@ pub struct SharedExpertSpec {
     pub width: usize,
     /// Optional scalar gate vector `[hidden]` (`sigmoid(dot(gate_inp, h))`).
     pub gate_inp: Option<Tensor>,
+    /// Gate activation (`Silu` default; `GeluTanh` for Gemma 4 26B-A4B).
+    pub activation: GluActivation,
+    /// Optional RMS norm on the shared branch output before adding to routed MoE (`gemma4` `ffn_post_norm_1`).
+    pub out_norm: Option<Tensor>,
 }
 
 /// Routed MoE gate+up projections: either separate `ffn_gate_exps` +
@@ -182,10 +219,20 @@ pub enum MoeGateUpSpec {
 /// MoE router probability gating function (matches `llama_expert_gating_func_type`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MoeGating {
-    /// `probs = softmax(logits)` (Qwen2-MoE, Qwen3-MoE, Qwen3.5-MoE, Qwen4, DeepSeek-MoE).
+    /// `probs = softmax(logits)` over all experts (Qwen2/3/3.5/4 MoE, DeepSeek-MoE, Gemma 4).
     Softmax,
-    /// `probs = sigmoid(logits)` (GLM-4.5/4.6/4.7 MoE, DeepSeek-V3).
+    /// `probs = sigmoid(logits)` over all experts (GLM-4.5/4.6/4.7 MoE, DeepSeek-V3).
     Sigmoid,
+    /// Top-K selected from raw logits, then `weights = softmax(topk_logits)` (`gpt-oss`).
+    SoftmaxTopK,
+}
+
+/// MoE expert FFN gate activation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MoeActivation {
+    Silu,
+    GeluTanh,
+    SwiGluOai { alpha: f32, limit: f32 },
 }
 
 /// Gate+up projection layout for dense gated FFNs.
@@ -202,6 +249,7 @@ pub enum DenseGateUpSpec {
 
 /// The feed-forward block of a layer.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum FfnSpec {
     /// `down(silu(gate x) * up x)`.
     SwiGlu {
@@ -232,12 +280,27 @@ pub enum FfnSpec {
     /// optional `weights_scale`, and optional shared expert.
     Moe {
         router: Tensor,
+        router_bias: Option<Tensor>,
+        /// Optional Gemma 4 router scale `[hidden]`: when `Some`, the router
+        /// runs on `rmsnorm(x_residual) * (1/sqrt(hidden)) * router_scale`
+        /// instead of `post_norm(x_residual)`.
+        router_scale: Option<Tensor>,
         gate_up: MoeGateUpSpec,
         down_exps: Tensor,
+        gate_exps_bias: Option<Tensor>,
+        up_exps_bias: Option<Tensor>,
+        down_exps_bias: Option<Tensor>,
+        /// Optional per-expert output scale `[expert_count]` (`gemma4` `ffn_down_exps.scale`).
+        down_exps_scale: Option<Tensor>,
+        /// Optional dedicated pre-norm for routed experts (`gemma4` `ffn_pre_norm_2`).
+        moe_pre_norm: Option<Tensor>,
+        /// Optional RMS norm on routed expert sum before adding shared branch (`gemma4` `ffn_post_norm_2`).
+        moe_out_norm: Option<Tensor>,
         expert_count: usize,
         expert_used: usize,
         width: usize,
         gating: MoeGating,
+        activation: MoeActivation,
         exp_probs_bias: Option<Tensor>,
         norm_topk_prob: bool,
         weights_scale: f32,
@@ -326,6 +389,10 @@ pub struct LayerSpec {
     pub ffn: FfnSpec,
     /// RMS norm on the FFN output before its residual add.
     pub ffn_out_norm: Option<Tensor>,
+    /// Optional Gemma 4 per-layer embedding gated residual block.
+    pub gemma4_ple_layer: Option<Gemma4PleLayerSpec>,
+    /// Optional scalar residual output multiplier `[1]` (`gemma4` `layer_output_scale.weight`).
+    pub out_scale: Option<Tensor>,
 }
 
 /// A multi-token-prediction head (ADR-012 step 3): from the main model's
@@ -369,8 +436,12 @@ pub struct ModelGraph {
     pub hc_head: Option<HyperConnSpec>,
     /// Optional off-GPU Per-Layer N-Gram Embedding table (`qwen4exp`).
     pub ple: Option<PleSpec>,
+    /// Optional Gemma 4 global Per-Layer Embedding projection (`gemma4`).
+    pub gemma4_ple: Option<Gemma4PleGlobalSpec>,
     /// Output projection; the embedding itself when the artifact ties them.
     pub head: Tensor,
+    /// Optional final logit softcapping (`gemma4` / `inkling2`): `cap * tanh(logits / cap)`.
+    pub final_logit_softcap: Option<f32>,
     /// Draft head for speculative decoding, when the artifact carries one.
     pub mtp: Option<MtpSpec>,
     pub eos_token_id: Option<u32>,

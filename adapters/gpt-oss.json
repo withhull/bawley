@@ -1,0 +1,48 @@
+{
+  "schema_version": 2,
+  "id": "gpt-oss",
+  "display_name": "GPT-OSS MoE (GGUF)",
+  "family": "gpt-oss",
+  "architecture": "gpt-oss",
+  "traits": {
+    "dense": false,
+    "moe": true,
+    "hybrid_linear_attention": false,
+    "ternary_quantized": false
+  },
+  "status": "implemented",
+  "certification": {
+    "state": "unmeasured",
+    "notes": [
+      "OpenAI GPT-OSS (20B / 120B): alternating sliding-window and full causal GQA with learned per-head attention sinks, SwiGLU-OAI(1.702, 7.0), and biased top-K-softmax sparse MoE."
+    ]
+  },
+  "required_kernels": ["K01", "K02", "K03", "K08"],
+  "required_transforms": [],
+  "metadata_requirements": [
+    { "key": "general.architecture", "kind": "string", "required": true },
+    { "key": "gpt-oss.block_count", "kind": "u32", "required": true },
+    { "key": "gpt-oss.context_length", "kind": "u32", "required": true },
+    { "key": "gpt-oss.embedding_length", "kind": "u32", "required": true },
+    { "key": "gpt-oss.attention.head_count", "kind": "u32", "required": true },
+    { "key": "gpt-oss.attention.head_count_kv", "kind": "u32", "required": true },
+    { "key": "gpt-oss.expert_count", "kind": "u32", "required": true },
+    { "key": "gpt-oss.expert_used_count", "kind": "u32", "required": true },
+    { "key": "tokenizer.ggml.tokens", "kind": "array", "required": true }
+  ],
+  "kv": {
+    "layers_key": "gpt-oss.block_count",
+    "head_count_key": "gpt-oss.attention.head_count",
+    "kv_head_count_key": "gpt-oss.attention.head_count_kv",
+    "embedding_key": "gpt-oss.embedding_length",
+    "key_length_key": "gpt-oss.attention.key_length",
+    "value_length_key": "gpt-oss.attention.value_length"
+  },
+  "expert_meta": {
+    "count_key": "gpt-oss.expert_count",
+    "used_key": "gpt-oss.expert_used_count"
+  },
+  "notes": [
+    "Exact top-K-then-softmax routing with zero dropped experts and learned attention sinks."
+  ]
+}

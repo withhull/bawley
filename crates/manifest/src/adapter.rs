@@ -64,6 +64,10 @@ pub struct KvGeometrySpec {
     pub key_length_key: Option<String>,
     #[serde(default)]
     pub value_length_key: Option<String>,
+    /// Optional metadata key holding the number of trailing KV-shared layers
+    /// that reuse an earlier layer's KV cache (Gemma 4 `shared_kv_layers`).
+    #[serde(default)]
+    pub shared_kv_layers_key: Option<String>,
     /// Full-attention layer selection for hybrid stacks. Absent = every
     /// served layer carries attention KV (dense attention).
     #[serde(default)]
@@ -287,6 +291,28 @@ impl AdapterSpec {
         })
     }
 
+    /// Reads either a positive scalar integer or the maximum positive integer
+    /// from a per-layer array (used by architectures like Gemma 4 whose
+    /// `attention.head_count_kv` may vary per layer).
+    fn get_u64_or_max_array(&self, insp: &GgufInspection, key: &str) -> Result<u64> {
+        if let Some(v) = insp.get_u64(key).filter(|v| *v > 0) {
+            return Ok(v);
+        }
+        if let Some(GgufValue::Array(items)) = insp.get(key) {
+            let max_v = items.iter().filter_map(|v| v.as_u64()).max().unwrap_or(0);
+            if max_v > 0 {
+                return Ok(max_v);
+            }
+        }
+        Err(BawleyError::new(
+            ErrorCode::UnsupportedArchitecture,
+            format!(
+                "adapter {} requires positive integer (or integer array) metadata {key:?}",
+                self.id
+            ),
+        ))
+    }
+
     pub fn kv_geometry(&self, insp: &GgufInspection) -> Result<KvGeometry> {
         let total_layers = self.get_u64_required(insp, &self.kv.layers_key)?;
         let excluded_tail = match self
@@ -392,25 +418,50 @@ impl AdapterSpec {
                 }
             }
         };
-        let head_count = self.get_u64_required(insp, &self.kv.head_count_key)?;
-        let kv_head_count = self.get_u64_required(insp, &self.kv.kv_head_count_key)?;
-        let embedding = self.get_u64_required(insp, &self.kv.embedding_key)?;
-        if head_count == 0 || embedding % head_count != 0 {
-            return Err(BawleyError::new(
-                ErrorCode::UnsupportedArchitecture,
-                format!(
-                    "adapter {}: embedding length {embedding} is not divisible by head count {head_count}",
-                    self.id
-                ),
-            ));
-        }
-        let default_head_dim = embedding / head_count;
-        let key_length = match &self.kv.key_length_key {
-            Some(k) => insp.get_u64(k).unwrap_or(default_head_dim),
-            None => default_head_dim,
+        let shared_kv = match &self.kv.shared_kv_layers_key {
+            Some(k) => insp.get_u64(k).unwrap_or(0),
+            None => 0,
         };
+        let attention_layers = if shared_kv > 0 {
+            if shared_kv >= attention_layers {
+                return Err(BawleyError::new(
+                    ErrorCode::UnsupportedArchitecture,
+                    format!(
+                        "adapter {}: shared_kv_layers ({shared_kv}) must be smaller than attention layers ({attention_layers})",
+                        self.id
+                    ),
+                ));
+            }
+            attention_layers - shared_kv
+        } else {
+            attention_layers
+        };
+        let head_count = self.get_u64_or_max_array(insp, &self.kv.head_count_key)?;
+        let kv_head_count = self.get_u64_or_max_array(insp, &self.kv.kv_head_count_key)?;
+        let embedding = self.get_u64_required(insp, &self.kv.embedding_key)?;
+        let explicit_key_len = self
+            .kv
+            .key_length_key
+            .as_deref()
+            .and_then(|k| insp.get_u64(k))
+            .filter(|&v| v > 0);
+        let default_head_dim = if let Some(kl) = explicit_key_len {
+            kl
+        } else {
+            if head_count == 0 || embedding % head_count != 0 {
+                return Err(BawleyError::new(
+                    ErrorCode::UnsupportedArchitecture,
+                    format!(
+                        "adapter {}: embedding length {embedding} is not divisible by head count {head_count}",
+                        self.id
+                    ),
+                ));
+            }
+            embedding / head_count
+        };
+        let key_length = explicit_key_len.unwrap_or(default_head_dim);
         let value_length = match &self.kv.value_length_key {
-            Some(k) => insp.get_u64(k).unwrap_or(default_head_dim),
+            Some(k) => insp.get_u64(k).filter(|&v| v > 0).unwrap_or(key_length),
             None => key_length,
         };
         if key_length == 0 || value_length == 0 {
@@ -487,6 +538,9 @@ impl AdapterSpec {
         let Some(meta) = &self.expert_meta else {
             return Ok(None);
         };
+        if self.traits.dense && insp.get_u64(&meta.count_key).unwrap_or(0) == 0 {
+            return Ok(None);
+        }
         let count = self.get_u64_required(insp, &meta.count_key)?;
         let used_per_token = self.get_u64_required(insp, &meta.used_key)?;
         if used_per_token > count {
@@ -538,7 +592,7 @@ pub struct AdapterRegistry {
 impl AdapterRegistry {
     /// Adapters embedded from the repository `adapters/` directory.
     pub fn builtin() -> Result<Self> {
-        let sources: [&str; 13] = [
+        let sources: [&str; 15] = [
             include_str!("../../../adapters/qwen2.json"),
             include_str!("../../../adapters/qwen2moe.json"),
             include_str!("../../../adapters/qwen3.json"),
@@ -549,8 +603,10 @@ impl AdapterRegistry {
             include_str!("../../../adapters/deepseek.json"),
             include_str!("../../../adapters/glm4.json"),
             include_str!("../../../adapters/glm4moe.json"),
+            include_str!("../../../adapters/gpt-oss.json"),
             include_str!("../../../adapters/bonsai2-hybrid.json"),
             include_str!("../../../adapters/gemma3.json"),
+            include_str!("../../../adapters/gemma4.json"),
             include_str!("../../../adapters/llama.json"),
         ];
         let mut adapters = Vec::with_capacity(sources.len());
@@ -654,7 +710,7 @@ mod tests {
     #[test]
     fn builtin_adapters_load_and_validate() {
         let r = registry();
-        assert_eq!(r.all().len(), 13);
+        assert_eq!(r.all().len(), 15);
         for a in r.all() {
             assert_eq!(a.schema_version, ADAPTER_SCHEMA_VERSION);
             assert!(!a.required_kernels.is_empty(), "{} has no kernels", a.id);
@@ -675,6 +731,7 @@ mod tests {
         assert!(r.find("deepseek").is_some());
         assert!(r.find("glm4").is_some());
         assert!(r.find("glm4moe").is_some());
+        assert!(r.find("gpt-oss").is_some());
         assert!(r.find("nope").is_none());
     }
 

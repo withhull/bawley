@@ -325,6 +325,17 @@ int ch_metal_silu_mul_f32(ch_metal_ctx *ctx, ch_metal_buffer *gate, ch_metal_buf
 int ch_metal_gelu_tanh_mul_f32(ch_metal_ctx *ctx, ch_metal_buffer *gate, ch_metal_buffer *up,
                                ch_metal_buffer *out, uint32_t n, char *err, size_t err_cap);
 
+/* OpenAI SwiGLU (gpt-oss / minimax-m3):
+ * x = min(gate[i], limit); y = clamp(up[i], -limit, limit);
+ * out[i] = (x / (1 + exp(-alpha * x))) * (y + 1). */
+int ch_metal_swiglu_oai_mul_f32(ch_metal_ctx *ctx, ch_metal_buffer *gate, ch_metal_buffer *up,
+                                ch_metal_buffer *out, uint32_t n, float alpha, float limit,
+                                char *err, size_t err_cap);
+
+/* Logit softcapping: x[i] = cap * tanh(x[i] / cap) in place. */
+int ch_metal_f32_softcap(ch_metal_ctx *ctx, ch_metal_buffer *x, uint32_t n, float cap, char *err,
+                         size_t err_cap);
+
 /* Packed Q8_0 matrix-vector decode: y[r] = dot(dequant_q8_0(w_row_r), x).
  * `w` holds `rows * cols / 32` blocks of 34 bytes ([f16 d][i8 qs; 32]).
  * `cols` must be a positive multiple of 32; `x` is f32 of length `cols`;
@@ -557,6 +568,16 @@ int ch_metal_qwen35_attention_q8_0_chunk(ch_metal_ctx *ctx, ch_metal_buffer *q,
                                          uint32_t heads, uint32_t pos0, uint32_t cap,
                                          uint32_t head_dim, uint32_t group, float scale, uint32_t n,
                                          uint32_t window, char *err, size_t err_cap);
+
+/* Causal/SWA attention with learned per-head attention sinks (gpt-oss).
+ * kv_fmt: 0 = F16, 1 = F32, 2 = Q8_0. sinks has `heads` f32 values. */
+int ch_metal_attention_sinks_chunk(ch_metal_ctx *ctx, ch_metal_buffer *q,
+                                   ch_metal_buffer *k_cache, ch_metal_buffer *v_cache,
+                                   ch_metal_buffer *out, ch_metal_buffer *scratch,
+                                   ch_metal_buffer *sinks, uint32_t heads, uint32_t pos0,
+                                   uint32_t cap, uint32_t head_dim, uint32_t group, float scale,
+                                   uint32_t n, uint32_t window, uint32_t kv_fmt, char *err,
+                                   size_t err_cap);
 
 /* Testing switch: use the generic device-memory recurrence kernel instead
  * of the register-resident specialization (results are bit-identical). */

@@ -46,24 +46,80 @@ pub struct CatalogEntry {
 /// still resolves live Hugging Face LFS SHA-256 metadata and verifies the full
 /// file digest before atomic import.
 pub const CATALOG: &[CatalogEntry] = &[
-    // ---- Qwen2.5 family (qwen2) ----
+    // ---- Google Gemma 4 family (gemma4: PLE, dense, and 26B-A4B MoE) ----
     CatalogEntry {
-        tag: "qwen2.5:3b",
-        repo: "Qwen/Qwen2.5-3B-Instruct-GGUF",
+        tag: "gemma4:e2b",
+        repo: "unsloth/gemma-4-E2B-it-GGUF",
         quant: "Q4_K_M",
-        notes: "Qwen2.5 3B Instruct (Q4_K_M, ~2.0 GiB)",
+        notes: "Gemma 4 E2B Instruct (PLE + shared KV, Q4_K_M, ~3.1 GiB)",
     },
     CatalogEntry {
-        tag: "qwen2.5:7b",
-        repo: "Qwen/Qwen2.5-7B-Instruct-GGUF",
+        tag: "gemma4:e4b",
+        repo: "unsloth/gemma-4-E4B-it-GGUF",
         quant: "Q4_K_M",
-        notes: "Qwen2.5 7B Instruct (Q4_K_M, ~4.7 GiB)",
+        notes: "Gemma 4 E4B Instruct (PLE + shared KV, Q4_K_M, ~5.3 GiB)",
     },
     CatalogEntry {
-        tag: "qwen2.5-coder:7b",
-        repo: "Qwen/Qwen2.5-Coder-7B-Instruct-GGUF",
+        tag: "gemma4:26b-a4b",
+        repo: "unsloth/gemma-4-26B-A4B-it-GGUF",
+        quant: "UD-Q4_K_M",
+        notes: "Gemma 4 26B-A4B MoE Instruct (UD-Q4_K_M, ~16.8 GiB)",
+    },
+    CatalogEntry {
+        tag: "gemma4:31b",
+        repo: "unsloth/gemma-4-31B-it-GGUF",
         quant: "Q4_K_M",
-        notes: "Qwen2.5-Coder 7B Instruct (Q4_K_M, ~4.7 GiB)",
+        notes: "Gemma 4 31B Dense Instruct (Q4_K_M, ~18.7 GiB)",
+    },
+    // ---- OpenAI GPT-OSS MoE family (gpt-oss) ----
+    CatalogEntry {
+        tag: "gpt-oss:20b",
+        repo: "unsloth/gpt-oss-20b-GGUF",
+        quant: "Q4_K_M",
+        notes: "GPT-OSS 20B MoE (SWA + attention sinks, Q4_K_M, ~11.6 GiB)",
+    },
+    CatalogEntry {
+        tag: "gpt-oss:120b",
+        repo: "unsloth/gpt-oss-120b-GGUF",
+        quant: "Q4_K_M",
+        notes: "GPT-OSS 120B MoE (SWA + attention sinks, sharded Q4_K_M, ~63 GiB)",
+    },
+    // ---- Qwen3.5 & Qwen3.6 families (qwen35 & qwen35moe) ----
+    CatalogEntry {
+        tag: "qwen3.5:0.8b",
+        repo: "unsloth/Qwen3.5-0.8B-GGUF",
+        quant: "Q4_K_M",
+        notes: "Hybrid Qwen3.5 0.8B (Q4_K_M, ~524 MiB)",
+    },
+    CatalogEntry {
+        tag: "qwen3.5:2b",
+        repo: "unsloth/Qwen3.5-2B-GGUF",
+        quant: "Q4_K_M",
+        notes: "Hybrid Qwen3.5 2B (Q4_K_M, ~1.2 GiB)",
+    },
+    CatalogEntry {
+        tag: "qwen3.5:4b",
+        repo: "unsloth/Qwen3.5-4B-GGUF",
+        quant: "Q4_K_M",
+        notes: "Hybrid Qwen3.5 4B (Q4_K_M, ~2.7 GiB)",
+    },
+    CatalogEntry {
+        tag: "qwen3.5:9b",
+        repo: "unsloth/Qwen3.5-9B-GGUF",
+        quant: "Q4_K_M",
+        notes: "Hybrid Qwen3.5 9B (Q4_K_M, ~5.7 GiB)",
+    },
+    CatalogEntry {
+        tag: "qwen3.5:35b-a3b",
+        repo: "unsloth/Qwen3.5-35B-A3B-GGUF",
+        quant: "Q4_K_M",
+        notes: "Hybrid Qwen3.5 35B-A3B MoE (Q4_K_M, ~21 GiB)",
+    },
+    CatalogEntry {
+        tag: "qwen3.6:35b-a3b",
+        repo: "unsloth/Qwen3.6-35B-A3B-GGUF",
+        quant: "Q4_K_M",
+        notes: "Hybrid Qwen3.6 35B-A3B MoE (Q4_K_M, ~21 GiB)",
     },
     // ---- Qwen3 family (qwen3 & qwen3moe) ----
     CatalogEntry {
@@ -114,61 +170,12 @@ pub const CATALOG: &[CatalogEntry] = &[
         quant: "Q4_K_M",
         notes: "Qwen3-Coder 30B-A3B MoE (Q4_K_M, ~18.6 GiB)",
     },
-    // ---- Qwen3.5 & Qwen3.6 families (qwen35 & qwen35moe) ----
-    CatalogEntry {
-        tag: "qwen3.5:0.8b",
-        repo: "unsloth/Qwen3.5-0.8B-GGUF",
-        quant: "Q4_K_M",
-        notes: "Hybrid Qwen3.5 0.8B (Q4_K_M, ~524 MiB)",
-    },
-    CatalogEntry {
-        tag: "qwen3.5:2b",
-        repo: "unsloth/Qwen3.5-2B-GGUF",
-        quant: "Q4_K_M",
-        notes: "Hybrid Qwen3.5 2B (Q4_K_M, ~1.2 GiB)",
-    },
-    CatalogEntry {
-        tag: "qwen3.5:4b",
-        repo: "unsloth/Qwen3.5-4B-GGUF",
-        quant: "Q4_K_M",
-        notes: "Hybrid Qwen3.5 4B (Q4_K_M, ~2.7 GiB)",
-    },
-    CatalogEntry {
-        tag: "qwen3.5:9b",
-        repo: "unsloth/Qwen3.5-9B-GGUF",
-        quant: "Q4_K_M",
-        notes: "Hybrid Qwen3.5 9B (Q4_K_M, ~5.7 GiB)",
-    },
-    CatalogEntry {
-        tag: "qwen3.5:35b-a3b",
-        repo: "unsloth/Qwen3.5-35B-A3B-GGUF",
-        quant: "Q4_K_M",
-        notes: "Hybrid Qwen3.5 35B-A3B MoE (Q4_K_M, ~21 GiB)",
-    },
-    CatalogEntry {
-        tag: "qwen3.6:35b-a3b",
-        repo: "unsloth/Qwen3.6-35B-A3B-GGUF",
-        quant: "Q4_K_M",
-        notes: "Hybrid Qwen3.6 35B-A3B MoE (Q4_K_M, ~21 GiB)",
-    },
-    // ---- DeepSeek-R1 reasoning family (qwen2 / llama) ----
-    CatalogEntry {
-        tag: "deepseek-r1:1.5b",
-        repo: "unsloth/DeepSeek-R1-Distill-Qwen-1.5B-GGUF",
-        quant: "Q4_K_M",
-        notes: "DeepSeek-R1-Distill-Qwen 1.5B Thinking (Q4_K_M, ~1.1 GiB)",
-    },
+    // ---- DeepSeek-R1 reasoning family ----
     CatalogEntry {
         tag: "deepseek-r1:7b",
         repo: "unsloth/DeepSeek-R1-Distill-Qwen-7B-GGUF",
         quant: "Q4_K_M",
         notes: "DeepSeek-R1-Distill-Qwen 7B Thinking (Q4_K_M, ~4.7 GiB)",
-    },
-    CatalogEntry {
-        tag: "deepseek-r1:8b",
-        repo: "unsloth/DeepSeek-R1-Distill-Llama-8B-GGUF",
-        quant: "Q4_K_M",
-        notes: "DeepSeek-R1-Distill-Llama 8B Thinking (Q4_K_M, ~4.9 GiB)",
     },
     CatalogEntry {
         tag: "deepseek-r1:14b",
@@ -182,13 +189,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         quant: "Q4_K_M",
         notes: "DeepSeek-R1-Distill-Qwen 32B Thinking (Q4_K_M, ~19.9 GiB)",
     },
-    // ---- GLM-4 / GLM-Z1 / GLM-4.5 family (glm4 & glm4moe) ----
-    CatalogEntry {
-        tag: "glm4:9b",
-        repo: "unsloth/GLM-4-9B-0414-GGUF",
-        quant: "Q4_K_M",
-        notes: "GLM-4 9B (Q4_K_M, ~5.7 GiB)",
-    },
+    // ---- GLM-Z1 reasoning family (glm4) ----
     CatalogEntry {
         tag: "glm-z1:9b",
         repo: "unsloth/GLM-Z1-9B-0414-GGUF",
@@ -196,59 +197,10 @@ pub const CATALOG: &[CatalogEntry] = &[
         notes: "GLM-Z1 9B Thinking (Q4_K_M, ~5.7 GiB)",
     },
     CatalogEntry {
-        tag: "glm4:32b",
-        repo: "unsloth/GLM-4-32B-0414-GGUF",
-        quant: "Q4_K_M",
-        notes: "GLM-4 32B (Q4_K_M, ~19.7 GiB)",
-    },
-    CatalogEntry {
         tag: "glm-z1:32b",
         repo: "unsloth/GLM-Z1-32B-0414-GGUF",
         quant: "Q4_K_M",
         notes: "GLM-Z1 32B Thinking (Q4_K_M, ~19.7 GiB)",
-    },
-    // ---- Gemma 3, Llama 3, Mistral families ----
-    CatalogEntry {
-        tag: "gemma3:1b",
-        repo: "unsloth/gemma-3-1b-it-GGUF",
-        quant: "Q4_0",
-        notes: "Gemma 3 1B Instruct (Q4_0, ~688 MiB)",
-    },
-    CatalogEntry {
-        tag: "gemma3:4b",
-        repo: "unsloth/gemma-3-4b-it-GGUF",
-        quant: "Q4_K_M",
-        notes: "Gemma 3 4B Instruct (Q4_K_M, ~2.5 GiB)",
-    },
-    CatalogEntry {
-        tag: "gemma3:12b",
-        repo: "unsloth/gemma-3-12b-it-GGUF",
-        quant: "Q4_K_M",
-        notes: "Gemma 3 12B Instruct (Q4_K_M, ~7.3 GiB)",
-    },
-    CatalogEntry {
-        tag: "llama3.2:1b",
-        repo: "bartowski/Llama-3.2-1B-Instruct-GGUF",
-        quant: "Q4_K_M",
-        notes: "Llama 3.2 1B Instruct (Q4_K_M, ~770 MiB)",
-    },
-    CatalogEntry {
-        tag: "llama3.2:3b",
-        repo: "bartowski/Llama-3.2-3B-Instruct-GGUF",
-        quant: "Q4_K_M",
-        notes: "Llama 3.2 3B Instruct (Q4_K_M, ~1.9 GiB)",
-    },
-    CatalogEntry {
-        tag: "llama3.1:8b",
-        repo: "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF",
-        quant: "Q4_K_M",
-        notes: "Llama 3.1 8B Instruct (Q4_K_M, ~4.9 GiB)",
-    },
-    CatalogEntry {
-        tag: "mistral:7b",
-        repo: "bartowski/Mistral-7B-Instruct-v0.3-GGUF",
-        quant: "Q4_K_M",
-        notes: "Mistral 7B Instruct v0.3 (Q4_K_M, ~4.4 GiB)",
     },
 ];
 
@@ -429,10 +381,17 @@ fn select_hf_gguf<'a>(
     }
     if let Some(quant) = quant_hint {
         let q = quant.to_ascii_lowercase();
+        let is_aux = |path: &str| {
+            let p = path.to_ascii_lowercase();
+            p.contains("mmproj")
+                || p.starts_with("mtp/")
+                || p.contains("/mtp-")
+                || p.starts_with("mtp-")
+        };
         let matched: Vec<&HfTreeEntry> = ggufs
             .iter()
             .copied()
-            .filter(|e| e.path.to_ascii_lowercase().contains(&q))
+            .filter(|e| !is_aux(&e.path) && e.path.to_ascii_lowercase().contains(&q))
             .collect();
         if matched.len() == 1 {
             return Ok(matched[0]);

@@ -68,20 +68,22 @@ By default, `bawley serve` binds loopback (`127.0.0.1:8378`), creates `<data-dir
 
 | Architecture (`arch_id`) | Examples | Execution | Native Tokenizer |
 | --- | --- | --- | --- |
-| `qwen2` | Qwen2 / Qwen2.5 / Qwen2.5-Coder / DeepSeek-R1-Distill-Qwen | Resident + `StreamedDense` | Byte-level BPE (`qwen2`) |
-| `qwen2moe` | Qwen1.5-MoE-A2.7B, Qwen2-57B-A14B (softmax MoE + gated shared expert) | Resident + `StreamedMoe` | Byte-level BPE (`qwen2`) |
-| `qwen3` | Qwen3 0.6B–32B (Instruct & Thinking) | Resident + `StreamedDense` | Byte-level BPE (`qwen2`) |
-| `qwen3moe` | Qwen3-MoE, Qwen3-Coder-30B-A3B, Qwen3-30B-A3B-Thinking | Resident + `StreamedMoe` + `StreamedDense` | Byte-level BPE (`qwen2`) |
+| `gemma4` | Gemma 4 E2B / E4B (off-GPU PLE + shared KV), 12B / 31B (dense), 26B-A4B (parallel shared GeGLU + 128-expert routed MoE) | Resident + `StreamedDense` + `StreamedMoe` | SentencePiece BPE (`llama`) |
+| `gpt-oss` | OpenAI GPT-OSS 20B / 120B (alternating SWA + full GQA, learned attention sinks, SwiGLU-OAI, biased top-K-softmax MoE) | Resident + `StreamedMoe` | Byte-level BPE (`gpt2`) |
+| `qwen4exp` | Qwen3.8 / Qwen4 (Hyper-Connections, grouped GDN, QSA sparse attention, off-GPU `F8_E4M3` PLE, MoE) | Resident + `StreamedMoe` | Byte-level BPE (`qwen35`) |
 | `qwen35` | Qwen3.5 0.8B–27B, Qwen3.6 27B (hybrid GDN + Attention) | Resident + `StreamedDense` | Byte-level BPE (`qwen35`) |
 | `qwen35moe` | Qwen3.5 / Qwen3.6 MoE (35B-A3B, 122B-A10B, 397B-A17B) | Resident + `StreamedMoe` | Byte-level BPE (`qwen35`) |
-| `qwen4exp` | Qwen3.8 / Qwen4 (Hyper-Connections, grouped GDN, QSA sparse attention, off-GPU `F8_E4M3` PLE, MoE) | Resident + `StreamedMoe` | Byte-level BPE (`qwen35`) |
+| `qwen3` | Qwen3 0.6B–32B (Instruct & Thinking) | Resident + `StreamedDense` | Byte-level BPE (`qwen2`) |
+| `qwen3moe` | Qwen3-MoE, Qwen3-Coder-30B-A3B, Qwen3-30B-A3B-Thinking | Resident + `StreamedMoe` + `StreamedDense` | Byte-level BPE (`qwen2`) |
+| `qwen2` | Qwen2 / Qwen2.5 / Qwen2.5-Coder / DeepSeek-R1-Distill-Qwen | Resident + `StreamedDense` | Byte-level BPE (`qwen2`) |
+| `qwen2moe` | Qwen1.5-MoE-A2.7B, Qwen2-57B-A14B (softmax MoE + gated shared expert) | Resident + `StreamedMoe` | Byte-level BPE (`qwen2`) |
 | `deepseek` | DeepSeek-MoE 16B / 20B (leading dense + softmax MoE + shared expert) | Resident + `StreamedMoe` | Byte-level BPE |
 | `glm4` | GLM-4-9B / 32B, GLM-Z1-9B / 32B Thinking (merged SwiGLU, sandwich norms, partial interleaved RoPE) | Resident + `StreamedDense` | Byte-level BPE |
 | `glm4moe` | GLM-4.5-Air (106B-A12B), GLM-4.5 / 4.6 / 4.7 MoE (sigmoid MoE + `exp_probs_b` bias + shared expert) | Resident + `StreamedMoe` | Byte-level BPE |
 | `gemma3` | Gemma 3 text (sliding-window + global) | Resident + `StreamedDense` | SentencePiece BPE (`llama`) |
 | `llama` | Llama 3.1 / 3.2, Mistral, DeepSeek-R1-Distill-Llama | Resident + `StreamedDense` | Byte-level BPE (`llama-bpe`/`llama3`) |
 
-Built-in chat templates: `qwen3-chatml` (tools), `qwen35-chatml` (tools), `llama32-instruct` (tools), and `gemma3-turns`. Unrecognized chat templates are refused explicitly.
+Built-in chat templates: `gemma4-turns` (tools), `gpt-oss-harmony` (tools), `qwen3-chatml` (tools), `qwen35-chatml` (tools), `chatml` (tools), `deepseek-r1` (tools), `glm4` (tools), `llama32-instruct` (tools), `gemma3-turns`, and `mistral-inst`. Unrecognized or malformed chat templates are refused explicitly.
 
 ### Quantization Formats
 

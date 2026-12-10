@@ -143,6 +143,10 @@ pub enum ChatTemplate {
     DeepSeekR1,
     /// GLM-4 / GLM-Z1 / GLM-4.5 (`[gMASK]<sop>` + `<|user|>` / `<|assistant|>`).
     Glm4,
+    /// Google Gemma 4 (`<|turn>system\n...<turn|>\n<|turn>user\n...<turn|>\n<|turn>model\n`).
+    Gemma4,
+    /// OpenAI GPT-OSS Harmony (`<|start|>system<|message|>...<|end|>`).
+    Harmony,
     /// Mistral Instruct (`[INST]` / `[/INST]`).
     Mistral,
 }
@@ -220,6 +224,15 @@ impl ChatTemplate {
         {
             return Some(ChatTemplate::Llama32);
         }
+        if declared.contains("<|turn>") && declared.contains("<turn|>") {
+            return Some(ChatTemplate::Gemma4);
+        }
+        if declared.contains("<|start|>")
+            && declared.contains("<|message|>")
+            && declared.contains("<|end|>")
+        {
+            return Some(ChatTemplate::Harmony);
+        }
         if declared.contains("<start_of_turn>") && declared.contains("<end_of_turn>") {
             return Some(ChatTemplate::Gemma3);
         }
@@ -248,6 +261,8 @@ impl ChatTemplate {
             ChatTemplate::Llama32 => "llama32-instruct",
             ChatTemplate::DeepSeekR1 => "deepseek-r1",
             ChatTemplate::Glm4 => "glm4",
+            ChatTemplate::Gemma4 => "gemma4-turns",
+            ChatTemplate::Harmony => "gpt-oss-harmony",
             ChatTemplate::Mistral => "mistral-inst",
         }
     }
@@ -275,6 +290,8 @@ impl ChatTemplate {
             ChatTemplate::Llama32 => render_llama32(messages, tools),
             ChatTemplate::DeepSeekR1 => Ok(render_deepseek_r1(messages, tools)),
             ChatTemplate::Glm4 => Ok(render_glm4(messages, tools)),
+            ChatTemplate::Gemma4 => Ok(render_gemma4(messages, tools)),
+            ChatTemplate::Harmony => Ok(render_harmony(messages, tools)),
             ChatTemplate::Mistral => render_mistral(messages, tools),
         }
     }
@@ -289,6 +306,8 @@ impl ChatTemplate {
                 | ChatTemplate::Llama32
                 | ChatTemplate::DeepSeekR1
                 | ChatTemplate::Glm4
+                | ChatTemplate::Gemma4
+                | ChatTemplate::Harmony
         )
     }
 }
@@ -911,6 +930,123 @@ fn render_glm4(messages: &[ChatMessageSpec], tools: &[ToolSpec]) -> String {
         }
     }
     out.push_str("<|assistant|>\n");
+    out
+}
+
+/// Google Gemma 4 template (`<bos><|turn>system\n...<turn|>\n<|turn>user\n...<turn|>\n<|turn>model\n`).
+fn render_gemma4(messages: &[ChatMessageSpec], tools: &[ToolSpec]) -> String {
+    let mut out = String::from("<bos>");
+    let mut has_system = false;
+    for m in messages {
+        if m.role == ChatRole::System {
+            if !has_system {
+                out.push_str("<|turn>system\n");
+                has_system = true;
+            } else {
+                out.push_str("\n\n");
+            }
+            out.push_str(m.content.trim());
+        }
+    }
+    if !tools.is_empty() {
+        if !has_system {
+            out.push_str("<|turn>system\n");
+            has_system = true;
+        } else {
+            out.push_str("\n\n");
+        }
+        append_tool_block(&mut out, tools);
+    }
+    if has_system {
+        out.push_str("<turn|>\n");
+    }
+    for m in messages {
+        match m.role {
+            ChatRole::System => {}
+            ChatRole::User => {
+                out.push_str("<|turn>user\n");
+                out.push_str(m.content.trim());
+                out.push_str("<turn|>\n");
+            }
+            ChatRole::Tool => {
+                out.push_str("<|turn>user\n<tool_response>\n");
+                out.push_str(m.content.trim());
+                out.push_str("\n</tool_response><turn|>\n");
+            }
+            ChatRole::Assistant => {
+                out.push_str("<|turn>model\n");
+                let (_, content) = split_reasoning(&m.content);
+                out.push_str(content.trim());
+                for tc in &m.tool_calls {
+                    out.push_str("\n<tool_call>\n{\"name\": \"");
+                    out.push_str(&tc.name);
+                    out.push_str("\", \"arguments\": ");
+                    out.push_str(&tc.arguments.to_string());
+                    out.push_str("}\n</tool_call>");
+                }
+                out.push_str("<turn|>\n");
+            }
+        }
+    }
+    out.push_str("<|turn>model\n");
+    out
+}
+
+/// OpenAI GPT-OSS Harmony template (`<|start|>role<|message|>...<|end|>`).
+fn render_harmony(messages: &[ChatMessageSpec], tools: &[ToolSpec]) -> String {
+    let mut out = String::new();
+    let mut has_system = false;
+    for m in messages {
+        if m.role == ChatRole::System {
+            if !has_system {
+                out.push_str("<|start|>system<|message|>");
+                has_system = true;
+            } else {
+                out.push_str("\n\n");
+            }
+            out.push_str(&m.content);
+        }
+    }
+    if !tools.is_empty() {
+        if !has_system {
+            out.push_str("<|start|>system<|message|>");
+            has_system = true;
+        } else {
+            out.push_str("\n\n");
+        }
+        append_tool_block(&mut out, tools);
+    }
+    if has_system {
+        out.push_str("<|end|>\n");
+    }
+    for m in messages {
+        match m.role {
+            ChatRole::System => {}
+            ChatRole::User => {
+                out.push_str("<|start|>user<|message|>");
+                out.push_str(&m.content);
+                out.push_str("<|end|>\n");
+            }
+            ChatRole::Tool => {
+                out.push_str("<|start|>tool<|message|>");
+                out.push_str(&m.content);
+                out.push_str("<|end|>\n");
+            }
+            ChatRole::Assistant => {
+                out.push_str("<|start|>assistant<|channel|>final<|message|>");
+                out.push_str(&m.content);
+                for tc in &m.tool_calls {
+                    out.push_str("\n<tool_call>\n{\"name\": \"");
+                    out.push_str(&tc.name);
+                    out.push_str("\", \"arguments\": ");
+                    out.push_str(&tc.arguments.to_string());
+                    out.push_str("}\n</tool_call>");
+                }
+                out.push_str("<|end|>\n");
+            }
+        }
+    }
+    out.push_str("<|start|>assistant");
     out
 }
 

@@ -409,6 +409,45 @@ mod imp {
             err: *mut c_char,
             err_cap: usize,
         ) -> c_int;
+        pub fn ch_metal_swiglu_oai_mul_f32(
+            ctx: *mut TmMetalCtx,
+            gate: *mut TmMetalBuffer,
+            up: *mut TmMetalBuffer,
+            out: *mut TmMetalBuffer,
+            n: u32,
+            alpha: f32,
+            limit: f32,
+            err: *mut c_char,
+            err_cap: usize,
+        ) -> c_int;
+        pub fn ch_metal_f32_softcap(
+            ctx: *mut TmMetalCtx,
+            x: *mut TmMetalBuffer,
+            n: u32,
+            cap: f32,
+            err: *mut c_char,
+            err_cap: usize,
+        ) -> c_int;
+        pub fn ch_metal_attention_sinks_chunk(
+            ctx: *mut TmMetalCtx,
+            q: *mut TmMetalBuffer,
+            k_cache: *mut TmMetalBuffer,
+            v_cache: *mut TmMetalBuffer,
+            out: *mut TmMetalBuffer,
+            scratch: *mut TmMetalBuffer,
+            sinks: *mut TmMetalBuffer,
+            heads: u32,
+            pos0: u32,
+            cap: u32,
+            head_dim: u32,
+            group: u32,
+            scale: f32,
+            n: u32,
+            window: u32,
+            kv_fmt: u32,
+            err: *mut c_char,
+            err_cap: usize,
+        ) -> c_int;
         pub fn ch_metal_q8_0_gemm(
             ctx: *mut TmMetalCtx,
             w: *mut TmMetalBuffer,
@@ -4720,6 +4759,123 @@ impl MetalContext {
             // SAFETY: raw handles were validated against this context.
             let code = unsafe {
                 imp::ch_metal_gelu_tanh_mul_f32(ctx, gc, uc, oc, n, err.as_mut_ptr(), ERR_CAP)
+            };
+            (code, err)
+        })
+    }
+
+    /// OpenAI SwiGLU (`gpt-oss` / `minimax-m3`):
+    /// `x = min(gate[i], limit); y = clamp(up[i], -limit, limit);`
+    /// `out[i] = (x / (1 + exp(-alpha * x))) * (y + 1)`.
+    pub fn swiglu_oai_mul(
+        &self,
+        gate: &MetalBuffer,
+        up: &MetalBuffer,
+        out: &MetalBuffer,
+        n: u32,
+        alpha: f32,
+        limit: f32,
+    ) -> Result<()> {
+        for (buffer, name) in [(gate, "gate"), (up, "up"), (out, "out")] {
+            self.check_owned(buffer, name)?;
+        }
+        let (gc, uc, oc) = (gate.raw, up.raw, out.raw);
+        self.operate("swiglu_oai_mul", move |ctx| {
+            let mut err = [0 as c_char; ERR_CAP];
+            // SAFETY: raw handles were validated against this context.
+            let code = unsafe {
+                imp::ch_metal_swiglu_oai_mul_f32(
+                    ctx,
+                    gc,
+                    uc,
+                    oc,
+                    n,
+                    alpha,
+                    limit,
+                    err.as_mut_ptr(),
+                    ERR_CAP,
+                )
+            };
+            (code, err)
+        })
+    }
+
+    /// Logit softcapping (`gemma4` / `inkling2`): `x[i] = cap * tanh(x[i] / cap)`.
+    pub fn f32_softcap(&self, x: &MetalBuffer, n: u32, cap: f32) -> Result<()> {
+        self.check_owned(x, "x")?;
+        let xc = x.raw;
+        self.operate("f32_softcap", move |ctx| {
+            let mut err = [0 as c_char; ERR_CAP];
+            // SAFETY: raw handle was validated against this context.
+            let code =
+                unsafe { imp::ch_metal_f32_softcap(ctx, xc, n, cap, err.as_mut_ptr(), ERR_CAP) };
+            (code, err)
+        })
+    }
+
+    /// Causal/SWA attention with learned per-head attention sinks (`gpt-oss`).
+    /// `kv_fmt`: `0 = F16`, `1 = F32`, `2 = Q8_0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_sinks_chunk(
+        &self,
+        q: &MetalBuffer,
+        k_cache: &MetalBuffer,
+        v_cache: &MetalBuffer,
+        out: &MetalBuffer,
+        scratch: &MetalBuffer,
+        sinks: &MetalBuffer,
+        heads: u32,
+        pos0: u32,
+        cap: u32,
+        head_dim: u32,
+        group: u32,
+        scale: f32,
+        n: u32,
+        window: u32,
+        kv_fmt: u32,
+    ) -> Result<()> {
+        for (buffer, name) in [
+            (q, "q"),
+            (k_cache, "k_cache"),
+            (v_cache, "v_cache"),
+            (out, "out"),
+            (scratch, "scratch"),
+            (sinks, "sinks"),
+        ] {
+            self.check_owned(buffer, name)?;
+        }
+        let (qc, kc, vc, oc, sc, skc) = (
+            q.raw,
+            k_cache.raw,
+            v_cache.raw,
+            out.raw,
+            scratch.raw,
+            sinks.raw,
+        );
+        self.operate("attention_sinks_chunk", move |ctx| {
+            let mut err = [0 as c_char; ERR_CAP];
+            // SAFETY: raw handles were validated against this context.
+            let code = unsafe {
+                imp::ch_metal_attention_sinks_chunk(
+                    ctx,
+                    qc,
+                    kc,
+                    vc,
+                    oc,
+                    sc,
+                    skc,
+                    heads,
+                    pos0,
+                    cap,
+                    head_dim,
+                    group,
+                    scale,
+                    n,
+                    window,
+                    kv_fmt,
+                    err.as_mut_ptr(),
+                    ERR_CAP,
+                )
             };
             (code, err)
         })
