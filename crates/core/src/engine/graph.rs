@@ -25,6 +25,25 @@ pub struct QsaIndexerSpec {
     pub compress_ratio: usize,
 }
 
+/// MiniMax Sparse Attention (MSA) per-KV-head block-max indexer (`minimax-m3`):
+/// projects `index_q` (`[n_head, head_dim]`, one head per GQA KV head) and
+/// `index_k` (`[head_dim]`), applies per-head RMSNorm + partial NeoX RoPE,
+/// caches `index_k`, max-pools `dot(iq[h], ik[p])` across blocks of `block_size`
+/// positions, forces the last `local_blocks` blocks via `+1e30` bias, and selects
+/// top-`top_k` blocks independently per GQA KV head `h`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MsaIndexerSpec {
+    pub q_proj: Tensor,
+    pub k_proj: Tensor,
+    pub q_norm: Tensor,
+    pub k_norm: Tensor,
+    pub n_head: usize,
+    pub head_dim: usize,
+    pub top_k: usize,
+    pub block_size: usize,
+    pub local_blocks: usize,
+}
+
 /// Hyper-connection down/inject projection weights (`qwen4exp`): either
 /// merged `[hc * hidden, low_rank + hc]` or separate `down` and optional `inject`
 /// (`None` on the final head mixer `output_hc_*`).
@@ -146,6 +165,8 @@ pub struct AttentionSpec {
     pub window: Option<usize>,
     /// Optional Qwen Sparse Attention (QSA) block-pooled indexer (`qwen4exp`).
     pub qsa: Option<QsaIndexerSpec>,
+    /// Optional MiniMax Sparse Attention (MSA) per-KV-head block-max indexer (`minimax-m3`).
+    pub msa: Option<MsaIndexerSpec>,
 }
 
 /// Gated DeltaNet linear attention (Qwen3.5 / Qwen4 recurrent layers).
@@ -196,10 +217,44 @@ pub enum MlaQProjSpec {
     Direct(Tensor),
 }
 
-/// Absorbed Multi-head Latent Attention (MLA, `deepseek2.cpp`):
-/// compresses K/V into a single cached latent `[kv_lora_rank + rope_dims]` per
-/// token, absorbs `wk_b` into `q_nope` before attention, and decompresses the
-/// weighted latent output via `wv_b` before `wo`.
+/// DeepSeek / GLM Sparse Attention (DSA) Lightning Indexer (`deepseek32`,
+/// `glm-dsa`): either a full indexer layer (projects `indexer_q` from `qr`,
+/// `indexer_k` and `indexer_weights` from post-norm `cur`, applies LayerNorm +
+/// RoPE to `indexer_k`, scores all causal keys with
+/// `sum_h w[h] * relu(dot(q[h], k[t]))`, and selects top-`top_k` positions) or
+/// a shared indexer layer (`glm-dsa` GLM-5.2) that reuses the preceding full
+/// indexer layer's selected positions with zero own weights.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DsaIndexerSpec {
+    Full {
+        /// `[q_lora_rank, n_head * head_dim]` (`blk.{l}.indexer.attn_q_b.weight`)
+        q_b: Tensor,
+        /// `[hidden, head_dim]` (`blk.{l}.indexer.attn_k.weight`)
+        k: Tensor,
+        /// `[head_dim]` (`blk.{l}.indexer.k_norm.weight`, LayerNorm weight)
+        k_norm_weight: Tensor,
+        /// `[head_dim]` (`blk.{l}.indexer.k_norm.bias`, LayerNorm bias)
+        k_norm_bias: Tensor,
+        /// `[hidden, n_head]` (`blk.{l}.indexer.proj.weight`)
+        proj: Tensor,
+        n_head: usize,
+        head_dim: usize,
+        top_k: usize,
+        /// Indexer RoPE style: `true` = NORM interleaved (`glm-dsa`),
+        /// `false` = NEOX split-half (`deepseek32`).
+        rope_interleaved: bool,
+        /// LayerNorm epsilon for `k_norm` (`1e-6`).
+        norm_eps: f32,
+    },
+    /// Shared indexer layer (`glm-dsa`): reuses `prev_top_k` from the last
+    /// full-indexer layer in the same forward pass.
+    Shared { top_k: usize },
+}
+
+/// Absorbed Multi-head Latent Attention (MLA, `deepseek2.cpp` / `deepseek32.cpp`
+/// / `glm-dsa.cpp`): compresses K/V into a single cached latent
+/// `[kv_lora_rank + rope_dims]` per token, absorbs `wk_b` into `q_nope` before
+/// attention, and decompresses the weighted latent output via `wv_b` before `wo`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MlaSpec {
     pub q_proj: MlaQProjSpec,
@@ -222,6 +277,8 @@ pub struct MlaSpec {
     pub rope_interleaved: bool,
     pub rope_freqs: Option<Tensor>,
     pub kq_scale: f32,
+    /// Optional DSA Lightning Indexer (`deepseek32`, `glm-dsa`).
+    pub dsa: Option<DsaIndexerSpec>,
 }
 
 /// The token mixer of a layer.
@@ -314,6 +371,15 @@ pub enum FfnSpec {
         down: Tensor,
         width: usize,
     },
+    /// `down(swiglu_oai(gate x, up x, alpha, limit))` (`minimax-m3` leading dense layers).
+    SwiGluOai {
+        gate: Tensor,
+        up: Tensor,
+        down: Tensor,
+        width: usize,
+        alpha: f32,
+        limit: f32,
+    },
     /// Sparse Mixture-of-Experts SwiGLU (ADR-014 item 6): exact softmax or
     /// sigmoid gating over all `expert_count` router logits, optional
     /// selection bias (`exp_probs_b`, applied only to top-K selection while
@@ -351,10 +417,11 @@ pub enum FfnSpec {
 }
 
 /// Gate activation of a gated FFN.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum GluActivation {
     Silu,
     GeluTanh,
+    SwiGluOai { alpha: f32, limit: f32 },
 }
 
 impl FfnSpec {
@@ -364,7 +431,8 @@ impl FfnSpec {
         match self {
             Self::SwiGlu { width, .. }
             | Self::SwiGluMerged { width, .. }
-            | Self::GeGlu { width, .. } => *width,
+            | Self::GeGlu { width, .. }
+            | Self::SwiGluOai { width, .. } => *width,
             Self::Moe { .. } => 0,
         }
     }
@@ -409,6 +477,25 @@ impl FfnSpec {
                 *down,
                 *width,
                 GluActivation::GeluTanh,
+            )),
+            Self::SwiGluOai {
+                gate,
+                up,
+                down,
+                width,
+                alpha,
+                limit,
+            } => Some((
+                DenseGateUpSpec::Split {
+                    gate: *gate,
+                    up: *up,
+                },
+                *down,
+                *width,
+                GluActivation::SwiGluOai {
+                    alpha: *alpha,
+                    limit: *limit,
+                },
             )),
             Self::Moe { .. } => None,
         }

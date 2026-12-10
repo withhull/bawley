@@ -1,0 +1,54 @@
+{
+  "schema_version": 2,
+  "id": "glm-dsa",
+  "display_name": "GLM-5 / GLM-5.1 / GLM-5.2 DSA-MLA MoE (GGUF)",
+  "family": "glm-dsa",
+  "architecture": "glm-dsa",
+  "traits": {
+    "dense": false,
+    "moe": true,
+    "hybrid_linear_attention": false,
+    "ternary_quantized": false
+  },
+  "status": "implemented",
+  "certification": {
+    "state": "unmeasured",
+    "notes": [
+      "GLM-5 / GLM-5.1 / GLM-5.2 (744B-A40B): Absorbed MLA with DeepSeek/GLM Sparse Attention (DSA) Lightning Indexer (full and shared indexer layers), leading dense layers, and sigmoid sparse SwiGLU MoE + shared expert."
+    ]
+  },
+  "required_kernels": ["K01", "K02", "K03", "K08"],
+  "required_transforms": [],
+  "metadata_requirements": [
+    { "key": "general.architecture", "kind": "string", "required": true },
+    { "key": "glm-dsa.block_count", "kind": "u32", "required": true },
+    { "key": "glm-dsa.context_length", "kind": "u32", "required": true },
+    { "key": "glm-dsa.embedding_length", "kind": "u32", "required": true },
+    { "key": "glm-dsa.attention.head_count", "kind": "u32", "required": true },
+    { "key": "glm-dsa.attention.kv_lora_rank", "kind": "u32", "required": true },
+    { "key": "glm-dsa.attention.indexer.head_count", "kind": "u32", "required": true },
+    { "key": "glm-dsa.attention.indexer.key_length", "kind": "u32", "required": true },
+    { "key": "glm-dsa.attention.indexer.top_k", "kind": "u32", "required": true },
+    { "key": "glm-dsa.expert_count", "kind": "u32", "required": true },
+    { "key": "glm-dsa.expert_used_count", "kind": "u32", "required": true },
+    { "key": "tokenizer.ggml.tokens", "kind": "array", "required": true }
+  ],
+  "kv": {
+    "layers_key": "glm-dsa.block_count",
+    "head_count_key": "glm-dsa.attention.head_count",
+    "kv_head_count_key": "glm-dsa.attention.head_count_kv",
+    "embedding_key": "glm-dsa.embedding_length",
+    "key_length_key": "glm-dsa.attention.key_length_mla",
+    "value_length_key": "glm-dsa.attention.value_length_mla",
+    "excluded_tail_key": "glm-dsa.nextn_predict_layers",
+    "mla_kv_lora_rank_key": "glm-dsa.attention.kv_lora_rank",
+    "mla_rope_dim_key": "glm-dsa.rope.dimension_count"
+  },
+  "expert_meta": {
+    "count_key": "glm-dsa.expert_count",
+    "used_key": "glm-dsa.expert_used_count"
+  },
+  "notes": [
+    "Absorbed MLA with DSA Lightning Indexer (full + GLM-5.2 shared indexer layers) and StreamedMoe support."
+  ]
+}

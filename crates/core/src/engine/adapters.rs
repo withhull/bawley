@@ -97,6 +97,7 @@ fn qwen35_layer(cfg: &Qwen35Config, layer: &crate::qwen35::Qwen35Layer) -> Layer
             output_gate: true,
             window: None,
             qsa: None,
+            msa: None,
         }),
     };
     LayerSpec {
@@ -205,6 +206,7 @@ pub fn qwen3(cfg: &Qwen3Config, names: &TensorNames, insp: &GgufInspection) -> R
                 output_gate: false,
                 window: None,
                 qsa: None,
+                msa: None,
             }),
             mixer_out_norm: None,
             post_norm: Some(index(&names.ffn_norm[l])?),
@@ -364,6 +366,7 @@ pub fn gemma3(insp: &GgufInspection) -> Result<ModelGraph> {
                 output_gate: false,
                 window: if global { None } else { Some(window) },
                 qsa: None,
+                msa: None,
             }),
             mixer_out_norm: Some(index(&p("post_attention_norm"))?),
             post_norm: Some(index(&p("ffn_norm"))?),
@@ -712,6 +715,7 @@ pub fn gemma4(insp: &GgufInspection) -> Result<ModelGraph> {
                 output_gate: false,
                 window: if is_swa { swa_window } else { None },
                 qsa: None,
+                msa: None,
             }),
             mixer_out_norm: Some(index(&pw("post_attention_norm"))?),
             post_norm: Some(index(&pw("ffn_norm"))?),
@@ -870,6 +874,7 @@ pub fn llama(insp: &GgufInspection) -> Result<ModelGraph> {
                 output_gate: false,
                 window,
                 qsa: None,
+                msa: None,
             }),
             mixer_out_norm: None,
             post_norm: Some(index(&p("ffn_norm"))?),
@@ -1032,6 +1037,7 @@ pub fn qwen2(insp: &GgufInspection) -> Result<ModelGraph> {
                 output_gate: false,
                 window,
                 qsa: None,
+                msa: None,
             }),
             mixer_out_norm: None,
             post_norm: Some(index(&p("ffn_norm"))?),
@@ -1249,6 +1255,7 @@ pub fn qwen3moe(insp: &GgufInspection) -> Result<ModelGraph> {
                 output_gate: false,
                 window: None,
                 qsa: None,
+                msa: None,
             }),
             mixer_out_norm: None,
             post_norm: Some(index(&p("ffn_norm"))?),
@@ -1521,6 +1528,7 @@ pub fn qwen35moe(insp: &GgufInspection) -> Result<ModelGraph> {
             output_gate: true,
             window: None,
             qsa: None,
+            msa: None,
         }))
     };
 
@@ -2034,6 +2042,7 @@ pub fn qwen4exp(insp: &GgufInspection) -> Result<ModelGraph> {
                 output_gate: true,
                 window: None,
                 qsa,
+                msa: None,
             })
         };
 
@@ -2310,6 +2319,7 @@ pub fn qwen2moe(insp: &GgufInspection) -> Result<ModelGraph> {
                 output_gate: false,
                 window: None,
                 qsa: None,
+                msa: None,
             }),
             mixer_out_norm: None,
             post_norm: Some(index(&pw("ffn_norm"))?),
@@ -2530,6 +2540,7 @@ pub fn deepseek(insp: &GgufInspection) -> Result<ModelGraph> {
                 output_gate: false,
                 window: None,
                 qsa: None,
+                msa: None,
             }),
             mixer_out_norm: None,
             post_norm: Some(index(&pw("ffn_norm"))?),
@@ -2680,6 +2691,7 @@ pub fn glm4(insp: &GgufInspection) -> Result<ModelGraph> {
                 output_gate: false,
                 window: None,
                 qsa: None,
+                msa: None,
             }),
             mixer_out_norm: Some(index(&pw("post_attention_norm"))?),
             post_norm: Some(index(&pw("ffn_norm"))?),
@@ -2925,6 +2937,7 @@ pub fn glm4moe(insp: &GgufInspection) -> Result<ModelGraph> {
                 output_gate: false,
                 window: None,
                 qsa: None,
+                msa: None,
             }),
             mixer_out_norm: None,
             post_norm: Some(post_norm),
@@ -3145,6 +3158,7 @@ pub fn gpt_oss(insp: &GgufInspection) -> Result<ModelGraph> {
                 output_gate: false,
                 window: if is_swa { swa_window } else { None },
                 qsa: None,
+                msa: None,
             }),
             mixer_out_norm: None,
             post_norm: Some(post_norm),
@@ -3316,6 +3330,7 @@ pub fn minimax_m2(insp: &GgufInspection) -> Result<ModelGraph> {
                 output_gate: false,
                 window: None,
                 qsa: None,
+                msa: None,
             }),
             mixer_out_norm: None,
             post_norm: Some(index(&pw("ffn_norm"))?),
@@ -3370,104 +3385,128 @@ pub fn minimax_m2(insp: &GgufInspection) -> Result<ModelGraph> {
     })
 }
 
-/// DeepSeek-V2 / V3 / R1, GLM-4.7-Flash (30B-A3B), and Kimi-K2
-/// (`general.architecture = "deepseek2"`): derived verbatim from
-/// `llama.cpp b13122` (`deepseek2.cpp`). Uses absorbed Multi-head Latent
-/// Attention (`blk.{l}.attn_k_b` + `attn_v_b` with a single compressed KV
-/// cache plane `[kv_lora_rank + rope_dims]`), interleaved RoPE, YaRN `mscale`
-/// attention scaling, leading dense layers, and sigmoid/softmax sparse SwiGLU
-/// MoE with a shared expert.
-pub fn deepseek2(insp: &GgufInspection) -> Result<ModelGraph> {
+/// MiniMax-M3 (428B-A23B, `general.architecture = "minimax-m3"`): derived
+/// verbatim from `llama.cpp b13122` (`src/models/minimax-m3.cpp`). GQA with
+/// per-head QK-norm + partial NeoX RoPE, MiniMax Sparse Attention (MSA)
+/// per-KV-head block-max indexer on sparse layers, leading dense SwiGLU-OAI
+/// (`alpha=1.702, limit=7.0`) layers, and sigmoid/softmax SwiGLU-OAI routed
+/// MoE + SwiGLU-OAI shared expert.
+pub fn minimax_m3(insp: &GgufInspection) -> Result<ModelGraph> {
     let refuse = |what: String| {
         BawleyError::new(ErrorCode::UnsupportedArchitecture, what).with_action(
-            "Confirm the artifact with 'bawley inspect'; DeepSeek2/MLA parameters are never guessed.",
+            "Confirm the artifact with 'bawley inspect'; MiniMax-M3 parameters are never guessed.",
         )
     };
     let req_u64 = |key: &str| -> Result<usize> {
         insp.get_u64(key)
             .filter(|&v| v > 0)
             .map(|v| v as usize)
-            .ok_or_else(|| refuse(format!("deepseek2 artifact is missing positive {key:?}")))
+            .ok_or_else(|| refuse(format!("minimax-m3 artifact is missing positive {key:?}")))
     };
 
-    let total_layers = req_u64("deepseek2.block_count")?;
-    let nextn = insp.get_u64("deepseek2.nextn_predict_layers").unwrap_or(0) as usize;
-    if nextn >= total_layers {
+    let n_layers = req_u64("minimax-m3.block_count")?;
+    let hidden = req_u64("minimax-m3.embedding_length")?;
+    let heads = req_u64("minimax-m3.attention.head_count")?;
+    let kv_heads = req_u64("minimax-m3.attention.head_count_kv")?;
+    if !heads.is_multiple_of(kv_heads) {
         return Err(refuse(format!(
-            "deepseek2.nextn_predict_layers ({nextn}) must be < block_count ({total_layers})"
+            "minimax-m3 attention.head_count ({heads}) must be divisible by head_count_kv ({kv_heads})"
         )));
     }
-    let n_layers = total_layers - nextn;
-    let hidden = req_u64("deepseek2.embedding_length")?;
-    let heads = req_u64("deepseek2.attention.head_count")?;
-    let kv_lora_rank = req_u64("deepseek2.attention.kv_lora_rank")?;
-    let q_lora_rank = insp.get_u64("deepseek2.attention.q_lora_rank").unwrap_or(0) as usize;
+    let key_len = insp
+        .get_u64("minimax-m3.attention.key_length")
+        .filter(|&v| v > 0)
+        .map(|v| v as usize)
+        .unwrap_or(hidden / heads);
     let rope_dims = insp
-        .get_u64("deepseek2.rope.dimension_count")
+        .get_u64("minimax-m3.rope.dimension_count")
         .filter(|&v| v > 0)
         .map(|v| v as usize)
-        .unwrap_or(64);
-    let head_k_mla = insp
-        .get_u64("deepseek2.attention.key_length_mla")
-        .or_else(|| insp.get_u64("deepseek2.attention.key_length"))
-        .filter(|&v| v > 0)
-        .map(|v| v as usize)
-        .unwrap_or(192);
-    let head_v_mla = insp
-        .get_u64("deepseek2.attention.value_length_mla")
-        .or_else(|| insp.get_u64("deepseek2.attention.value_length"))
-        .filter(|&v| v > 0)
-        .map(|v| v as usize)
-        .unwrap_or(128);
-    if head_k_mla <= rope_dims {
-        return Err(refuse(format!(
-            "deepseek2 attention.key_length_mla ({head_k_mla}) must exceed rope.dimension_count ({rope_dims})"
-        )));
-    }
-    let nope_dim = head_k_mla - rope_dims;
+        .unwrap_or(key_len);
+    let rope_base = insp
+        .get("minimax-m3.rope.freq_base")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .unwrap_or(5_000_000.0);
     let eps = insp
-        .get("deepseek2.attention.layer_norm_rms_epsilon")
+        .get("minimax-m3.attention.layer_norm_rms_epsilon")
         .and_then(|v| v.as_f64())
         .map(|v| v as f32)
         .unwrap_or(1e-6);
-    let rope_base = insp
-        .get("deepseek2.rope.freq_base")
-        .and_then(|v| v.as_f64())
-        .map(|v| v as f32)
-        .unwrap_or(10_000.0);
-
-    // YaRN mscale attention scaling (deepseek2.cpp lines 438-442).
-    let scale_factor = insp
-        .get("deepseek2.rope.scaling.factor")
-        .and_then(|v| v.as_f64())
-        .map(|v| v as f32)
-        .filter(|&v| v > 1.0)
-        .unwrap_or(1.0);
-    let yarn_log_mul = insp
-        .get("deepseek2.rope.scaling.yarn_log_multiplier")
-        .and_then(|v| v.as_f64())
-        .map(|v| v as f32)
-        .unwrap_or(0.0);
-    let mscale = if scale_factor > 1.0 && yarn_log_mul > 0.0 {
-        1.0 + yarn_log_mul * scale_factor.ln()
-    } else {
-        1.0
-    };
-    let kq_scale = (mscale * mscale) / (head_k_mla as f32).sqrt();
 
     let leading_dense = insp
-        .get_u64("deepseek2.leading_dense_block_count")
+        .get_u64("minimax-m3.leading_dense_block_count")
         .unwrap_or(0) as usize;
-    let expert_count = req_u64("deepseek2.expert_count")?;
-    let expert_used = req_u64("deepseek2.expert_used_count")?;
+    let expert_count = req_u64("minimax-m3.expert_count")?;
+    let expert_used = req_u64("minimax-m3.expert_used_count")?;
     let weights_scale = insp
-        .get("deepseek2.expert_weights_scale")
+        .get("minimax-m3.expert_weights_scale")
         .and_then(|v| v.as_f64())
         .map(|v| v as f32)
         .unwrap_or(1.0);
-    let norm_topk_prob = match insp.get("deepseek2.expert_weights_norm") {
+    let norm_topk_prob = match insp.get("minimax-m3.expert_weights_norm") {
         Some(bawley_manifest::gguf::GgufValue::Bool(b)) => *b,
         _ => true,
+    };
+    let gating = match insp.get_u64("minimax-m3.expert_gating_func").unwrap_or(2) {
+        1 => MoeGating::Softmax,
+        2 => MoeGating::Sigmoid,
+        3 => MoeGating::SoftmaxTopK,
+        other => {
+            return Err(refuse(format!(
+                "minimax-m3 unsupported expert_gating_func={other}"
+            )));
+        }
+    };
+
+    // MSA sparse attention parameters (minimax-m3.cpp lines 21-39).
+    let idx_heads = req_u64("minimax-m3.attention.indexer.head_count")?;
+    if idx_heads != kv_heads {
+        return Err(refuse(format!(
+            "minimax-m3 MSA requires indexer.head_count ({idx_heads}) == head_count_kv ({kv_heads})"
+        )));
+    }
+    let idx_head_dim = req_u64("minimax-m3.attention.indexer.key_length")?;
+    if idx_head_dim < rope_dims {
+        return Err(refuse(format!(
+            "minimax-m3 indexer.key_length ({idx_head_dim}) must be >= rope.dimension_count ({rope_dims})"
+        )));
+    }
+    let idx_top_k = req_u64("minimax-m3.attention.indexer.top_k")?;
+    let idx_block_size = req_u64("minimax-m3.attention.indexer.block_size")?;
+    let idx_local_blocks = insp
+        .get_u64("minimax-m3.attention.indexer.local_blocks")
+        .unwrap_or(0) as usize;
+
+    let mut is_msa = vec![false; n_layers];
+    for (l, flag) in is_msa.iter_mut().enumerate() {
+        *flag = l >= leading_dense;
+    }
+    if let Some(val) = insp.get("minimax-m3.attention.indexer.types") {
+        match val {
+            bawley_manifest::gguf::GgufValue::Array(arr) => {
+                for (l, item) in arr.iter().take(n_layers).enumerate() {
+                    if let Some(v) = item.as_u64() {
+                        is_msa[l] = v != 0;
+                    }
+                }
+            }
+            v => {
+                if let Some(flag) = v.as_u64() {
+                    is_msa.fill(flag != 0);
+                }
+            }
+        }
+    }
+
+    let get_u64_at = |key: &str, l: usize| -> Option<usize> {
+        match insp.get(key) {
+            Some(bawley_manifest::gguf::GgufValue::Array(arr)) => {
+                arr.get(l).and_then(|v| v.as_u64()).map(|v| v as usize)
+            }
+            Some(v) => v.as_u64().map(|v| v as usize),
+            None => None,
+        }
     };
 
     let find = |name: &str| -> Option<Tensor> {
@@ -3477,7 +3516,7 @@ pub fn deepseek2(insp: &GgufInspection) -> Result<ModelGraph> {
             .map(|index| Tensor { index })
     };
     let index = |name: &str| -> Result<Tensor> {
-        find(name).ok_or_else(|| refuse(format!("deepseek2 artifact is missing tensor {name:?}")))
+        find(name).ok_or_else(|| refuse(format!("minimax-m3 artifact is missing tensor {name:?}")))
     };
 
     let embedding = index("token_embd.weight")?;
@@ -3490,32 +3529,380 @@ pub fn deepseek2(insp: &GgufInspection) -> Result<ModelGraph> {
         .unwrap_or(0) as usize;
     if vocab == 0 {
         return Err(refuse(
-            "deepseek2 token_embd.weight is missing vocab dim".into(),
+            "minimax-m3 token_embd.weight is missing vocab dim".into(),
         ));
     }
 
-    let gating = match insp.get_u64("deepseek2.expert_gating_func").unwrap_or(0) {
+    const OAI_ALPHA: f32 = 1.702;
+    const OAI_LIMIT: f32 = 7.0;
+
+    let mut layers = Vec::with_capacity(n_layers);
+    for (l, &layer_is_msa) in is_msa.iter().enumerate() {
+        let pw = |s: &str| format!("blk.{l}.{s}.weight");
+        let msa = if layer_is_msa {
+            Some(super::graph::MsaIndexerSpec {
+                q_proj: index(&format!("blk.{l}.indexer.q_proj.weight"))?,
+                k_proj: index(&format!("blk.{l}.indexer.k_proj.weight"))?,
+                q_norm: index(&format!("blk.{l}.indexer.q_norm.weight"))?,
+                k_norm: index(&format!("blk.{l}.indexer.k_norm.weight"))?,
+                n_head: idx_heads,
+                head_dim: idx_head_dim,
+                top_k: idx_top_k,
+                block_size: idx_block_size,
+                local_blocks: idx_local_blocks,
+            })
+        } else {
+            None
+        };
+
+        let ffn = if l < leading_dense {
+            let gate = index(&pw("ffn_gate"))?;
+            let up = index(&pw("ffn_up"))?;
+            let down = index(&pw("ffn_down"))?;
+            let width = get_u64_at("minimax-m3.feed_forward_length", l)
+                .filter(|&v| v > 0)
+                .unwrap_or_else(|| insp.tensors[gate.index].dims[1] as usize);
+            FfnSpec::SwiGluOai {
+                gate,
+                up,
+                down,
+                width,
+                alpha: OAI_ALPHA,
+                limit: OAI_LIMIT,
+            }
+        } else {
+            let gate_up = if let Some(merged) = find(&pw("ffn_gate_up_exps")) {
+                MoeGateUpSpec::Merged(merged)
+            } else {
+                MoeGateUpSpec::Split {
+                    gate: index(&pw("ffn_gate_exps"))?,
+                    up: index(&pw("ffn_up_exps"))?,
+                }
+            };
+            let down_exps = index(&pw("ffn_down_exps"))?;
+            let exp_width = get_u64_at("minimax-m3.expert_feed_forward_length", l)
+                .filter(|&v| v > 0)
+                .unwrap_or_else(|| insp.tensors[down_exps.index].dims[0] as usize);
+            let shared = if let (Some(sg), Some(su), Some(sd)) = (
+                find(&pw("ffn_gate_shexp")),
+                find(&pw("ffn_up_shexp")),
+                find(&pw("ffn_down_shexp")),
+            ) {
+                let sw = insp.tensors[sg.index].dims[1] as usize;
+                Some(SharedExpertSpec {
+                    gate: sg,
+                    up: su,
+                    down: sd,
+                    width: sw,
+                    gate_inp: None,
+                    activation: GluActivation::SwiGluOai {
+                        alpha: OAI_ALPHA,
+                        limit: OAI_LIMIT,
+                    },
+                    out_norm: None,
+                })
+            } else {
+                None
+            };
+            FfnSpec::Moe {
+                router: index(&pw("ffn_gate_inp"))?,
+                router_bias: None,
+                router_scale: None,
+                gate_up,
+                down_exps,
+                gate_exps_bias: None,
+                up_exps_bias: None,
+                down_exps_bias: None,
+                down_exps_scale: None,
+                moe_pre_norm: None,
+                moe_out_norm: None,
+                expert_count,
+                expert_used,
+                width: exp_width,
+                gating,
+                activation: MoeActivation::SwiGluOai {
+                    alpha: OAI_ALPHA,
+                    limit: OAI_LIMIT,
+                },
+                exp_probs_bias: find(&format!("blk.{l}.exp_probs_b.bias")),
+                norm_topk_prob,
+                weights_scale,
+                shared,
+            }
+        };
+
+        layers.push(LayerSpec {
+            pre_norm: Some(index(&pw("attn_norm"))?),
+            hc_attn: None,
+            mixer: MixerSpec::Attention(AttentionSpec {
+                q: index(&pw("attn_q"))?,
+                k: index(&pw("attn_k"))?,
+                v: index(&pw("attn_v"))?,
+                o: index(&pw("attn_output"))?,
+                q_bias: None,
+                k_bias: None,
+                v_bias: None,
+                o_bias: None,
+                q_norm: Some(index(&pw("attn_q_norm"))?),
+                k_norm: Some(index(&pw("attn_k_norm"))?),
+                v_norm_unweighted: false,
+                attn_sinks: None,
+                attn_scale: None,
+                kv_source_layer: None,
+                heads,
+                kv_heads,
+                head_dim: key_len,
+                rope_dims,
+                rope_base,
+                rope_interleaved: false,
+                rope_freqs: find("rope_freqs.weight"),
+                output_gate: false,
+                window: None,
+                qsa: None,
+                msa,
+            }),
+            mixer_out_norm: None,
+            post_norm: Some(index(&pw("ffn_norm"))?),
+            hc_ffn: None,
+            ffn,
+            ffn_out_norm: None,
+            gemma4_ple_layer: None,
+            out_scale: None,
+        });
+    }
+
+    Ok(ModelGraph {
+        architecture: "minimax-m3".to_string(),
+        hidden,
+        vocab,
+        eps,
+        embedding,
+        embedding_scale: None,
+        hc_count: 1,
+        layers,
+        final_norm: Some(final_norm),
+        hc_head: None,
+        ple: None,
+        head,
+        gemma4_ple: None,
+        final_logit_softcap: None,
+        mtp: None,
+        eos_token_id: insp
+            .get_u64("tokenizer.ggml.eos_token_id")
+            .map(|v| v as u32),
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MlaDsaMode {
+    None,
+    /// `deepseek32`: full DSA indexer on every layer, NeoX indexer RoPE, `f_norm_eps = 1e-6`.
+    DeepSeek32,
+    /// `glm-dsa`: full or shared DSA indexer layers (`attention.indexer.types` or GLM-5/5.2 defaults),
+    /// NORM interleaved indexer RoPE.
+    GlmDsa,
+}
+
+fn build_mla_graph(insp: &GgufInspection, arch: &str, dsa_mode: MlaDsaMode) -> Result<ModelGraph> {
+    let refuse = |what: String| {
+        BawleyError::new(ErrorCode::UnsupportedArchitecture, what).with_action(format!(
+            "Confirm the artifact with 'bawley inspect'; {arch} parameters are never guessed."
+        ))
+    };
+    let k = |suffix: &str| format!("{arch}.{suffix}");
+    let req_u64 = |suffix: &str| -> Result<usize> {
+        let key = k(suffix);
+        insp.get_u64(&key)
+            .filter(|&v| v > 0)
+            .map(|v| v as usize)
+            .ok_or_else(|| refuse(format!("{arch} artifact is missing positive {key:?}")))
+    };
+
+    let total_layers = req_u64("block_count")?;
+    let nextn = insp.get_u64(&k("nextn_predict_layers")).unwrap_or(0) as usize;
+    if nextn >= total_layers {
+        return Err(refuse(format!(
+            "{arch}.nextn_predict_layers ({nextn}) must be < block_count ({total_layers})"
+        )));
+    }
+    let n_layers = total_layers - nextn;
+    let hidden = req_u64("embedding_length")?;
+    let heads = req_u64("attention.head_count")?;
+    let kv_lora_rank = req_u64("attention.kv_lora_rank")?;
+    let q_lora_rank = insp.get_u64(&k("attention.q_lora_rank")).unwrap_or(0) as usize;
+    let rope_dims = insp
+        .get_u64(&k("rope.dimension_count"))
+        .filter(|&v| v > 0)
+        .map(|v| v as usize)
+        .unwrap_or(64);
+    let head_k_mla = insp
+        .get_u64(&k("attention.key_length_mla"))
+        .or_else(|| insp.get_u64(&k("attention.key_length")))
+        .filter(|&v| v > 0)
+        .map(|v| v as usize)
+        .unwrap_or(192);
+    let head_v_mla = insp
+        .get_u64(&k("attention.value_length_mla"))
+        .or_else(|| insp.get_u64(&k("attention.value_length")))
+        .filter(|&v| v > 0)
+        .map(|v| v as usize)
+        .unwrap_or(128);
+    if head_k_mla <= rope_dims {
+        return Err(refuse(format!(
+            "{arch} attention.key_length_mla ({head_k_mla}) must exceed rope.dimension_count ({rope_dims})"
+        )));
+    }
+    let nope_dim = head_k_mla - rope_dims;
+    let eps = insp
+        .get(&k("attention.layer_norm_rms_epsilon"))
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .unwrap_or(1e-6);
+    let norm_eps = insp
+        .get(&k("attention.layer_norm_epsilon"))
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .unwrap_or(1e-6);
+    let rope_base = insp
+        .get(&k("rope.freq_base"))
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .unwrap_or(10_000.0);
+
+    // YaRN mscale attention scaling (deepseek2.cpp / deepseek32.cpp / glm-dsa.cpp).
+    let scale_factor = insp
+        .get(&k("rope.scaling.factor"))
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .filter(|&v| v > 1.0)
+        .unwrap_or(1.0);
+    let yarn_log_mul = if dsa_mode == MlaDsaMode::GlmDsa {
+        // glm-dsa.cpp does not load rope_yarn_log_mul (stays 0.0).
+        0.0
+    } else {
+        insp.get(&k("rope.scaling.yarn_log_multiplier"))
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32)
+            .unwrap_or(0.0)
+    };
+    let mscale = if scale_factor > 1.0 && yarn_log_mul > 0.0 {
+        1.0 + yarn_log_mul * scale_factor.ln()
+    } else {
+        1.0
+    };
+    let kq_scale = (mscale * mscale) / (head_k_mla as f32).sqrt();
+
+    let leading_dense = insp.get_u64(&k("leading_dense_block_count")).unwrap_or(0) as usize;
+    let expert_count = req_u64("expert_count")?;
+    let expert_used = req_u64("expert_used_count")?;
+    let weights_scale = insp
+        .get(&k("expert_weights_scale"))
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .unwrap_or(1.0);
+    let norm_topk_prob = match insp.get(&k("expert_weights_norm")) {
+        Some(bawley_manifest::gguf::GgufValue::Bool(b)) => *b,
+        _ => true,
+    };
+
+    // DSA indexer hyperparameters (`deepseek32` and `glm-dsa`).
+    let dsa_params = match dsa_mode {
+        MlaDsaMode::None => None,
+        MlaDsaMode::DeepSeek32 | MlaDsaMode::GlmDsa => {
+            let idx_heads = req_u64("attention.indexer.head_count")?;
+            let idx_head_dim = req_u64("attention.indexer.key_length")?;
+            let idx_top_k = req_u64("attention.indexer.top_k")?;
+            if idx_head_dim < rope_dims {
+                return Err(refuse(format!(
+                    "{arch} attention.indexer.key_length ({idx_head_dim}) must be >= rope.dimension_count ({rope_dims})"
+                )));
+            }
+            let mut is_full = vec![true; n_layers];
+            if dsa_mode == MlaDsaMode::GlmDsa {
+                // glm-dsa.cpp lines 59-66: < 1M ctx defaults to all full indexers (GLM-5 / 5.1);
+                // >= 1M ctx defaults to GLM-5.2 pattern [1, 1, 1, 0, 0, 0, 1, 0, 0, 0, ...].
+                let ctx_train = insp.get_u64(&k("context_length")).unwrap_or(0);
+                if ctx_train >= 1_048_576 {
+                    for (l, full) in is_full.iter_mut().enumerate() {
+                        *full = l < 2 || (l - 2).is_multiple_of(4);
+                    }
+                }
+                if let Some(val) = insp.get(&k("attention.indexer.types")) {
+                    match val {
+                        bawley_manifest::gguf::GgufValue::Array(arr) => {
+                            for (l, item) in arr.iter().take(n_layers).enumerate() {
+                                if let Some(v) = item.as_u64() {
+                                    is_full[l] = v != 0;
+                                }
+                            }
+                        }
+                        v => {
+                            if let Some(flag) = v.as_u64() {
+                                is_full.fill(flag != 0);
+                            }
+                        }
+                    }
+                }
+                if !is_full.first().copied().unwrap_or(false) {
+                    return Err(refuse(
+                        "glm-dsa layer 0 must be a full indexer layer (shared indexer requires a preceding full layer)".into(),
+                    ));
+                }
+            }
+            Some((idx_heads, idx_head_dim, idx_top_k, is_full))
+        }
+    };
+
+    let find = |name: &str| -> Option<Tensor> {
+        insp.tensors
+            .iter()
+            .position(|t| t.name == name)
+            .map(|index| Tensor { index })
+    };
+    let index = |name: &str| -> Result<Tensor> {
+        find(name).ok_or_else(|| refuse(format!("{arch} artifact is missing tensor {name:?}")))
+    };
+
+    let embedding = index("token_embd.weight")?;
+    let head = find("output.weight").unwrap_or(embedding);
+    let final_norm = index("output_norm.weight")?;
+    let vocab = insp.tensors[embedding.index]
+        .dims
+        .get(1)
+        .copied()
+        .unwrap_or(0) as usize;
+    if vocab == 0 {
+        return Err(refuse(format!(
+            "{arch} token_embd.weight is missing vocab dim"
+        )));
+    }
+
+    let gating = match insp.get_u64(&k("expert_gating_func")).unwrap_or(0) {
         1 => MoeGating::Softmax,
         2 => MoeGating::Sigmoid,
         3 => MoeGating::SoftmaxTopK,
-        0 => {
+        0 => match dsa_mode {
+            // glm-dsa.cpp lines 55-57: defaults to SIGMOID.
+            MlaDsaMode::GlmDsa | MlaDsaMode::DeepSeek32 => MoeGating::Sigmoid,
             // deepseek2.cpp lines 34-43: GLM-4.7-Flash (47/48 layers, 154880 vocab)
             // defaults to SIGMOID; legacy DeepSeek-V2 defaults to SOFTMAX.
-            if (n_layers == 47 || n_layers == 48) && vocab == 154_880 {
-                MoeGating::Sigmoid
-            } else {
-                MoeGating::Softmax
+            MlaDsaMode::None => {
+                if (n_layers == 47 || n_layers == 48) && vocab == 154_880 {
+                    MoeGating::Sigmoid
+                } else {
+                    MoeGating::Softmax
+                }
             }
-        }
+        },
         other => {
             return Err(refuse(format!(
-                "deepseek2 unsupported expert_gating_func={other}"
+                "{arch} unsupported expert_gating_func={other}"
             )));
         }
     };
 
-    let get_u64_at = |key: &str, l: usize| -> Option<usize> {
-        match insp.get(key) {
+    let get_u64_at = |suffix: &str, l: usize| -> Option<usize> {
+        match insp.get(&k(suffix)) {
             Some(bawley_manifest::gguf::GgufValue::Array(arr)) => {
                 arr.get(l).and_then(|v| v.as_u64()).map(|v| v as usize)
             }
@@ -3540,16 +3927,42 @@ pub fn deepseek2(insp: &GgufInspection) -> Result<ModelGraph> {
                 q_lora_rank: rank,
             }
         } else {
+            if dsa_mode != MlaDsaMode::None {
+                return Err(refuse(format!(
+                    "{arch} layer {l} requires LoRA query projection (attn_q_a) for DSA indexer"
+                )));
+            }
             super::graph::MlaQProjSpec::Direct(index(&pw("attn_q"))?)
         };
         let k_b = index(&pw("attn_k_b"))?;
         let v_b = index(&pw("attn_v_b"))?;
 
+        let dsa = if let Some((idx_heads, idx_head_dim, idx_top_k, ref is_full)) = dsa_params {
+            if is_full[l] {
+                Some(super::graph::DsaIndexerSpec::Full {
+                    q_b: index(&format!("blk.{l}.indexer.attn_q_b.weight"))?,
+                    k: index(&format!("blk.{l}.indexer.attn_k.weight"))?,
+                    k_norm_weight: index(&format!("blk.{l}.indexer.k_norm.weight"))?,
+                    k_norm_bias: index(&format!("blk.{l}.indexer.k_norm.bias"))?,
+                    proj: index(&format!("blk.{l}.indexer.proj.weight"))?,
+                    n_head: idx_heads,
+                    head_dim: idx_head_dim,
+                    top_k: idx_top_k,
+                    rope_interleaved: dsa_mode == MlaDsaMode::GlmDsa,
+                    norm_eps,
+                })
+            } else {
+                Some(super::graph::DsaIndexerSpec::Shared { top_k: idx_top_k })
+            }
+        } else {
+            None
+        };
+
         let ffn = if l < leading_dense {
             let gate = index(&pw("ffn_gate"))?;
             let up = index(&pw("ffn_up"))?;
             let down = index(&pw("ffn_down"))?;
-            let width = get_u64_at("deepseek2.feed_forward_length", l)
+            let width = get_u64_at("feed_forward_length", l)
                 .filter(|&v| v > 0)
                 .unwrap_or_else(|| insp.tensors[gate.index].dims[1] as usize);
             FfnSpec::SwiGlu {
@@ -3568,7 +3981,7 @@ pub fn deepseek2(insp: &GgufInspection) -> Result<ModelGraph> {
                 }
             };
             let down_exps = index(&pw("ffn_down_exps"))?;
-            let exp_width = get_u64_at("deepseek2.expert_feed_forward_length", l)
+            let exp_width = get_u64_at("expert_feed_forward_length", l)
                 .filter(|&v| v > 0)
                 .unwrap_or_else(|| insp.tensors[down_exps.index].dims[0] as usize);
             let shared = if let (Some(sg), Some(su), Some(sd)) = (
@@ -3632,6 +4045,7 @@ pub fn deepseek2(insp: &GgufInspection) -> Result<ModelGraph> {
                 rope_interleaved: true,
                 rope_freqs: find("rope_freqs.weight"),
                 kq_scale,
+                dsa,
             }),
             mixer_out_norm: None,
             post_norm: Some(index(&pw("ffn_norm"))?),
@@ -3644,7 +4058,7 @@ pub fn deepseek2(insp: &GgufInspection) -> Result<ModelGraph> {
     }
 
     Ok(ModelGraph {
-        architecture: "deepseek2".to_string(),
+        architecture: arch.to_string(),
         hidden,
         vocab,
         eps,
@@ -3663,4 +4077,31 @@ pub fn deepseek2(insp: &GgufInspection) -> Result<ModelGraph> {
             .get_u64("tokenizer.ggml.eos_token_id")
             .map(|v| v as u32),
     })
+}
+
+/// DeepSeek-V2 / V3 / R1, GLM-4.7-Flash (30B-A3B), and Kimi-K2
+/// (`general.architecture = "deepseek2"`): derived verbatim from
+/// `llama.cpp b13122` (`deepseek2.cpp`). Uses absorbed Multi-head Latent
+/// Attention (`blk.{l}.attn_k_b` + `attn_v_b` with a single compressed KV
+/// cache plane `[kv_lora_rank + rope_dims]`), interleaved RoPE, YaRN `mscale`
+/// attention scaling, leading dense layers, and sigmoid/softmax sparse SwiGLU
+/// MoE with a shared expert.
+pub fn deepseek2(insp: &GgufInspection) -> Result<ModelGraph> {
+    build_mla_graph(insp, "deepseek2", MlaDsaMode::None)
+}
+
+/// DeepSeek-V3.2 (685B-A37B, `general.architecture = "deepseek32"`): derived
+/// verbatim from `llama.cpp b13122` (`deepseek32.cpp`). Absorbed MLA with
+/// per-layer DSA Lightning Indexer (NeoX indexer RoPE, LayerNorm indexer K),
+/// YaRN `mscale`, leading dense layers, and sigmoid sparse SwiGLU MoE + shared expert.
+pub fn deepseek32(insp: &GgufInspection) -> Result<ModelGraph> {
+    build_mla_graph(insp, "deepseek32", MlaDsaMode::DeepSeek32)
+}
+
+/// GLM-5 / GLM-5.1 / GLM-5.2 (744B-A40B, `general.architecture = "glm-dsa"`):
+/// derived verbatim from `llama.cpp b13122` (`glm-dsa.cpp`). Absorbed MLA with
+/// full and shared DSA Lightning Indexer layers (NORM interleaved indexer RoPE,
+/// LayerNorm indexer K), leading dense layers, and sigmoid sparse SwiGLU MoE + shared expert.
+pub fn glm_dsa(insp: &GgufInspection) -> Result<ModelGraph> {
+    build_mla_graph(insp, "glm-dsa", MlaDsaMode::GlmDsa)
 }

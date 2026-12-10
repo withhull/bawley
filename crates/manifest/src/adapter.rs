@@ -620,7 +620,7 @@ pub struct AdapterRegistry {
 impl AdapterRegistry {
     /// Adapters embedded from the repository `adapters/` directory.
     pub fn builtin() -> Result<Self> {
-        let sources: [&str; 17] = [
+        let sources: [&str; 20] = [
             include_str!("../../../adapters/qwen2.json"),
             include_str!("../../../adapters/qwen2moe.json"),
             include_str!("../../../adapters/qwen3.json"),
@@ -630,10 +630,13 @@ impl AdapterRegistry {
             include_str!("../../../adapters/qwen4exp.json"),
             include_str!("../../../adapters/deepseek.json"),
             include_str!("../../../adapters/deepseek2.json"),
+            include_str!("../../../adapters/deepseek32.json"),
             include_str!("../../../adapters/glm4.json"),
             include_str!("../../../adapters/glm4moe.json"),
+            include_str!("../../../adapters/glm-dsa.json"),
             include_str!("../../../adapters/gpt-oss.json"),
             include_str!("../../../adapters/minimax-m2.json"),
+            include_str!("../../../adapters/minimax-m3.json"),
             include_str!("../../../adapters/bonsai2-hybrid.json"),
             include_str!("../../../adapters/gemma3.json"),
             include_str!("../../../adapters/gemma4.json"),
@@ -740,7 +743,7 @@ mod tests {
     #[test]
     fn builtin_adapters_load_and_validate() {
         let r = registry();
-        assert_eq!(r.all().len(), 17);
+        assert_eq!(r.all().len(), 20);
         for a in r.all() {
             assert_eq!(a.schema_version, ADAPTER_SCHEMA_VERSION);
             assert!(!a.required_kernels.is_empty(), "{} has no kernels", a.id);

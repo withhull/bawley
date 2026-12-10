@@ -260,10 +260,13 @@ impl InferenceBackend for BawleyCore {
                 "qwen4exp".to_string(),
                 "deepseek".to_string(),
                 "deepseek2".to_string(),
+                "deepseek32".to_string(),
                 "glm4".to_string(),
                 "glm4moe".to_string(),
+                "glm-dsa".to_string(),
                 "gpt-oss".to_string(),
                 "minimax-m2".to_string(),
+                "minimax-m3".to_string(),
                 "gemma3".to_string(),
                 "gemma4".to_string(),
                 "llama".to_string(),
@@ -620,11 +623,14 @@ impl InferenceBackend for BawleyCore {
                 "qwen2moe"
                     | "deepseek"
                     | "deepseek2"
+                    | "deepseek32"
                     | "glm4"
                     | "glm4moe"
+                    | "glm-dsa"
                     | "gpt-oss"
                     | "gemma4"
                     | "minimax-m2"
+                    | "minimax-m3"
             )
         ) {
             return self.load_unified_metal_arch_engine(
@@ -2571,11 +2577,14 @@ impl BawleyCore {
             "qwen2moe" => crate::engine::adapters::qwen2moe(insp)?,
             "deepseek" => crate::engine::adapters::deepseek(insp)?,
             "deepseek2" => crate::engine::adapters::deepseek2(insp)?,
+            "deepseek32" => crate::engine::adapters::deepseek32(insp)?,
             "glm4" => crate::engine::adapters::glm4(insp)?,
             "glm4moe" => crate::engine::adapters::glm4moe(insp)?,
+            "glm-dsa" => crate::engine::adapters::glm_dsa(insp)?,
             "gpt-oss" => crate::engine::adapters::gpt_oss(insp)?,
             "gemma4" => crate::engine::adapters::gemma4(insp)?,
             "minimax-m2" => crate::engine::adapters::minimax_m2(insp)?,
+            "minimax-m3" => crate::engine::adapters::minimax_m3(insp)?,
             other => {
                 return Err(BawleyError::new(
                     ErrorCode::UnsupportedArchitecture,

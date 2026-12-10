@@ -1,0 +1,54 @@
+{
+  "schema_version": 2,
+  "id": "deepseek32",
+  "display_name": "DeepSeek-V3.2 DSA-MLA MoE (GGUF)",
+  "family": "deepseek32",
+  "architecture": "deepseek32",
+  "traits": {
+    "dense": false,
+    "moe": true,
+    "hybrid_linear_attention": false,
+    "ternary_quantized": false
+  },
+  "status": "implemented",
+  "certification": {
+    "state": "unmeasured",
+    "notes": [
+      "DeepSeek-V3.2 (685B-A37B): Absorbed MLA with per-layer DeepSeek Sparse Attention (DSA) Lightning Indexer (NeoX indexer RoPE, LayerNorm indexer K), YaRN mscale scaling, leading dense layers, and sigmoid sparse SwiGLU MoE + shared expert."
+    ]
+  },
+  "required_kernels": ["K01", "K02", "K03", "K08"],
+  "required_transforms": [],
+  "metadata_requirements": [
+    { "key": "general.architecture", "kind": "string", "required": true },
+    { "key": "deepseek32.block_count", "kind": "u32", "required": true },
+    { "key": "deepseek32.context_length", "kind": "u32", "required": true },
+    { "key": "deepseek32.embedding_length", "kind": "u32", "required": true },
+    { "key": "deepseek32.attention.head_count", "kind": "u32", "required": true },
+    { "key": "deepseek32.attention.kv_lora_rank", "kind": "u32", "required": true },
+    { "key": "deepseek32.attention.indexer.head_count", "kind": "u32", "required": true },
+    { "key": "deepseek32.attention.indexer.key_length", "kind": "u32", "required": true },
+    { "key": "deepseek32.attention.indexer.top_k", "kind": "u32", "required": true },
+    { "key": "deepseek32.expert_count", "kind": "u32", "required": true },
+    { "key": "deepseek32.expert_used_count", "kind": "u32", "required": true },
+    { "key": "tokenizer.ggml.tokens", "kind": "array", "required": true }
+  ],
+  "kv": {
+    "layers_key": "deepseek32.block_count",
+    "head_count_key": "deepseek32.attention.head_count",
+    "kv_head_count_key": "deepseek32.attention.head_count_kv",
+    "embedding_key": "deepseek32.embedding_length",
+    "key_length_key": "deepseek32.attention.key_length_mla",
+    "value_length_key": "deepseek32.attention.value_length_mla",
+    "excluded_tail_key": "deepseek32.nextn_predict_layers",
+    "mla_kv_lora_rank_key": "deepseek32.attention.kv_lora_rank",
+    "mla_rope_dim_key": "deepseek32.rope.dimension_count"
+  },
+  "expert_meta": {
+    "count_key": "deepseek32.expert_count",
+    "used_key": "deepseek32.expert_used_count"
+  },
+  "notes": [
+    "Absorbed MLA with per-layer DSA Lightning Indexer and StreamedMoe support."
+  ]
+}

@@ -258,7 +258,9 @@ impl PoolSizes {
                 }
             }
             match &layer.ffn {
-                FfnSpec::SwiGlu { gate, up, down, .. } | FfnSpec::GeGlu { gate, up, down, .. } => {
+                FfnSpec::SwiGlu { gate, up, down, .. }
+                | FfnSpec::GeGlu { gate, up, down, .. }
+                | FfnSpec::SwiGluOai { gate, up, down, .. } => {
                     s.ffn_gate = s.ffn_gate.max(sz(*gate)?);
                     s.ffn_up = s.ffn_up.max(sz(*up)?);
                     s.ffn_down = s.ffn_down.max(sz(*down)?);
@@ -1115,6 +1117,9 @@ impl SwiGluBlock {
         match self.act {
             GluActivation::Silu => ctx.silu_mul(g, u, g, n),
             GluActivation::GeluTanh => ctx.gelu_tanh_mul(g, u, g, n),
+            GluActivation::SwiGluOai { alpha, limit } => {
+                ctx.swiglu_oai_mul(g, u, g, n, alpha, limit)
+            }
         }
     }
 
@@ -1591,6 +1596,9 @@ impl SharedExpertBlock {
             GluActivation::Silu => ctx.silu_mul(&self.g, &self.u, &self.g, self.width as u32)?,
             GluActivation::GeluTanh => {
                 ctx.gelu_tanh_mul(&self.g, &self.u, &self.g, self.width as u32)?;
+            }
+            GluActivation::SwiGluOai { alpha, limit } => {
+                ctx.swiglu_oai_mul(&self.g, &self.u, &self.g, self.width as u32, alpha, limit)?;
             }
         }
         ctx.gemv_off(
@@ -2725,7 +2733,10 @@ impl Ffn {
         p: &mut Plan,
     ) -> Result<()> {
         match spec {
-            FfnSpec::SwiGlu { .. } | FfnSpec::SwiGluMerged { .. } | FfnSpec::GeGlu { .. } => {
+            FfnSpec::SwiGlu { .. }
+            | FfnSpec::SwiGluMerged { .. }
+            | FfnSpec::GeGlu { .. }
+            | FfnSpec::SwiGluOai { .. } => {
                 SwiGluBlock::plan(spec, out_norm, hidden, src, resident, p)
             }
             FfnSpec::Moe { .. } => {
@@ -2747,11 +2758,12 @@ impl Ffn {
         pool: Option<(&LayerMatrixPool, &mut Vec<StreamedUpload>)>,
     ) -> Result<Self> {
         match spec {
-            FfnSpec::SwiGlu { .. } | FfnSpec::SwiGluMerged { .. } | FfnSpec::GeGlu { .. } => {
-                Ok(Self::SwiGlu(SwiGluBlock::load(
-                    gpu, src, spec, out_norm, hidden, eps, pool,
-                )?))
-            }
+            FfnSpec::SwiGlu { .. }
+            | FfnSpec::SwiGluMerged { .. }
+            | FfnSpec::GeGlu { .. }
+            | FfnSpec::SwiGluOai { .. } => Ok(Self::SwiGlu(SwiGluBlock::load(
+                gpu, src, spec, out_norm, hidden, eps, pool,
+            )?)),
             FfnSpec::Moe { .. } => Ok(Self::Moe(Box::new(MoeFfnBlock::load(
                 gpu,
                 src,
@@ -3647,6 +3659,222 @@ impl QsaBlock {
     }
 }
 
+/// Host-side state for MiniMax Sparse Attention (MSA) per-KV-head block-max
+/// indexer (`minimax-m3.cpp`): per-head RMSNorm + partial NeoX RoPE, F32
+/// indexer key cache per slot, block-max scoring with `+1e30` local-force bias
+/// on the last `local_blocks` blocks, and independent top-K block selection per
+/// GQA KV head.
+struct MsaIndexerState {
+    n_head: usize,
+    head_dim: usize,
+    top_k: usize,
+    block_size: usize,
+    local_blocks: usize,
+    rope_dims: usize,
+    eps: f32,
+    q_norm: Vec<f32>,
+    k_norm: Vec<f32>,
+    inv_freq: Vec<f32>,
+    k_caches: Vec<Vec<f32>>,
+}
+
+impl MsaIndexerState {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        capacity: usize,
+        slots: usize,
+        n_head: usize,
+        head_dim: usize,
+        top_k: usize,
+        block_size: usize,
+        local_blocks: usize,
+        rope_dims: usize,
+        rope_base: f32,
+        eps: f32,
+        q_norm: Vec<f32>,
+        k_norm: Vec<f32>,
+    ) -> Self {
+        let inv_freq = crate::qwen35_ops::rope_inv_freq_partial(rope_dims, rope_base);
+        Self {
+            n_head,
+            head_dim,
+            top_k,
+            block_size,
+            local_blocks,
+            rope_dims,
+            eps,
+            q_norm,
+            k_norm,
+            inv_freq,
+            k_caches: vec![vec![0.0f32; capacity * head_dim]; slots],
+        }
+    }
+
+    fn reset(&mut self) {
+        for c in &mut self.k_caches {
+            c.fill(0.0);
+        }
+    }
+
+    fn rmsnorm_head(&self, x: &[f32], w: &[f32]) -> Vec<f32> {
+        let ms = x.iter().map(|v| v * v).sum::<f32>() / (x.len() as f32);
+        let inv = 1.0f32 / (ms + self.eps).sqrt();
+        x.iter().zip(w).map(|(&xi, &wi)| xi * inv * wi).collect()
+    }
+
+    fn apply_rope_neox(&self, v: &mut [f32], pos: usize) {
+        let half = self.rope_dims / 2;
+        for i in 0..half {
+            let (s, c) = ((pos as f32) * self.inv_freq[i]).sin_cos();
+            let a = v[i];
+            let b = v[i + half];
+            v[i] = a * c - b * s;
+            v[i + half] = a * s + b * c;
+        }
+    }
+
+    /// Update MSA indexer K cache for `(slot, pos)` and return `Some(per_kv_head_positions)`
+    /// when `nblk > top_k` (sparse regime), or `None` when all causal blocks fit in `top_k`.
+    fn step_slot(
+        &mut self,
+        slot: usize,
+        pos: usize,
+        k_raw: &[f32],
+        q_raw: &[f32],
+    ) -> Option<Vec<Vec<usize>>> {
+        let d = self.head_dim;
+        let nh = self.n_head;
+        let blk = self.block_size;
+
+        let mut k = self.rmsnorm_head(k_raw, &self.k_norm);
+        self.apply_rope_neox(&mut k, pos);
+        self.k_caches[slot][pos * d..(pos + 1) * d].copy_from_slice(&k);
+
+        let cur_blk = pos / blk;
+        let nblk = cur_blk + 1;
+        if nblk <= self.top_k {
+            return None;
+        }
+
+        let k_cache = &self.k_caches[slot];
+        let mut per_head = Vec::with_capacity(nh);
+        for h in 0..nh {
+            let mut qh = self.rmsnorm_head(&q_raw[h * d..(h + 1) * d], &self.q_norm);
+            self.apply_rope_neox(&mut qh, pos);
+
+            let mut blk_scores: Vec<(usize, f32)> = Vec::with_capacity(nblk);
+            for b in 0..nblk {
+                let p0 = b * blk;
+                let p1 = ((b + 1) * blk).min(pos + 1);
+                let mut mx = f32::NEG_INFINITY;
+                for p in p0..p1 {
+                    let kp = &k_cache[p * d..(p + 1) * d];
+                    let mut dot = 0.0f32;
+                    for i in 0..d {
+                        dot += qh[i] * kp[i];
+                    }
+                    if dot > mx {
+                        mx = dot;
+                    }
+                }
+                // Local-force bias over the last `local_blocks` blocks (minimax-m3.cpp lines 120-124).
+                if cur_blk >= b && (cur_blk - b) < self.local_blocks {
+                    mx += 1e30f32;
+                }
+                blk_scores.push((b, mx));
+            }
+            blk_scores.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            blk_scores.truncate(self.top_k);
+            let mut chosen_blks: Vec<usize> = blk_scores.into_iter().map(|(b, _)| b).collect();
+            chosen_blks.sort_unstable();
+
+            let mut positions = Vec::with_capacity(chosen_blks.len() * blk);
+            for b in chosen_blks {
+                let p0 = b * blk;
+                let p1 = ((b + 1) * blk).min(pos + 1);
+                for p in p0..p1 {
+                    positions.push(p);
+                }
+            }
+            per_head.push(positions);
+        }
+        Some(per_head)
+    }
+}
+
+/// MiniMax Sparse Attention (MSA) block-max indexer (`minimax-m3`):
+/// GPU projections (`q_proj`, `k_proj`) + exact host key state.
+struct MsaBlock {
+    q_proj: Matrix,
+    k_proj: Matrix,
+    q_buf: MetalBuffer,
+    k_buf: MetalBuffer,
+    q_chunk: MetalBuffer,
+    k_chunk: MetalBuffer,
+    n_head: usize,
+    head_dim: usize,
+    state: std::cell::RefCell<MsaIndexerState>,
+}
+
+impl MsaBlock {
+    fn plan(
+        spec: &super::graph::MsaIndexerSpec,
+        src: &dyn WeightSource,
+        prefill_batch: usize,
+        p: &mut Plan,
+    ) -> Result<()> {
+        p.weights += Matrix::plan(src, spec.q_proj)? + Matrix::plan(src, spec.k_proj)?;
+        p.scratch_f32(spec.n_head * spec.head_dim); // q_buf
+        p.scratch_f32(spec.head_dim); // k_buf
+        p.scratch_f32(prefill_batch * spec.n_head * spec.head_dim); // q_chunk
+        p.scratch_f32(prefill_batch * spec.head_dim); // k_chunk
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load(
+        gpu: &Qwen35Gpu,
+        src: &dyn WeightSource,
+        spec: &super::graph::MsaIndexerSpec,
+        attn: &AttentionSpec,
+        eps: f32,
+        capacity: usize,
+        slots: usize,
+        prefill_batch: usize,
+    ) -> Result<Self> {
+        let q_norm = src.read_vector(spec.q_norm.index)?;
+        let k_norm = src.read_vector(spec.k_norm.index)?;
+        Ok(Self {
+            q_proj: Matrix::load(gpu, src, spec.q_proj)?,
+            k_proj: Matrix::load(gpu, src, spec.k_proj)?,
+            q_buf: zeros(gpu, spec.n_head * spec.head_dim)?,
+            k_buf: zeros(gpu, spec.head_dim)?,
+            q_chunk: zeros(gpu, prefill_batch * spec.n_head * spec.head_dim)?,
+            k_chunk: zeros(gpu, prefill_batch * spec.head_dim)?,
+            n_head: spec.n_head,
+            head_dim: spec.head_dim,
+            state: std::cell::RefCell::new(MsaIndexerState::new(
+                capacity,
+                slots,
+                spec.n_head,
+                spec.head_dim,
+                spec.top_k,
+                spec.block_size,
+                spec.local_blocks,
+                attn.rope_dims,
+                attn.rope_base,
+                eps,
+                q_norm,
+                k_norm,
+            )),
+        })
+    }
+
+    fn reset(&self) {
+        self.state.borrow_mut().reset();
+    }
+}
+
 struct AttentionBlock {
     spec: AttentionSpec,
     kv: KvCache,
@@ -3686,6 +3914,7 @@ struct AttentionBlock {
     cache_cap: usize,
     /// Optional Qwen Sparse Attention (QSA) indexer (`qwen4exp`).
     qsa: Option<Box<QsaBlock>>,
+    msa: Option<Box<MsaBlock>>,
 }
 
 impl AttentionBlock {
@@ -3784,6 +4013,9 @@ impl AttentionBlock {
         }
         if let Some(qsa) = &s.qsa {
             QsaBlock::plan(qsa, src, prefill_batch, resident, p)?;
+        }
+        if let Some(msa) = &s.msa {
+            MsaBlock::plan(msa, src, prefill_batch, p)?;
         }
         // The RoPE frequency table is derived by the engine, not artifact
         // weight bytes, so it is priced as scratch (the planner's weights
@@ -3900,6 +4132,12 @@ impl AttentionBlock {
             .map(|q| QsaBlock::load(gpu, src, q, s, eps, capacity, prefill_batch))
             .transpose()?
             .map(Box::new);
+        let msa = s
+            .msa
+            .as_ref()
+            .map(|m| MsaBlock::load(gpu, src, m, s, eps, capacity, slots, prefill_batch))
+            .transpose()?
+            .map(Box::new);
         let q_norm_len = match q_norm {
             Some(t) => Some(vector_len(src, t)?),
             None => None,
@@ -3961,6 +4199,7 @@ impl AttentionBlock {
             kv_scratch: zeros(gpu, kv_scratch)?,
             cache_cap: capacity,
             qsa,
+            msa,
             spec: s.clone(),
             kv,
             eps,
@@ -3976,6 +4215,9 @@ impl AttentionBlock {
         }
         if let Some(qsa) = &self.qsa {
             qsa.reset();
+        }
+        if let Some(msa) = &self.msa {
+            msa.reset();
         }
         Ok(())
     }
@@ -4271,6 +4513,173 @@ impl AttentionBlock {
         Ok(())
     }
 
+    /// Sparse attention for MiniMax Sparse Attention (`minimax-m3`, `nblk > top_k`):
+    /// runs per-head QK-norm, partial NeoX RoPE, and KV store on GPU identically
+    /// to [`Self::core`], then computes exact softmax independently per GQA KV head
+    /// over that KV head's selected positions `per_head_selected[kv_h]`.
+    fn core_msa_sparse(
+        &self,
+        gpu: &Qwen35Gpu,
+        pos: u32,
+        slot: u32,
+        per_head_selected: &[Vec<usize>],
+    ) -> Result<()> {
+        let ctx = gpu.context();
+        let s = &self.spec;
+        let (k_cache, v_cache) = (&self.k_caches[slot as usize], &self.v_caches[slot as usize]);
+        let k_buf = self.k.as_ref().ok_or_else(|| {
+            BawleyError::new(
+                ErrorCode::Internal,
+                "MSA sparse attention on KV-shared layer",
+            )
+        })?;
+        let v_buf = self.v.as_ref().ok_or_else(|| {
+            BawleyError::new(
+                ErrorCode::Internal,
+                "MSA sparse attention on KV-shared layer",
+            )
+        })?;
+        if let (Some(q_norm), Some(k_norm)) = (&self.q_norm, &self.k_norm) {
+            ctx.qk_norm(
+                &self.q,
+                q_norm,
+                &self.q,
+                k_buf,
+                k_norm,
+                k_buf,
+                s.heads as u32,
+                s.kv_heads as u32,
+                s.head_dim as u32,
+                self.eps,
+            )?;
+        }
+        gpu.rope_partial_dev(
+            &self.q,
+            k_buf,
+            &self.inv_freq,
+            pos,
+            s.heads as u32,
+            s.kv_heads as u32,
+            s.head_dim as u32,
+            s.rope_dims as u32,
+        )?;
+        match self.kv {
+            KvCache::F16 => {
+                ctx.qwen35_kv_store_chunk(
+                    k_buf,
+                    v_buf,
+                    k_cache,
+                    v_cache,
+                    pos,
+                    self.cache_cap as u32,
+                    s.head_dim as u32,
+                    s.kv_heads as u32,
+                    1,
+                    false,
+                )?;
+            }
+            KvCache::F32 => {
+                ctx.qwen35_kv_store_chunk(
+                    k_buf,
+                    v_buf,
+                    k_cache,
+                    v_cache,
+                    pos,
+                    self.cache_cap as u32,
+                    s.head_dim as u32,
+                    s.kv_heads as u32,
+                    1,
+                    true,
+                )?;
+            }
+            KvCache::Q8_0 => {
+                ctx.qwen35_kv_store_q8_0_chunk(
+                    k_buf,
+                    v_buf,
+                    k_cache,
+                    v_cache,
+                    pos,
+                    self.cache_cap as u32,
+                    s.head_dim as u32,
+                    s.kv_heads as u32,
+                    1,
+                )?;
+            }
+        }
+        let kv_type_id = match self.kv {
+            KvCache::F32 => 0u32,
+            KvCache::F16 => 1u32,
+            KvCache::Q8_0 => 8u32,
+        };
+        let row_bytes = self.kv.row_bytes(s.head_dim);
+        let head_stride = self.cache_cap * row_bytes;
+        let scale = s
+            .attn_scale
+            .unwrap_or_else(|| 1.0f32 / (s.head_dim as f32).sqrt());
+        let gqa = s.heads / s.kv_heads;
+        gpu.sync_point(|| {
+            let mut q_raw = vec![0u8; s.heads * s.head_dim * 4];
+            self.q.download(0, &mut q_raw)?;
+            let q_vals: Vec<f32> = q_raw
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            let mut attn_out = vec![0.0f32; s.heads * s.head_dim];
+            let mut raw = vec![0u8; row_bytes];
+            let mut dec = Vec::with_capacity(s.head_dim);
+            for (kv_h, selected) in per_head_selected.iter().enumerate() {
+                let n_sel = selected.len();
+                let mut k_rows = vec![0.0f32; n_sel * s.head_dim];
+                let mut v_rows = vec![0.0f32; n_sel * s.head_dim];
+                for (j, &p) in selected.iter().enumerate() {
+                    let off = kv_h * head_stride + p * row_bytes;
+                    k_cache.download(off, &mut raw)?;
+                    dec.clear();
+                    crate::tensor::dequant_into(kv_type_id, &raw, &mut dec)?;
+                    k_rows[j * s.head_dim..(j + 1) * s.head_dim].copy_from_slice(&dec);
+                    v_cache.download(off, &mut raw)?;
+                    dec.clear();
+                    crate::tensor::dequant_into(kv_type_id, &raw, &mut dec)?;
+                    v_rows[j * s.head_dim..(j + 1) * s.head_dim].copy_from_slice(&dec);
+                }
+                let mut scores = vec![0.0f32; n_sel];
+                for g in 0..gqa {
+                    let h = kv_h * gqa + g;
+                    let qh = &q_vals[h * s.head_dim..(h + 1) * s.head_dim];
+                    let mut max_s = f32::NEG_INFINITY;
+                    for j in 0..n_sel {
+                        let kh = &k_rows[j * s.head_dim..(j + 1) * s.head_dim];
+                        let mut dot = 0.0f32;
+                        for d in 0..s.head_dim {
+                            dot += qh[d] * kh[d];
+                        }
+                        let sc = dot * scale;
+                        scores[j] = sc;
+                        if sc > max_s {
+                            max_s = sc;
+                        }
+                    }
+                    let mut sum = 0.0f32;
+                    for sc in &mut scores {
+                        *sc = (*sc - max_s).exp();
+                        sum += *sc;
+                    }
+                    let inv = 1.0f32 / sum;
+                    let dst = &mut attn_out[h * s.head_dim..(h + 1) * s.head_dim];
+                    for (j, &sc) in scores.iter().enumerate() {
+                        let w = sc * inv;
+                        let vh = &v_rows[j * s.head_dim..(j + 1) * s.head_dim];
+                        for d in 0..s.head_dim {
+                            dst[d] += w * vh[d];
+                        }
+                    }
+                }
+            }
+            self.attn.upload(0, &f32_bytes(&attn_out))?;
+            Ok(())
+        })
+    }
+
     fn decode(
         &self,
         gpu: &Qwen35Gpu,
@@ -4300,6 +4709,28 @@ impl AttentionBlock {
                     .state
                     .borrow_mut()
                     .record_and_select(pos as usize, &kf, &qf))
+            })?
+        } else {
+            None
+        };
+        let msa_sel = if let Some(msa) = &self.msa {
+            msa.k_proj.gemv(gpu, h, &msa.k_buf)?;
+            msa.q_proj.gemv(gpu, h, &msa.q_buf)?;
+            let (k_len, q_len) = (msa.k_buf.len(), msa.q_buf.len());
+            gpu.sync_point(|| {
+                let mut k_raw = vec![0u8; k_len];
+                let mut q_raw = vec![0u8; q_len];
+                msa.k_buf.download(0, &mut k_raw)?;
+                msa.q_buf.download(0, &mut q_raw)?;
+                let kf: Vec<f32> = k_raw
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                    .collect();
+                let qf: Vec<f32> = q_raw
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                    .collect();
+                Ok(msa.state.borrow_mut().step_slot(0, pos as usize, &kf, &qf))
             })?
         } else {
             None
@@ -4340,6 +4771,8 @@ impl AttentionBlock {
         }
         if let Some(sel) = qsa_sel {
             self.core_qsa_sparse(gpu, pos, 0, &sel)?;
+        } else if let Some(per_head) = msa_sel {
+            self.core_msa_sparse(gpu, pos, 0, &per_head)?;
         } else {
             self.core(gpu, pos, 0, shared_kv)?;
         }
@@ -4396,9 +4829,45 @@ impl AttentionBlock {
         } else {
             None
         };
+        let msa_sels: Option<Vec<Option<Vec<Vec<usize>>>>> = if let Some(msa) = &self.msa {
+            msa.k_proj.gemm(gpu, &s.h, &msa.k_chunk, nn, exact)?;
+            msa.q_proj.gemm(gpu, &s.h, &msa.q_chunk, nn, exact)?;
+            let idx_d = msa.head_dim;
+            let idx_q = msa.n_head * idx_d;
+            gpu.sync_point(|| {
+                let mut k_raw = vec![0u8; n * idx_d * 4];
+                let mut q_raw = vec![0u8; n * idx_q * 4];
+                msa.k_chunk.download(0, &mut k_raw)?;
+                msa.q_chunk.download(0, &mut q_raw)?;
+                let kf: Vec<f32> = k_raw
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                    .collect();
+                let qf: Vec<f32> = q_raw
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                    .collect();
+                let mut st = msa.state.borrow_mut();
+                let mut sels = Vec::with_capacity(n);
+                for i in 0..n {
+                    sels.push(st.step_slot(
+                        slot as usize,
+                        pos0 as usize + i,
+                        &kf[i * idx_d..(i + 1) * idx_d],
+                        &qf[i * idx_q..(i + 1) * idx_q],
+                    ));
+                }
+                Ok(Some(sels))
+            })?
+        } else {
+            None
+        };
         let any_sparse = qsa_sels
             .as_ref()
-            .is_some_and(|v| v.iter().any(Option::is_some));
+            .is_some_and(|v| v.iter().any(Option::is_some))
+            || msa_sels
+                .as_ref()
+                .is_some_and(|v| v.iter().any(Option::is_some));
         self.q_w.gemm(gpu, &s.h, &s.a, nn, exact)?;
         if shared_kv.is_some() {
             if let Some(b) = &self.q_bias {
@@ -4437,6 +4906,8 @@ impl AttentionBlock {
             }
             if let Some(sel) = qsa_sels.as_ref().and_then(|v| v[i].as_deref()) {
                 self.core_qsa_sparse(gpu, pos0 + i as u32, slot, sel)?;
+            } else if let Some(per_head) = msa_sels.as_ref().and_then(|v| v[i].as_deref()) {
+                self.core_msa_sparse(gpu, pos0 + i as u32, slot, per_head)?;
             } else {
                 self.core(gpu, pos0 + i as u32, slot, shared_kv)?;
             }
@@ -5147,7 +5618,269 @@ enum MlaQProj {
 /// Absorbed Multi-head Latent Attention (MLA, `deepseek2.cpp`):
 /// holds a single compressed KV cache plane `[1, capacity, kv_lora_rank + rope_dims]`
 /// per decode slot (zero separate V plane), absorbs `k_b` into `q_nope` before
-/// attention, and decompresses the weighted latent via `v_b` before `o_w`.
+/// Shared per-pass DSA top-K selections so `glm-dsa` shared indexer layers
+/// reuse the preceding full-indexer layer's exact selected positions.
+type DsaSharedTopK = Arc<std::sync::Mutex<Vec<Option<Vec<usize>>>>>;
+
+/// Host-side state for DeepSeek / GLM Sparse Attention (DSA) Lightning Indexer
+/// (`deepseek32.cpp`, `glm-dsa.cpp`). Stores exact F32 rotated indexer keys per
+/// decode slot and computes exact ReLU-weighted multi-head indexer scores.
+struct DsaIndexerState {
+    n_head: usize,
+    head_dim: usize,
+    top_k: usize,
+    rope_dims: usize,
+    rope_interleaved: bool,
+    norm_eps: f32,
+    k_norm_weight: Vec<f32>,
+    k_norm_bias: Vec<f32>,
+    inv_freq: Vec<f32>,
+    k_caches: Vec<Vec<f32>>,
+}
+
+impl DsaIndexerState {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        capacity: usize,
+        slots: usize,
+        n_head: usize,
+        head_dim: usize,
+        top_k: usize,
+        rope_dims: usize,
+        rope_base: f32,
+        rope_interleaved: bool,
+        norm_eps: f32,
+        k_norm_weight: Vec<f32>,
+        k_norm_bias: Vec<f32>,
+    ) -> Self {
+        let inv_freq = crate::qwen35_ops::rope_inv_freq_partial(rope_dims, rope_base);
+        Self {
+            n_head,
+            head_dim,
+            top_k,
+            rope_dims,
+            rope_interleaved,
+            norm_eps,
+            k_norm_weight,
+            k_norm_bias,
+            inv_freq,
+            k_caches: vec![vec![0.0f32; capacity * head_dim]; slots],
+        }
+    }
+
+    fn reset(&mut self) {
+        for cache in &mut self.k_caches {
+            cache.fill(0.0);
+        }
+    }
+
+    fn apply_rope(&self, v: &mut [f32], pos: usize) {
+        let half = self.rope_dims / 2;
+        if self.rope_interleaved {
+            for i in 0..half {
+                let theta = (pos as f32) * self.inv_freq[i];
+                let (s, c) = theta.sin_cos();
+                let x0 = v[2 * i];
+                let x1 = v[2 * i + 1];
+                v[2 * i] = x0 * c - x1 * s;
+                v[2 * i + 1] = x0 * s + x1 * c;
+            }
+        } else {
+            for i in 0..half {
+                let theta = (pos as f32) * self.inv_freq[i];
+                let (s, c) = theta.sin_cos();
+                let x0 = v[i];
+                let x1 = v[i + half];
+                v[i] = x0 * c - x1 * s;
+                v[i + half] = x0 * s + x1 * c;
+            }
+        }
+    }
+
+    /// Update the indexer key cache for `(slot, pos)` and return `Some(sorted_top_k)`
+    /// when `pos + 1 > top_k` (sparse regime), or `None` when all causal positions
+    /// `0..=pos` fit inside `top_k` (dense regime).
+    fn step_slot(
+        &mut self,
+        slot: usize,
+        pos: usize,
+        q_raw: &[f32],
+        k_raw: &[f32],
+        w_raw: &[f32],
+    ) -> Option<Vec<usize>> {
+        let d = self.head_dim;
+        let nh = self.n_head;
+        // 1. LayerNorm on indexer_k: ((x - mean) / sqrt(var + eps)) * weight + bias.
+        let mean = k_raw.iter().copied().sum::<f32>() / (d as f32);
+        let var = k_raw
+            .iter()
+            .map(|&v| {
+                let diff = v - mean;
+                diff * diff
+            })
+            .sum::<f32>()
+            / (d as f32);
+        let inv_std = 1.0f32 / (var + self.norm_eps).sqrt();
+        let mut k = vec![0.0f32; d];
+        for i in 0..d {
+            k[i] = (k_raw[i] - mean) * inv_std * self.k_norm_weight[i] + self.k_norm_bias[i];
+        }
+        self.apply_rope(&mut k, pos);
+        let dst = &mut self.k_caches[slot][pos * d..(pos + 1) * d];
+        dst.copy_from_slice(&k);
+
+        if pos < self.top_k {
+            return None;
+        }
+
+        // 2. Rotate indexer_q per head and scale indexer_weights by 1/sqrt(d * nh).
+        let mut q = q_raw.to_vec();
+        for h in 0..nh {
+            self.apply_rope(&mut q[h * d..(h + 1) * d], pos);
+        }
+        let w_scale = 1.0f32 / ((d * nh) as f32).sqrt();
+        let w: Vec<f32> = w_raw.iter().map(|&v| v * w_scale).collect();
+
+        // 3. Lightning indexer score: sum_h max(dot(q[h], k[t]), 0) * w[h].
+        //    (Hadamard rotation H is orthogonal, so (H q).(H k) == q.k identically.)
+        let k_cache = &self.k_caches[slot];
+        let mut scores: Vec<(usize, f32)> = Vec::with_capacity(pos + 1);
+        for t in 0..=pos {
+            let kt = &k_cache[t * d..(t + 1) * d];
+            let mut score = 0.0f32;
+            for h in 0..nh {
+                let qh = &q[h * d..(h + 1) * d];
+                let mut dot = 0.0f32;
+                for i in 0..d {
+                    dot += qh[i] * kt[i];
+                }
+                if dot > 0.0 {
+                    score += dot * w[h];
+                }
+            }
+            scores.push((t, score));
+        }
+        scores.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        scores.truncate(self.top_k);
+        let mut selected: Vec<usize> = scores.into_iter().map(|(t, _)| t).collect();
+        selected.sort_unstable();
+        Some(selected)
+    }
+}
+
+/// GPU projections + host key cache for a full DSA Lightning Indexer layer.
+struct DsaIndexerBlock {
+    q_b: Matrix,
+    k: Matrix,
+    proj: Matrix,
+    q_buf: MetalBuffer,
+    k_buf: MetalBuffer,
+    w_buf: MetalBuffer,
+    q_chunk: MetalBuffer,
+    k_chunk: MetalBuffer,
+    w_chunk: MetalBuffer,
+    n_head: usize,
+    head_dim: usize,
+    state: std::cell::RefCell<DsaIndexerState>,
+    shared_topk: DsaSharedTopK,
+}
+
+impl DsaIndexerBlock {
+    fn plan(
+        spec: &super::graph::DsaIndexerSpec,
+        src: &dyn WeightSource,
+        prefill_batch: usize,
+        p: &mut Plan,
+    ) -> Result<()> {
+        if let super::graph::DsaIndexerSpec::Full {
+            q_b,
+            k,
+            proj,
+            n_head,
+            head_dim,
+            ..
+        } = spec
+        {
+            p.weights +=
+                Matrix::plan(src, *q_b)? + Matrix::plan(src, *k)? + Matrix::plan(src, *proj)?;
+            p.scratch_f32(*n_head * *head_dim); // q_buf
+            p.scratch_f32(*head_dim); // k_buf
+            p.scratch_f32(*n_head); // w_buf
+            p.scratch_f32(prefill_batch * *n_head * *head_dim); // q_chunk
+            p.scratch_f32(prefill_batch * *head_dim); // k_chunk
+            p.scratch_f32(prefill_batch * *n_head); // w_chunk
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load(
+        gpu: &Qwen35Gpu,
+        src: &dyn WeightSource,
+        spec: &super::graph::DsaIndexerSpec,
+        mla: &super::graph::MlaSpec,
+        capacity: usize,
+        slots: usize,
+        prefill_batch: usize,
+        shared_topk: DsaSharedTopK,
+    ) -> Result<DsaIndexer> {
+        match spec {
+            super::graph::DsaIndexerSpec::Full {
+                q_b,
+                k,
+                k_norm_weight,
+                k_norm_bias,
+                proj,
+                n_head,
+                head_dim,
+                top_k,
+                rope_interleaved,
+                norm_eps,
+            } => {
+                let k_nw = src.read_vector(k_norm_weight.index)?;
+                let k_nb = src.read_vector(k_norm_bias.index)?;
+                Ok(DsaIndexer::Full(Box::new(Self {
+                    q_b: Matrix::load(gpu, src, *q_b)?,
+                    k: Matrix::load(gpu, src, *k)?,
+                    proj: Matrix::load(gpu, src, *proj)?,
+                    q_buf: zeros(gpu, *n_head * *head_dim)?,
+                    k_buf: zeros(gpu, *head_dim)?,
+                    w_buf: zeros(gpu, *n_head)?,
+                    q_chunk: zeros(gpu, prefill_batch * *n_head * *head_dim)?,
+                    k_chunk: zeros(gpu, prefill_batch * *head_dim)?,
+                    w_chunk: zeros(gpu, prefill_batch * *n_head)?,
+                    n_head: *n_head,
+                    head_dim: *head_dim,
+                    state: std::cell::RefCell::new(DsaIndexerState::new(
+                        capacity,
+                        slots,
+                        *n_head,
+                        *head_dim,
+                        *top_k,
+                        mla.rope_dims,
+                        mla.rope_base,
+                        *rope_interleaved,
+                        *norm_eps,
+                        k_nw,
+                        k_nb,
+                    )),
+                    shared_topk,
+                })))
+            }
+            super::graph::DsaIndexerSpec::Shared { .. } => Ok(DsaIndexer::Shared { shared_topk }),
+        }
+    }
+}
+
+enum DsaIndexer {
+    Full(Box<DsaIndexerBlock>),
+    Shared { shared_topk: DsaSharedTopK },
+}
+
+/// Absorbed Multi-head Latent Attention (`deepseek2`, `deepseek32`, `glm-dsa`):
+/// compresses K/V into a single cached latent `[kv_lora_rank + rope_dims]` per
+/// token, absorbs `k_b` into `q_nope` before MQA (or DSA sparse) attention, and
+/// decompresses the weighted latent via `v_b` before `o_w`.
 struct MlaBlock {
     spec: super::graph::MlaSpec,
     kv: KvCache,
@@ -5159,6 +5892,7 @@ struct MlaBlock {
     v_b: StackedMatrix,
     o_w: Matrix,
     inv_freq: MetalBuffer,
+    dsa: Option<DsaIndexer>,
     /// Single compressed KV cache plane per decode slot (`kv_heads == 1`,
     /// `head_dim == kv_lora_rank + rope_dims`).
     kv_caches: Vec<MetalBuffer>,
@@ -5225,6 +5959,7 @@ impl MlaBlock {
         capacity: usize,
         kv: KvCache,
         slots: usize,
+        prefill_batch: usize,
         resident: bool,
         p: &mut Plan,
     ) -> Result<()> {
@@ -5251,6 +5986,9 @@ impl MlaBlock {
         p.weights += StackedMatrix::plan(src, s.k_b)?;
         p.weights += StackedMatrix::plan(src, s.v_b)?;
         p.weights += Matrix::plan(src, s.o)?;
+        if let Some(dsa) = &s.dsa {
+            DsaIndexerBlock::plan(dsa, src, prefill_batch, p)?;
+        }
         p.scratch_f32(s.rope_dims / 2); // inv_freq
         p.state += slots as u64 * Self::kv_plane_bytes(s, capacity, kv);
         for elems in Self::scratch_elems(s, capacity) {
@@ -5270,6 +6008,8 @@ impl MlaBlock {
         capacity: usize,
         kv: KvCache,
         slots: usize,
+        prefill_batch: usize,
+        dsa_shared_topk: Option<&DsaSharedTopK>,
         pool: Option<(&LayerMatrixPool, &mut Vec<StreamedUpload>)>,
     ) -> Result<Self> {
         Self::check_kv_supported(s, kv)?;
@@ -5319,6 +6059,24 @@ impl MlaBlock {
                 *v = if f.is_infinite() { 0.0 } else { *v / *f };
             }
         }
+        let dsa = match &s.dsa {
+            Some(dsa_spec) => {
+                let shared = dsa_shared_topk
+                    .cloned()
+                    .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(Vec::new())));
+                Some(DsaIndexerBlock::load(
+                    gpu,
+                    src,
+                    dsa_spec,
+                    s,
+                    capacity,
+                    slots,
+                    prefill_batch,
+                    shared,
+                )?)
+            }
+            None => None,
+        };
         let plane = Self::kv_plane_bytes(s, capacity, kv) as usize;
         let kv_caches = (0..slots)
             .map(|_| gpu.buffer(plane))
@@ -5334,6 +6092,7 @@ impl MlaBlock {
             v_b: StackedMatrix::load(gpu, src, s.v_b, s.heads)?,
             o_w: Matrix::load(gpu, src, s.o)?,
             inv_freq: floats(gpu, &inv_freq_vals)?,
+            dsa,
             kv_caches,
             q_full: zeros(gpu, q_full)?,
             q_pe: zeros(gpu, q_pe)?,
@@ -5351,6 +6110,21 @@ impl MlaBlock {
     fn reset(&self) -> Result<()> {
         for buf in &self.kv_caches {
             zero_fill(buf)?;
+        }
+        if let Some(dsa) = &self.dsa {
+            match dsa {
+                DsaIndexer::Full(b) => {
+                    b.state.borrow_mut().reset();
+                    if let Ok(mut g) = b.shared_topk.lock() {
+                        g.clear();
+                    }
+                }
+                DsaIndexer::Shared { shared_topk } => {
+                    if let Ok(mut g) = shared_topk.lock() {
+                        g.clear();
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -5387,7 +6161,16 @@ impl MlaBlock {
 
     /// Per-token absorbed MLA core from `self.q_full` (`[heads, nope+rope]`)
     /// and `self.kv_a_buf` (`[kv_lora_rank + rope]`) to `self.v_out` (`[heads, v_dim]`).
-    fn core_single(&self, gpu: &Qwen35Gpu, pos: u32, slot: u32) -> Result<()> {
+    /// When `selected` is `Some(indices)` (DSA sparse regime `pos + 1 > top_k`),
+    /// runs exact absorbed MLA softmax only over those cached latent rows; otherwise
+    /// runs the full GPU MQA attention kernel.
+    fn core_single(
+        &self,
+        gpu: &Qwen35Gpu,
+        pos: u32,
+        slot: u32,
+        selected: Option<&[usize]>,
+    ) -> Result<()> {
         let ctx = gpu.context();
         let s = &self.spec;
         let heads = s.heads;
@@ -5468,9 +6251,7 @@ impl MlaBlock {
             )?;
         }
 
-        // 5. Store compressed k_cur into the single KV plane and run MQA attention
-        //    (passing kv_cache as both K and V: first `rank` dims of attn_out are
-        //    the exact weighted sum of compressed V = kv_cmpr!).
+        // 5. Store compressed k_cur into the single KV plane.
         match self.kv {
             KvCache::F16 => {
                 ctx.qwen35_kv_store_chunk(
@@ -5483,22 +6264,6 @@ impl MlaBlock {
                     cache_dim as u32,
                     1,
                     1,
-                    false,
-                )?;
-                ctx.qwen35_attention_chunk(
-                    &self.q_cur,
-                    kv_cache,
-                    kv_cache,
-                    &self.attn_out,
-                    &self.kv_scratch,
-                    heads as u32,
-                    pos,
-                    self.cache_cap as u32,
-                    cache_dim as u32,
-                    heads as u32,
-                    s.kq_scale,
-                    1,
-                    0,
                     false,
                 )?;
             }
@@ -5515,22 +6280,6 @@ impl MlaBlock {
                     1,
                     true,
                 )?;
-                ctx.qwen35_attention_chunk(
-                    &self.q_cur,
-                    kv_cache,
-                    kv_cache,
-                    &self.attn_out,
-                    &self.kv_scratch,
-                    heads as u32,
-                    pos,
-                    self.cache_cap as u32,
-                    cache_dim as u32,
-                    heads as u32,
-                    s.kq_scale,
-                    1,
-                    0,
-                    true,
-                )?;
             }
             KvCache::Q8_0 => {
                 ctx.qwen35_kv_store_q8_0_chunk(
@@ -5544,21 +6293,126 @@ impl MlaBlock {
                     1,
                     1,
                 )?;
-                ctx.qwen35_attention_q8_0_chunk(
-                    &self.q_cur,
-                    kv_cache,
-                    kv_cache,
-                    &self.attn_out,
-                    &self.kv_scratch,
-                    heads as u32,
-                    pos,
-                    self.cache_cap as u32,
-                    cache_dim as u32,
-                    heads as u32,
-                    s.kq_scale,
-                    1,
-                    0,
-                )?;
+            }
+        }
+
+        // 5b. Run MQA attention: sparse DSA over `selected` positions, or full GPU kernel.
+        if let Some(sel) = selected {
+            let kv_type_id = match self.kv {
+                KvCache::F32 => 0u32,
+                KvCache::F16 => 1u32,
+                KvCache::Q8_0 => 8u32,
+            };
+            let row_bytes = self.kv.row_bytes(cache_dim);
+            gpu.sync_point(|| {
+                let mut q_raw = vec![0u8; heads * cache_dim * 4];
+                self.q_cur.download(0, &mut q_raw)?;
+                let q_vals: Vec<f32> = q_raw
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                    .collect();
+                let mut kv_rows = vec![0.0f32; sel.len() * cache_dim];
+                let mut raw = vec![0u8; row_bytes];
+                let mut dec = Vec::with_capacity(cache_dim);
+                for (j, &p) in sel.iter().enumerate() {
+                    kv_cache.download(p * row_bytes, &mut raw)?;
+                    dec.clear();
+                    crate::tensor::dequant_into(kv_type_id, &raw, &mut dec)?;
+                    kv_rows[j * cache_dim..(j + 1) * cache_dim].copy_from_slice(&dec);
+                }
+                let mut out = vec![0.0f32; heads * cache_dim];
+                let mut logits = vec![0.0f32; sel.len()];
+                for h in 0..heads {
+                    let qh = &q_vals[h * cache_dim..(h + 1) * cache_dim];
+                    let mut max_l = f32::NEG_INFINITY;
+                    for j in 0..sel.len() {
+                        let kr = &kv_rows[j * cache_dim..(j + 1) * cache_dim];
+                        let mut dot = 0.0f32;
+                        for d in 0..cache_dim {
+                            dot += qh[d] * kr[d];
+                        }
+                        let l = dot * s.kq_scale;
+                        logits[j] = l;
+                        if l > max_l {
+                            max_l = l;
+                        }
+                    }
+                    let mut sum_e = 0.0f32;
+                    for l in &mut logits {
+                        *l = (*l - max_l).exp();
+                        sum_e += *l;
+                    }
+                    let inv = 1.0f32 / sum_e;
+                    let oh = &mut out[h * cache_dim..h * cache_dim + rank];
+                    for (j, &w_unnorm) in logits.iter().enumerate() {
+                        let w = w_unnorm * inv;
+                        let vr = &kv_rows[j * cache_dim..j * cache_dim + rank];
+                        for d in 0..rank {
+                            oh[d] += w * vr[d];
+                        }
+                    }
+                }
+                let mut out_bytes = Vec::with_capacity(out.len() * 4);
+                for &v in &out {
+                    out_bytes.extend_from_slice(&v.to_le_bytes());
+                }
+                self.attn_out.upload(0, &out_bytes)
+            })?;
+        } else {
+            match self.kv {
+                KvCache::F16 => {
+                    ctx.qwen35_attention_chunk(
+                        &self.q_cur,
+                        kv_cache,
+                        kv_cache,
+                        &self.attn_out,
+                        &self.kv_scratch,
+                        heads as u32,
+                        pos,
+                        self.cache_cap as u32,
+                        cache_dim as u32,
+                        heads as u32,
+                        s.kq_scale,
+                        1,
+                        0,
+                        false,
+                    )?;
+                }
+                KvCache::F32 => {
+                    ctx.qwen35_attention_chunk(
+                        &self.q_cur,
+                        kv_cache,
+                        kv_cache,
+                        &self.attn_out,
+                        &self.kv_scratch,
+                        heads as u32,
+                        pos,
+                        self.cache_cap as u32,
+                        cache_dim as u32,
+                        heads as u32,
+                        s.kq_scale,
+                        1,
+                        0,
+                        true,
+                    )?;
+                }
+                KvCache::Q8_0 => {
+                    ctx.qwen35_attention_q8_0_chunk(
+                        &self.q_cur,
+                        kv_cache,
+                        kv_cache,
+                        &self.attn_out,
+                        &self.kv_scratch,
+                        heads as u32,
+                        pos,
+                        self.cache_cap as u32,
+                        cache_dim as u32,
+                        heads as u32,
+                        s.kq_scale,
+                        1,
+                        0,
+                    )?;
+                }
             }
         }
 
@@ -5581,7 +6435,7 @@ impl MlaBlock {
 
     fn decode(&self, gpu: &Qwen35Gpu, h: &MetalBuffer, proj: &MetalBuffer, pos: u32) -> Result<()> {
         let ctx = gpu.context();
-        match &self.q_proj {
+        let qr_buf = match &self.q_proj {
             MlaQProj::Lora {
                 q_a,
                 q_a_norm,
@@ -5592,11 +6446,58 @@ impl MlaBlock {
                 q_a.gemv(gpu, h, q_a_buf)?;
                 ctx.rmsnorm(q_a_buf, q_a_norm, q_a_buf, 1, *q_lora_rank as u32, self.eps)?;
                 q_b.gemv(gpu, q_a_buf, &self.q_full)?;
+                Some(q_a_buf)
             }
-            MlaQProj::Direct(q) => q.gemv(gpu, h, &self.q_full)?,
-        }
+            MlaQProj::Direct(q) => {
+                q.gemv(gpu, h, &self.q_full)?;
+                None
+            }
+        };
+        let dsa_sel: Option<Vec<usize>> = match &self.dsa {
+            Some(DsaIndexer::Full(b)) => {
+                let qr = qr_buf.ok_or_else(|| {
+                    BawleyError::new(ErrorCode::Internal, "DSA full indexer requires LoRA qr")
+                })?;
+                b.q_b.gemv(gpu, qr, &b.q_buf)?;
+                b.k.gemv(gpu, h, &b.k_buf)?;
+                b.proj.gemv(gpu, h, &b.w_buf)?;
+                let (ql, kl, wl) = (b.q_buf.len(), b.k_buf.len(), b.w_buf.len());
+                let sel = gpu.sync_point(|| {
+                    let mut qb = vec![0u8; ql];
+                    let mut kb = vec![0u8; kl];
+                    let mut wb = vec![0u8; wl];
+                    b.q_buf.download(0, &mut qb)?;
+                    b.k_buf.download(0, &mut kb)?;
+                    b.w_buf.download(0, &mut wb)?;
+                    let qv: Vec<f32> = qb
+                        .chunks_exact(4)
+                        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                        .collect();
+                    let kv: Vec<f32> = kb
+                        .chunks_exact(4)
+                        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                        .collect();
+                    let wv: Vec<f32> = wb
+                        .chunks_exact(4)
+                        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                        .collect();
+                    Ok(b.state
+                        .borrow_mut()
+                        .step_slot(0, pos as usize, &qv, &kv, &wv))
+                })?;
+                if let Ok(mut g) = b.shared_topk.lock() {
+                    *g = vec![sel.clone()];
+                }
+                sel
+            }
+            Some(DsaIndexer::Shared { shared_topk }) => shared_topk
+                .lock()
+                .ok()
+                .and_then(|g| g.first().cloned().flatten()),
+            None => None,
+        };
         self.kv_a_mqa.gemv(gpu, h, &self.kv_a_buf)?;
-        self.core_single(gpu, pos, 0)?;
+        self.core_single(gpu, pos, 0, dsa_sel.as_deref())?;
         self.o_w.gemv(gpu, &self.v_out, proj)
     }
 
@@ -5612,7 +6513,7 @@ impl MlaBlock {
     ) -> Result<()> {
         let ctx = gpu.context();
         let nn = n as u32;
-        match &self.q_proj {
+        let has_qr = match &self.q_proj {
             MlaQProj::Lora {
                 q_a,
                 q_a_norm,
@@ -5623,9 +6524,69 @@ impl MlaBlock {
                 q_a.gemm(gpu, &s.h, &s.c, nn, exact)?;
                 ctx.rmsnorm(&s.c, q_a_norm, &s.c, nn, *q_lora_rank as u32, self.eps)?;
                 q_b.gemm(gpu, &s.c, &s.a, nn, exact)?;
+                true
             }
-            MlaQProj::Direct(q) => q.gemm(gpu, &s.h, &s.a, nn, exact)?,
-        }
+            MlaQProj::Direct(q) => {
+                q.gemm(gpu, &s.h, &s.a, nn, exact)?;
+                false
+            }
+        };
+        let dsa_sels: Option<Vec<Option<Vec<usize>>>> = match &self.dsa {
+            Some(DsaIndexer::Full(b)) => {
+                if !has_qr {
+                    return Err(BawleyError::new(
+                        ErrorCode::Internal,
+                        "DSA full indexer requires LoRA qr",
+                    ));
+                }
+                b.q_b.gemm(gpu, &s.c, &b.q_chunk, nn, exact)?;
+                b.k.gemm(gpu, &s.h, &b.k_chunk, nn, exact)?;
+                b.proj.gemm(gpu, &s.h, &b.w_chunk, nn, exact)?;
+                let q_row = b.n_head * b.head_dim;
+                let k_row = b.head_dim;
+                let w_row = b.n_head;
+                let sels = gpu.sync_point(|| {
+                    let mut qb = vec![0u8; n * q_row * 4];
+                    let mut kb = vec![0u8; n * k_row * 4];
+                    let mut wb = vec![0u8; n * w_row * 4];
+                    b.q_chunk.download(0, &mut qb)?;
+                    b.k_chunk.download(0, &mut kb)?;
+                    b.w_chunk.download(0, &mut wb)?;
+                    let qv: Vec<f32> = qb
+                        .chunks_exact(4)
+                        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                        .collect();
+                    let kv: Vec<f32> = kb
+                        .chunks_exact(4)
+                        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                        .collect();
+                    let wv: Vec<f32> = wb
+                        .chunks_exact(4)
+                        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                        .collect();
+                    let mut st = b.state.borrow_mut();
+                    let mut out = Vec::with_capacity(n);
+                    for i in 0..n {
+                        out.push(st.step_slot(
+                            slot as usize,
+                            pos0 as usize + i,
+                            &qv[i * q_row..(i + 1) * q_row],
+                            &kv[i * k_row..(i + 1) * k_row],
+                            &wv[i * w_row..(i + 1) * w_row],
+                        ));
+                    }
+                    Ok(out)
+                })?;
+                if let Ok(mut g) = b.shared_topk.lock() {
+                    *g = sels.clone();
+                }
+                Some(sels)
+            }
+            Some(DsaIndexer::Shared { shared_topk }) => {
+                Some(shared_topk.lock().map(|g| g.clone()).unwrap_or_default())
+            }
+            None => None,
+        };
         self.kv_a_mqa.gemm(gpu, &s.h, &s.b, nn, exact)?;
         let q_dim = self.spec.heads * (self.spec.nope_dim + self.spec.rope_dims);
         let cache_dim = Self::cache_dim(&self.spec);
@@ -5639,7 +6600,11 @@ impl MlaBlock {
                 0,
                 cache_dim as u32,
             )?;
-            self.core_single(gpu, pos0 + i as u32, slot)?;
+            let sel = dsa_sels
+                .as_ref()
+                .and_then(|v| v.get(i))
+                .and_then(|o| o.as_deref());
+            self.core_single(gpu, pos0 + i as u32, slot, sel)?;
             ctx.copy_f32(&self.v_out, 0, &s.e, (i * v_total) as u32, v_total as u32)?;
         }
         self.o_w.gemm(gpu, &s.e, &s.proj, nn, exact)
@@ -5656,7 +6621,7 @@ impl MlaBlock {
         let ctx = gpu.context();
         let n = slots.len();
         let nn = n as u32;
-        match &self.q_proj {
+        let has_qr = match &self.q_proj {
             MlaQProj::Lora {
                 q_a,
                 q_a_norm,
@@ -5667,9 +6632,69 @@ impl MlaBlock {
                 q_a.gemm(gpu, &s.h, &s.c, nn, exact)?;
                 ctx.rmsnorm(&s.c, q_a_norm, &s.c, nn, *q_lora_rank as u32, self.eps)?;
                 q_b.gemm(gpu, &s.c, &s.a, nn, exact)?;
+                true
             }
-            MlaQProj::Direct(q) => q.gemm(gpu, &s.h, &s.a, nn, exact)?,
-        }
+            MlaQProj::Direct(q) => {
+                q.gemm(gpu, &s.h, &s.a, nn, exact)?;
+                false
+            }
+        };
+        let dsa_sels: Option<Vec<Option<Vec<usize>>>> = match &self.dsa {
+            Some(DsaIndexer::Full(b)) => {
+                if !has_qr {
+                    return Err(BawleyError::new(
+                        ErrorCode::Internal,
+                        "DSA full indexer requires LoRA qr",
+                    ));
+                }
+                b.q_b.gemm(gpu, &s.c, &b.q_chunk, nn, exact)?;
+                b.k.gemm(gpu, &s.h, &b.k_chunk, nn, exact)?;
+                b.proj.gemm(gpu, &s.h, &b.w_chunk, nn, exact)?;
+                let q_row = b.n_head * b.head_dim;
+                let k_row = b.head_dim;
+                let w_row = b.n_head;
+                let sels = gpu.sync_point(|| {
+                    let mut qb = vec![0u8; n * q_row * 4];
+                    let mut kb = vec![0u8; n * k_row * 4];
+                    let mut wb = vec![0u8; n * w_row * 4];
+                    b.q_chunk.download(0, &mut qb)?;
+                    b.k_chunk.download(0, &mut kb)?;
+                    b.w_chunk.download(0, &mut wb)?;
+                    let qv: Vec<f32> = qb
+                        .chunks_exact(4)
+                        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                        .collect();
+                    let kv: Vec<f32> = kb
+                        .chunks_exact(4)
+                        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                        .collect();
+                    let wv: Vec<f32> = wb
+                        .chunks_exact(4)
+                        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                        .collect();
+                    let mut st = b.state.borrow_mut();
+                    let mut out = Vec::with_capacity(n);
+                    for (i, (&pos, &slot)) in positions.iter().zip(slots).enumerate() {
+                        out.push(st.step_slot(
+                            slot as usize,
+                            pos as usize,
+                            &qv[i * q_row..(i + 1) * q_row],
+                            &kv[i * k_row..(i + 1) * k_row],
+                            &wv[i * w_row..(i + 1) * w_row],
+                        ));
+                    }
+                    Ok(out)
+                })?;
+                if let Ok(mut g) = b.shared_topk.lock() {
+                    *g = sels.clone();
+                }
+                Some(sels)
+            }
+            Some(DsaIndexer::Shared { shared_topk }) => {
+                Some(shared_topk.lock().map(|g| g.clone()).unwrap_or_default())
+            }
+            None => None,
+        };
         self.kv_a_mqa.gemm(gpu, &s.h, &s.b, nn, exact)?;
         let q_dim = self.spec.heads * (self.spec.nope_dim + self.spec.rope_dims);
         let cache_dim = Self::cache_dim(&self.spec);
@@ -5683,7 +6708,11 @@ impl MlaBlock {
                 0,
                 cache_dim as u32,
             )?;
-            self.core_single(gpu, pos, slot)?;
+            let sel = dsa_sels
+                .as_ref()
+                .and_then(|v| v.get(i))
+                .and_then(|o| o.as_deref());
+            self.core_single(gpu, pos, slot, sel)?;
             ctx.copy_f32(&self.v_out, 0, &s.e, (i * v_total) as u32, v_total as u32)?;
         }
         self.o_w.gemm(gpu, &s.e, &s.proj, nn, exact)
@@ -6330,7 +7359,8 @@ struct Layer {
 
 impl Layer {
     fn has_qsa(&self) -> bool {
-        matches!(&self.mixer, Mixer::Attention(a) if a.qsa.is_some())
+        matches!(&self.mixer, Mixer::Attention(a) if a.qsa.is_some() || a.msa.is_some())
+            || matches!(&self.mixer, Mixer::Mla(m) if m.dsa.is_some())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6375,9 +7405,16 @@ impl Layer {
                 resident,
                 p,
             )?,
-            MixerSpec::Mla(m) => {
-                MlaBlock::plan(m, src, capacity, opts.kv, opts.decode_slots, resident, p)?
-            }
+            MixerSpec::Mla(m) => MlaBlock::plan(
+                m,
+                src,
+                capacity,
+                opts.kv,
+                opts.decode_slots,
+                prefill_batch,
+                resident,
+                p,
+            )?,
         }
         Ffn::plan(
             &spec.ffn,
@@ -6413,6 +7450,7 @@ impl Layer {
         capacity: usize,
         opts: EngineOptions,
         layer_idx: usize,
+        dsa_shared_topk: Option<&DsaSharedTopK>,
         pool: Option<&LayerMatrixPool>,
     ) -> Result<Self> {
         let mut streamed_uploads = Vec::new();
@@ -6446,6 +7484,8 @@ impl Layer {
                 capacity,
                 opts.kv,
                 opts.decode_slots,
+                prefill_batch,
+                dsa_shared_topk,
                 pool.map(|lp| (lp, &mut streamed_uploads)),
             )?)),
         };
@@ -6915,6 +7955,7 @@ impl MtpHead {
                 capacity,
                 opts,
                 graph.layers.len(),
+                None,
                 None,
             )?,
             e: zeros(gpu, e)?,
@@ -7664,6 +8705,7 @@ impl EngineModel {
         } else {
             None
         };
+        let dsa_shared_topk: DsaSharedTopK = Arc::new(std::sync::Mutex::new(Vec::new()));
         let layers = graph
             .layers
             .iter()
@@ -7674,7 +8716,17 @@ impl EngineModel {
                 } else {
                     pool.as_ref()
                 };
-                Layer::load(&gpu, src, spec, &graph, capacity, opts, idx, layer_pool)
+                Layer::load(
+                    &gpu,
+                    src,
+                    spec,
+                    &graph,
+                    capacity,
+                    opts,
+                    idx,
+                    Some(&dsa_shared_topk),
+                    layer_pool,
+                )
             })
             .collect::<Result<Vec<_>>>()?;
         let embedding = Matrix::load(&gpu, src, graph.embedding)?;
@@ -19717,6 +20769,1476 @@ mod lookup_tests {
         assert!(
             st_diff < 1e-4,
             "deepseek2 MLA StreamedMoe vs oracle max_diff={st_diff}"
+        );
+    }
+
+    /// Independent CPU scalar oracle vs Metal GPU verification for BOTH
+    /// `deepseek32` (DeepSeek-V3.2: full DSA indexer on every layer, NeoX
+    /// indexer RoPE) and `glm-dsa` (GLM-5 / 5.1 / 5.2: full indexer on layer 0,
+    /// shared indexer on layer 1 reusing layer 0's `top_k` with zero own
+    /// indexer weights, NORM interleaved indexer RoPE). Verifies sparse regime
+    /// (`pos + 1 > top_k`), F32/F16/Q8_0 KV, chunked prefill, `StreamedMoe`,
+    /// and exact `model.allocated_bytes() == plan.total()`.
+    #[test]
+    fn glm_dsa_and_deepseek32_match_cpu_oracle_and_ledger() {
+        use bawley_manifest::adapter::AdapterRegistry;
+
+        for &(arch, shared_layer1, idx_rope_interleaved) in
+            &[("deepseek32", false, false), ("glm-dsa", true, true)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(format!("{arch}.gguf"));
+
+            let hidden = 32usize;
+            let heads = 2usize;
+            let kv_lora_rank = 24usize;
+            let q_lora_rank = 16usize;
+            let nope_dim = 12usize;
+            let rope_dims = 8usize;
+            let head_k_mla = nope_dim + rope_dims;
+            let v_dim = 16usize;
+            let cache_dim = kv_lora_rank + rope_dims; // 32 (multiple of 32 for Q8_0 KV!)
+            let q_dim = heads * head_k_mla;
+            let ffn_w = 48usize;
+            let exp_w = 24usize;
+            let n_exp = 4usize;
+            let n_used = 2usize;
+            let vocab = 16usize;
+            let eps = 1e-6f32;
+            let norm_eps = 1e-6f32;
+            let rope_base = 10_000.0f32;
+            let weights_scale = 2.0f32;
+
+            // DSA indexer geometry: top_k = 2 so tokens 2..5 enter the sparse regime!
+            let idx_heads = 2usize;
+            let idx_dim = 16usize;
+            let idx_top_k = 2usize;
+
+            let seed = std::cell::Cell::new(if shared_layer1 {
+                0x614D_5F44_5341u64
+            } else {
+                0xD335_3200_5F44u64
+            });
+            let next_f = |scale: f32| -> f32 {
+                let s = seed
+                    .get()
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                seed.set(s);
+                let u = ((s >> 33) as f32) / ((1u64 << 31) as f32) - 0.5;
+                u * scale
+            };
+            let mk = |n: usize, scale: f32| -> Vec<f32> { (0..n).map(|_| next_f(scale)).collect() };
+            let mk_norm = |n: usize| -> Vec<f32> { (0..n).map(|_| 0.9 + next_f(0.2)).collect() };
+
+            let mut kv_meta: Vec<KvEntry> = vec![
+                KvEntry {
+                    key: "general.architecture".into(),
+                    value: KvVal::Str(arch.into()),
+                },
+                KvEntry {
+                    key: format!("{arch}.block_count"),
+                    value: KvVal::U32(2),
+                },
+                KvEntry {
+                    key: format!("{arch}.context_length"),
+                    value: KvVal::U32(64),
+                },
+                KvEntry {
+                    key: format!("{arch}.embedding_length"),
+                    value: KvVal::U32(hidden as u32),
+                },
+                KvEntry {
+                    key: format!("{arch}.feed_forward_length"),
+                    value: KvVal::U32(ffn_w as u32),
+                },
+                KvEntry {
+                    key: format!("{arch}.expert_feed_forward_length"),
+                    value: KvVal::U32(exp_w as u32),
+                },
+                KvEntry {
+                    key: format!("{arch}.attention.head_count"),
+                    value: KvVal::U32(heads as u32),
+                },
+                KvEntry {
+                    key: format!("{arch}.attention.head_count_kv"),
+                    value: KvVal::U32(1),
+                },
+                KvEntry {
+                    key: format!("{arch}.attention.q_lora_rank"),
+                    value: KvVal::U32(q_lora_rank as u32),
+                },
+                KvEntry {
+                    key: format!("{arch}.attention.kv_lora_rank"),
+                    value: KvVal::U32(kv_lora_rank as u32),
+                },
+                KvEntry {
+                    key: format!("{arch}.attention.key_length_mla"),
+                    value: KvVal::U32(head_k_mla as u32),
+                },
+                KvEntry {
+                    key: format!("{arch}.attention.value_length_mla"),
+                    value: KvVal::U32(v_dim as u32),
+                },
+                KvEntry {
+                    key: format!("{arch}.rope.dimension_count"),
+                    value: KvVal::U32(rope_dims as u32),
+                },
+                KvEntry {
+                    key: format!("{arch}.rope.freq_base"),
+                    value: KvVal::F32(rope_base),
+                },
+                KvEntry {
+                    key: format!("{arch}.attention.layer_norm_rms_epsilon"),
+                    value: KvVal::F32(eps),
+                },
+                KvEntry {
+                    key: format!("{arch}.attention.indexer.head_count"),
+                    value: KvVal::U32(idx_heads as u32),
+                },
+                KvEntry {
+                    key: format!("{arch}.attention.indexer.key_length"),
+                    value: KvVal::U32(idx_dim as u32),
+                },
+                KvEntry {
+                    key: format!("{arch}.attention.indexer.top_k"),
+                    value: KvVal::U32(idx_top_k as u32),
+                },
+                KvEntry {
+                    key: format!("{arch}.leading_dense_block_count"),
+                    value: KvVal::U32(1),
+                },
+                KvEntry {
+                    key: format!("{arch}.expert_count"),
+                    value: KvVal::U32(n_exp as u32),
+                },
+                KvEntry {
+                    key: format!("{arch}.expert_used_count"),
+                    value: KvVal::U32(n_used as u32),
+                },
+                KvEntry {
+                    key: format!("{arch}.expert_shared_count"),
+                    value: KvVal::U32(1),
+                },
+                KvEntry {
+                    key: format!("{arch}.expert_gating_func"),
+                    value: KvVal::U32(2),
+                },
+                KvEntry {
+                    key: format!("{arch}.expert_weights_scale"),
+                    value: KvVal::F32(weights_scale),
+                },
+                KvEntry {
+                    key: format!("{arch}.expert_weights_norm"),
+                    value: KvVal::Bool(true),
+                },
+                KvEntry {
+                    key: "tokenizer.ggml.tokens".into(),
+                    value: KvVal::StrArray((0..vocab).map(|i| format!("t{i}")).collect()),
+                },
+            ];
+            if shared_layer1 {
+                kv_meta.push(KvEntry {
+                    key: format!("{arch}.attention.indexer.types"),
+                    value: KvVal::U32Array(vec![1, 0]),
+                });
+            }
+
+            let mut tensors = Vec::new();
+            let mut push_t = |name: String, dims: &[u64], vals: Vec<f32>| {
+                tensors.push(f32_tensor(&name, dims, &vals));
+            };
+            push_t(
+                "token_embd.weight".into(),
+                &[hidden as u64, vocab as u64],
+                mk(vocab * hidden, 0.8),
+            );
+            push_t(
+                "output_norm.weight".into(),
+                &[hidden as u64],
+                mk_norm(hidden),
+            );
+            push_t(
+                "output.weight".into(),
+                &[hidden as u64, vocab as u64],
+                mk(vocab * hidden, 0.4),
+            );
+            for l in 0..2usize {
+                push_t(
+                    format!("blk.{l}.attn_norm.weight"),
+                    &[hidden as u64],
+                    mk_norm(hidden),
+                );
+                push_t(
+                    format!("blk.{l}.attn_q_a.weight"),
+                    &[hidden as u64, q_lora_rank as u64],
+                    mk(q_lora_rank * hidden, 0.4),
+                );
+                push_t(
+                    format!("blk.{l}.attn_q_a_norm.weight"),
+                    &[q_lora_rank as u64],
+                    mk_norm(q_lora_rank),
+                );
+                push_t(
+                    format!("blk.{l}.attn_q_b.weight"),
+                    &[q_lora_rank as u64, q_dim as u64],
+                    mk(q_dim * q_lora_rank, 0.4),
+                );
+                push_t(
+                    format!("blk.{l}.attn_kv_a_mqa.weight"),
+                    &[hidden as u64, cache_dim as u64],
+                    mk(cache_dim * hidden, 0.4),
+                );
+                push_t(
+                    format!("blk.{l}.attn_kv_a_norm.weight"),
+                    &[kv_lora_rank as u64],
+                    mk_norm(kv_lora_rank),
+                );
+                push_t(
+                    format!("blk.{l}.attn_k_b.weight"),
+                    &[nope_dim as u64, kv_lora_rank as u64, heads as u64],
+                    mk(heads * kv_lora_rank * nope_dim, 0.35),
+                );
+                push_t(
+                    format!("blk.{l}.attn_v_b.weight"),
+                    &[kv_lora_rank as u64, v_dim as u64, heads as u64],
+                    mk(heads * v_dim * kv_lora_rank, 0.35),
+                );
+                push_t(
+                    format!("blk.{l}.attn_output.weight"),
+                    &[(heads * v_dim) as u64, hidden as u64],
+                    mk(hidden * heads * v_dim, 0.35),
+                );
+                // DSA Lightning Indexer weights (omitted on shared layer 1 for glm-dsa!)
+                if !(shared_layer1 && l == 1) {
+                    push_t(
+                        format!("blk.{l}.indexer.attn_q_b.weight"),
+                        &[q_lora_rank as u64, (idx_heads * idx_dim) as u64],
+                        mk(idx_heads * idx_dim * q_lora_rank, 0.8),
+                    );
+                    push_t(
+                        format!("blk.{l}.indexer.attn_k.weight"),
+                        &[hidden as u64, idx_dim as u64],
+                        mk(idx_dim * hidden, 0.8),
+                    );
+                    push_t(
+                        format!("blk.{l}.indexer.k_norm.weight"),
+                        &[idx_dim as u64],
+                        mk_norm(idx_dim),
+                    );
+                    push_t(
+                        format!("blk.{l}.indexer.k_norm.bias"),
+                        &[idx_dim as u64],
+                        mk(idx_dim, 0.15),
+                    );
+                    push_t(
+                        format!("blk.{l}.indexer.proj.weight"),
+                        &[hidden as u64, idx_heads as u64],
+                        mk(idx_heads * hidden, 0.8),
+                    );
+                }
+                push_t(
+                    format!("blk.{l}.ffn_norm.weight"),
+                    &[hidden as u64],
+                    mk_norm(hidden),
+                );
+                if l == 0 {
+                    push_t(
+                        format!("blk.{l}.ffn_gate.weight"),
+                        &[hidden as u64, ffn_w as u64],
+                        mk(ffn_w * hidden, 0.35),
+                    );
+                    push_t(
+                        format!("blk.{l}.ffn_up.weight"),
+                        &[hidden as u64, ffn_w as u64],
+                        mk(ffn_w * hidden, 0.35),
+                    );
+                    push_t(
+                        format!("blk.{l}.ffn_down.weight"),
+                        &[ffn_w as u64, hidden as u64],
+                        mk(hidden * ffn_w, 0.35),
+                    );
+                } else {
+                    push_t(
+                        format!("blk.{l}.ffn_gate_inp.weight"),
+                        &[hidden as u64, n_exp as u64],
+                        mk(n_exp * hidden, 0.5),
+                    );
+                    push_t(
+                        format!("blk.{l}.exp_probs_b.bias"),
+                        &[n_exp as u64],
+                        mk(n_exp, 0.2),
+                    );
+                    push_t(
+                        format!("blk.{l}.ffn_gate_exps.weight"),
+                        &[hidden as u64, exp_w as u64, n_exp as u64],
+                        mk(n_exp * exp_w * hidden, 0.35),
+                    );
+                    push_t(
+                        format!("blk.{l}.ffn_up_exps.weight"),
+                        &[hidden as u64, exp_w as u64, n_exp as u64],
+                        mk(n_exp * exp_w * hidden, 0.35),
+                    );
+                    push_t(
+                        format!("blk.{l}.ffn_down_exps.weight"),
+                        &[exp_w as u64, hidden as u64, n_exp as u64],
+                        mk(n_exp * hidden * exp_w, 0.35),
+                    );
+                    push_t(
+                        format!("blk.{l}.ffn_gate_shexp.weight"),
+                        &[hidden as u64, exp_w as u64],
+                        mk(exp_w * hidden, 0.35),
+                    );
+                    push_t(
+                        format!("blk.{l}.ffn_up_shexp.weight"),
+                        &[hidden as u64, exp_w as u64],
+                        mk(exp_w * hidden, 0.35),
+                    );
+                    push_t(
+                        format!("blk.{l}.ffn_down_shexp.weight"),
+                        &[exp_w as u64, hidden as u64],
+                        mk(hidden * exp_w, 0.35),
+                    );
+                }
+            }
+            std::fs::write(&path, write_gguf_v3(&kv_meta, &tensors)).unwrap();
+
+            let insp =
+                bawley_manifest::gguf::inspect(&path, &bawley_manifest::gguf::Limits::default())
+                    .unwrap();
+            let reg = AdapterRegistry::builtin().unwrap();
+            let adapter_spec = reg.find(arch).expect("DSA adapter registered");
+            adapter_spec.validate_metadata(&insp).unwrap();
+            let kv_geom = adapter_spec.kv_geometry(&insp).unwrap();
+            assert_eq!(
+                (
+                    kv_geom.kv_head_count,
+                    kv_geom.key_length,
+                    kv_geom.value_length
+                ),
+                (1, cache_dim as u64, 0)
+            );
+
+            let graph = if shared_layer1 {
+                super::super::adapters::glm_dsa(&insp).unwrap()
+            } else {
+                super::super::adapters::deepseek32(&insp).unwrap()
+            };
+            let f = std::fs::File::open(&path).unwrap();
+            let src = super::super::GgufWeights::with_inspection(&f, &insp).unwrap();
+
+            // Independent CPU scalar oracle (for both sparse DSA and dense sanity check).
+            let read_v = |name: &str| -> Vec<f32> {
+                let idx = insp.tensors.iter().position(|t| t.name == name).unwrap();
+                src.read_vector(idx).unwrap()
+            };
+            let matvec = |w: &[f32], x: &[f32], rows: usize, cols: usize| -> Vec<f32> {
+                (0..rows)
+                    .map(|r| {
+                        let row = &w[r * cols..(r + 1) * cols];
+                        row.iter().zip(x).map(|(a, b)| a * b).sum()
+                    })
+                    .collect()
+            };
+            let rmsnorm = |x: &[f32], w: &[f32]| -> Vec<f32> {
+                let ms = x.iter().map(|v| v * v).sum::<f32>() / (x.len() as f32);
+                let inv = 1.0 / (ms + eps).sqrt();
+                x.iter().zip(w).map(|(xi, wi)| xi * inv * wi).collect()
+            };
+            let layernorm = |x: &[f32], w: &[f32], b: &[f32]| -> Vec<f32> {
+                let mean = x.iter().sum::<f32>() / (x.len() as f32);
+                let var = x.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / (x.len() as f32);
+                let inv = 1.0 / (var + norm_eps).sqrt();
+                x.iter()
+                    .zip(w)
+                    .zip(b)
+                    .map(|((&xi, &wi), &bi)| (xi - mean) * inv * wi + bi)
+                    .collect()
+            };
+            let inv_freq = crate::qwen35_ops::rope_inv_freq_partial(rope_dims, rope_base);
+            let rope_apply = |v: &mut [f32], pos: usize, interleaved: bool| {
+                let half = rope_dims / 2;
+                for i in 0..half {
+                    let (s, c) = ((pos as f32) * inv_freq[i]).sin_cos();
+                    if interleaved {
+                        let (a, b) = (v[2 * i], v[2 * i + 1]);
+                        v[2 * i] = a * c - b * s;
+                        v[2 * i + 1] = a * s + b * c;
+                    } else {
+                        let (a, b) = (v[i], v[i + half]);
+                        v[i] = a * c - b * s;
+                        v[i + half] = a * s + b * c;
+                    }
+                }
+            };
+
+            let kq_scale = 1.0f32 / (head_k_mla as f32).sqrt();
+            let emb = read_v("token_embd.weight");
+            let out_norm = read_v("output_norm.weight");
+            let out_w = read_v("output.weight");
+            let tokens = [1u32, 3, 5, 2, 7, 4];
+
+            let run_cpu = |use_sparse: bool| -> Vec<f32> {
+                let mut kv_hist: Vec<Vec<Vec<f32>>> = vec![Vec::new(); 2];
+                let mut idx_k_hist: Vec<Vec<Vec<f32>>> = vec![Vec::new(); 2];
+                let mut last_logits = Vec::new();
+                for (pos, &tok) in tokens.iter().enumerate() {
+                    let mut x = emb[tok as usize * hidden..(tok as usize + 1) * hidden].to_vec();
+                    let mut prev_sel: Option<Vec<usize>> = None;
+                    for l in 0..2usize {
+                        let h = rmsnorm(&x, &read_v(&format!("blk.{l}.attn_norm.weight")));
+                        let qa = rmsnorm(
+                            &matvec(
+                                &read_v(&format!("blk.{l}.attn_q_a.weight")),
+                                &h,
+                                q_lora_rank,
+                                hidden,
+                            ),
+                            &read_v(&format!("blk.{l}.attn_q_a_norm.weight")),
+                        );
+                        let sel: Option<Vec<usize>> = if shared_layer1 && l == 1 {
+                            prev_sel.clone()
+                        } else {
+                            let mut iq = matvec(
+                                &read_v(&format!("blk.{l}.indexer.attn_q_b.weight")),
+                                &qa,
+                                idx_heads * idx_dim,
+                                q_lora_rank,
+                            );
+                            for hi in 0..idx_heads {
+                                rope_apply(
+                                    &mut iq[hi * idx_dim..(hi + 1) * idx_dim],
+                                    pos,
+                                    idx_rope_interleaved,
+                                );
+                            }
+                            let ik_raw = matvec(
+                                &read_v(&format!("blk.{l}.indexer.attn_k.weight")),
+                                &h,
+                                idx_dim,
+                                hidden,
+                            );
+                            let mut ik = layernorm(
+                                &ik_raw,
+                                &read_v(&format!("blk.{l}.indexer.k_norm.weight")),
+                                &read_v(&format!("blk.{l}.indexer.k_norm.bias")),
+                            );
+                            rope_apply(&mut ik, pos, idx_rope_interleaved);
+                            idx_k_hist[l].push(ik);
+
+                            let iw_scale = 1.0f32 / ((idx_dim * idx_heads) as f32).sqrt();
+                            let iw: Vec<f32> = matvec(
+                                &read_v(&format!("blk.{l}.indexer.proj.weight")),
+                                &h,
+                                idx_heads,
+                                hidden,
+                            )
+                            .into_iter()
+                            .map(|v| v * iw_scale)
+                            .collect();
+
+                            let s = if use_sparse && pos + 1 > idx_top_k {
+                                let mut sc: Vec<(usize, f32)> = (0..=pos)
+                                    .map(|t| {
+                                        let kt = &idx_k_hist[l][t];
+                                        let mut total = 0.0f32;
+                                        for hi in 0..idx_heads {
+                                            let qh = &iq[hi * idx_dim..(hi + 1) * idx_dim];
+                                            let dot: f32 =
+                                                qh.iter().zip(kt).map(|(a, b)| a * b).sum();
+                                            if dot > 0.0 {
+                                                total += dot * iw[hi];
+                                            }
+                                        }
+                                        (t, total)
+                                    })
+                                    .collect();
+                                sc.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                                sc.truncate(idx_top_k);
+                                let mut chosen: Vec<usize> =
+                                    sc.into_iter().map(|(t, _)| t).collect();
+                                chosen.sort_unstable();
+                                Some(chosen)
+                            } else {
+                                None
+                            };
+                            prev_sel = s.clone();
+                            s
+                        };
+
+                        let q_full = matvec(
+                            &read_v(&format!("blk.{l}.attn_q_b.weight")),
+                            &qa,
+                            q_dim,
+                            q_lora_rank,
+                        );
+                        let kv_a = matvec(
+                            &read_v(&format!("blk.{l}.attn_kv_a_mqa.weight")),
+                            &h,
+                            cache_dim,
+                            hidden,
+                        );
+                        let kv_cmpr = rmsnorm(
+                            &kv_a[..kv_lora_rank],
+                            &read_v(&format!("blk.{l}.attn_kv_a_norm.weight")),
+                        );
+                        let mut k_pe = kv_a[kv_lora_rank..].to_vec();
+                        rope_apply(&mut k_pe, pos, true);
+                        let mut k_cur = kv_cmpr;
+                        k_cur.extend_from_slice(&k_pe);
+                        kv_hist[l].push(k_cur);
+
+                        let active: Vec<usize> = sel.unwrap_or_else(|| (0..=pos).collect());
+                        let kb_all = read_v(&format!("blk.{l}.attn_k_b.weight"));
+                        let vb_all = read_v(&format!("blk.{l}.attn_v_b.weight"));
+                        let mut v_out = vec![0.0f32; heads * v_dim];
+                        for hi in 0..heads {
+                            let q_slice = &q_full
+                                [hi * (nope_dim + rope_dims)..(hi + 1) * (nope_dim + rope_dims)];
+                            let q_nope = &q_slice[..nope_dim];
+                            let mut q_pe = q_slice[nope_dim..].to_vec();
+                            rope_apply(&mut q_pe, pos, true);
+                            let kb_h = &kb_all
+                                [hi * kv_lora_rank * nope_dim..(hi + 1) * kv_lora_rank * nope_dim];
+                            let mut q_cur = matvec(kb_h, q_nope, kv_lora_rank, nope_dim);
+                            q_cur.extend_from_slice(&q_pe);
+
+                            let mut scores: Vec<f32> = active
+                                .iter()
+                                .map(|&t| {
+                                    q_cur
+                                        .iter()
+                                        .zip(&kv_hist[l][t])
+                                        .map(|(a, b)| a * b)
+                                        .sum::<f32>()
+                                        * kq_scale
+                                })
+                                .collect();
+                            let mx = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                            let mut sum = 0.0f32;
+                            for s in &mut scores {
+                                *s = (*s - mx).exp();
+                                sum += *s;
+                            }
+                            let mut ctx_cmpr = vec![0.0f32; kv_lora_rank];
+                            for (&t, &score) in active.iter().zip(&scores) {
+                                let w = score / sum;
+                                for (c_d, &k_d) in
+                                    ctx_cmpr.iter_mut().zip(&kv_hist[l][t][..kv_lora_rank])
+                                {
+                                    *c_d += w * k_d;
+                                }
+                            }
+                            let vb_h =
+                                &vb_all[hi * v_dim * kv_lora_rank..(hi + 1) * v_dim * kv_lora_rank];
+                            let vh = matvec(vb_h, &ctx_cmpr, v_dim, kv_lora_rank);
+                            v_out[hi * v_dim..(hi + 1) * v_dim].copy_from_slice(&vh);
+                        }
+                        let o = matvec(
+                            &read_v(&format!("blk.{l}.attn_output.weight")),
+                            &v_out,
+                            hidden,
+                            heads * v_dim,
+                        );
+                        for (xi, oi) in x.iter_mut().zip(o) {
+                            *xi += oi;
+                        }
+
+                        let h2 = rmsnorm(&x, &read_v(&format!("blk.{l}.ffn_norm.weight")));
+                        if l == 0 {
+                            let g = matvec(
+                                &read_v(&format!("blk.{l}.ffn_gate.weight")),
+                                &h2,
+                                ffn_w,
+                                hidden,
+                            );
+                            let u = matvec(
+                                &read_v(&format!("blk.{l}.ffn_up.weight")),
+                                &h2,
+                                ffn_w,
+                                hidden,
+                            );
+                            let mid: Vec<f32> = g
+                                .iter()
+                                .zip(&u)
+                                .map(|(&gi, &ui)| (gi / (1.0 + (-gi).exp())) * ui)
+                                .collect();
+                            let d = matvec(
+                                &read_v(&format!("blk.{l}.ffn_down.weight")),
+                                &mid,
+                                hidden,
+                                ffn_w,
+                            );
+                            for (xi, di) in x.iter_mut().zip(d) {
+                                *xi += di;
+                            }
+                        } else {
+                            let rlog = matvec(
+                                &read_v(&format!("blk.{l}.ffn_gate_inp.weight")),
+                                &h2,
+                                n_exp,
+                                hidden,
+                            );
+                            let bias = read_v(&format!("blk.{l}.exp_probs_b.bias"));
+                            let sig: Vec<f32> =
+                                rlog.iter().map(|v| 1.0 / (1.0 + (-v).exp())).collect();
+                            let mut order: Vec<usize> = (0..n_exp).collect();
+                            order.sort_by(|&a, &b| {
+                                (sig[b] + bias[b]).total_cmp(&(sig[a] + bias[a]))
+                            });
+                            order.truncate(n_used);
+                            let sum: f32 = order.iter().map(|&e| sig[e]).sum();
+                            let gw_all = read_v(&format!("blk.{l}.ffn_gate_exps.weight"));
+                            let uw_all = read_v(&format!("blk.{l}.ffn_up_exps.weight"));
+                            let dw_all = read_v(&format!("blk.{l}.ffn_down_exps.weight"));
+                            for &e in &order {
+                                let w = (sig[e] / sum) * weights_scale;
+                                let g = matvec(
+                                    &gw_all[e * exp_w * hidden..(e + 1) * exp_w * hidden],
+                                    &h2,
+                                    exp_w,
+                                    hidden,
+                                );
+                                let u = matvec(
+                                    &uw_all[e * exp_w * hidden..(e + 1) * exp_w * hidden],
+                                    &h2,
+                                    exp_w,
+                                    hidden,
+                                );
+                                let mid: Vec<f32> = g
+                                    .iter()
+                                    .zip(&u)
+                                    .map(|(&gi, &ui)| (gi / (1.0 + (-gi).exp())) * ui)
+                                    .collect();
+                                let d = matvec(
+                                    &dw_all[e * hidden * exp_w..(e + 1) * hidden * exp_w],
+                                    &mid,
+                                    hidden,
+                                    exp_w,
+                                );
+                                for (xi, di) in x.iter_mut().zip(d) {
+                                    *xi += w * di;
+                                }
+                            }
+                            let sg = matvec(
+                                &read_v(&format!("blk.{l}.ffn_gate_shexp.weight")),
+                                &h2,
+                                exp_w,
+                                hidden,
+                            );
+                            let su = matvec(
+                                &read_v(&format!("blk.{l}.ffn_up_shexp.weight")),
+                                &h2,
+                                exp_w,
+                                hidden,
+                            );
+                            let smid: Vec<f32> = sg
+                                .iter()
+                                .zip(&su)
+                                .map(|(&gi, &ui)| (gi / (1.0 + (-gi).exp())) * ui)
+                                .collect();
+                            let sd = matvec(
+                                &read_v(&format!("blk.{l}.ffn_down_shexp.weight")),
+                                &smid,
+                                hidden,
+                                exp_w,
+                            );
+                            for (xi, di) in x.iter_mut().zip(sd) {
+                                *xi += di;
+                            }
+                        }
+                    }
+                    let xn = rmsnorm(&x, &out_norm);
+                    last_logits = matvec(&out_w, &xn, vocab, hidden);
+                }
+                last_logits
+            };
+
+            let expected = run_cpu(true);
+            let dense_baseline = run_cpu(false);
+            let sparse_delta = expected
+                .iter()
+                .zip(&dense_baseline)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                sparse_delta > 1e-3,
+                "{arch} sparse DSA must genuinely differ from dense MLA (delta={sparse_delta})"
+            );
+
+            let capacity = 32usize;
+            for (kv, tol) in [
+                (KvCache::F32, 1e-4f32),
+                (KvCache::F16, 2e-2f32),
+                (KvCache::Q8_0, 5e-2f32),
+            ] {
+                let opts = EngineOptions {
+                    kv,
+                    gemm_f16_operands: false,
+                    ..Default::default()
+                };
+                let plan = alloc_plan_with(&graph, &src, capacity, opts).unwrap();
+                let model = EngineModel::load_with(
+                    Qwen35Gpu::open().unwrap(),
+                    graph.clone(),
+                    &src,
+                    capacity,
+                    plan.total(),
+                    opts,
+                )
+                .unwrap();
+                assert_eq!(
+                    model.allocated_bytes(),
+                    plan.total(),
+                    "{arch} DSA {kv:?} ledger == plan"
+                );
+
+                let mut seq_out = Vec::new();
+                for &tok in &tokens {
+                    model.forward_token(tok, &mut seq_out).unwrap();
+                }
+                let diff = seq_out
+                    .iter()
+                    .zip(&expected)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    diff < tol,
+                    "{arch} DSA {kv:?} decode vs CPU oracle max_diff={diff} >= {tol}"
+                );
+
+                model.reset().unwrap();
+                let mut chunk_out = Vec::new();
+                model
+                    .prefill_chunk(&tokens[..4], false, &mut chunk_out)
+                    .unwrap();
+                for &tok in &tokens[4..] {
+                    model.forward_token(tok, &mut chunk_out).unwrap();
+                }
+                let sc_diff = seq_out
+                    .iter()
+                    .zip(&chunk_out)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    sc_diff < 1e-3,
+                    "{arch} DSA {kv:?} chunk prefill vs seq max_diff={sc_diff}"
+                );
+            }
+
+            // StreamedMoe verification
+            let slot_bytes = (hidden * exp_w * 4 * 3) as u64;
+            let s_opts = EngineOptions {
+                kv: KvCache::F32,
+                gemm_f16_operands: false,
+                expert_cache_bytes: Some(slot_bytes * 2),
+                ..Default::default()
+            };
+            let s_plan = alloc_plan_with(&graph, &src, capacity, s_opts).unwrap();
+            let f2 = std::fs::File::open(&path).unwrap();
+            let s_model = EngineModel::load_with_streamed(
+                Qwen35Gpu::open().unwrap(),
+                graph,
+                Box::new(super::super::GgufWeights::with_inspection(&f2, &insp).unwrap()),
+                capacity,
+                s_plan.total(),
+                s_opts,
+            )
+            .unwrap();
+            assert_eq!(
+                s_model.allocated_bytes(),
+                s_plan.total(),
+                "{arch} DSA StreamedMoe ledger == plan"
+            );
+            let mut s_out = Vec::new();
+            for &tok in &tokens {
+                s_model.forward_token(tok, &mut s_out).unwrap();
+            }
+            let st_diff = s_out
+                .iter()
+                .zip(&expected)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                st_diff < 1e-4,
+                "{arch} DSA StreamedMoe vs oracle max_diff={st_diff}"
+            );
+        }
+    }
+
+    /// Independent CPU scalar oracle vs Metal GPU verification for `minimax-m3`
+    /// (MiniMax-M3 428B-A23B): leading dense SwiGLU-OAI(1.702, 7.0) layer +
+    /// per-head QK-norm + partial NeoX RoPE + MiniMax Sparse Attention (MSA)
+    /// per-KV-head block-max indexer with `+1e30` local-force bias +
+    /// SwiGLU-OAI(1.702, 7.0) sigmoid MoE + shared expert, across F32/F16/Q8_0 KV,
+    /// chunked prefill, `StreamedMoe`, and exact `allocated_bytes() == plan.total()`.
+    #[test]
+    fn minimax_m3_msa_matches_cpu_oracle_and_ledger() {
+        use bawley_manifest::adapter::AdapterRegistry;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("minimax-m3.gguf");
+
+        let hidden = 32usize;
+        let heads = 4usize;
+        let kv_heads = 2usize;
+        let head_dim = 32usize; // multiple of 32 for Q8_0 KV
+        let rope_dims = 16usize; // partial NeoX RoPE
+        let idx_dim = 32usize;
+        let idx_block_size = 2usize;
+        let idx_top_k = 2usize;
+        let idx_local_blocks = 1usize;
+        let ffn_w = 48usize;
+        let exp_w = 24usize;
+        let n_exp = 4usize;
+        let n_used = 2usize;
+        let vocab = 16usize;
+        let eps = 1e-6f32;
+        let rope_base = 5_000_000.0f32;
+        let weights_scale = 1.5f32;
+        let oai_alpha = 1.702f32;
+        let oai_limit = 7.0f32;
+
+        let seed = std::cell::Cell::new(0x4D33_4D53_4130u64);
+        let next_f = |scale: f32| -> f32 {
+            let s = seed
+                .get()
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed.set(s);
+            let u = ((s >> 33) as f32) / ((1u64 << 31) as f32) - 0.5;
+            u * scale
+        };
+        let mk = |n: usize, scale: f32| -> Vec<f32> { (0..n).map(|_| next_f(scale)).collect() };
+        let mk_norm = |n: usize| -> Vec<f32> { (0..n).map(|_| 0.9 + next_f(0.2)).collect() };
+
+        let kv_meta = vec![
+            KvEntry {
+                key: "general.architecture".into(),
+                value: KvVal::Str("minimax-m3".into()),
+            },
+            KvEntry {
+                key: "minimax-m3.block_count".into(),
+                value: KvVal::U32(2),
+            },
+            KvEntry {
+                key: "minimax-m3.context_length".into(),
+                value: KvVal::U32(64),
+            },
+            KvEntry {
+                key: "minimax-m3.embedding_length".into(),
+                value: KvVal::U32(hidden as u32),
+            },
+            KvEntry {
+                key: "minimax-m3.feed_forward_length".into(),
+                value: KvVal::U32(ffn_w as u32),
+            },
+            KvEntry {
+                key: "minimax-m3.expert_feed_forward_length".into(),
+                value: KvVal::U32(exp_w as u32),
+            },
+            KvEntry {
+                key: "minimax-m3.attention.head_count".into(),
+                value: KvVal::U32(heads as u32),
+            },
+            KvEntry {
+                key: "minimax-m3.attention.head_count_kv".into(),
+                value: KvVal::U32(kv_heads as u32),
+            },
+            KvEntry {
+                key: "minimax-m3.attention.key_length".into(),
+                value: KvVal::U32(head_dim as u32),
+            },
+            KvEntry {
+                key: "minimax-m3.attention.value_length".into(),
+                value: KvVal::U32(head_dim as u32),
+            },
+            KvEntry {
+                key: "minimax-m3.rope.dimension_count".into(),
+                value: KvVal::U32(rope_dims as u32),
+            },
+            KvEntry {
+                key: "minimax-m3.rope.freq_base".into(),
+                value: KvVal::F32(rope_base),
+            },
+            KvEntry {
+                key: "minimax-m3.attention.layer_norm_rms_epsilon".into(),
+                value: KvVal::F32(eps),
+            },
+            KvEntry {
+                key: "minimax-m3.leading_dense_block_count".into(),
+                value: KvVal::U32(1),
+            },
+            KvEntry {
+                key: "minimax-m3.attention.indexer.head_count".into(),
+                value: KvVal::U32(kv_heads as u32),
+            },
+            KvEntry {
+                key: "minimax-m3.attention.indexer.key_length".into(),
+                value: KvVal::U32(idx_dim as u32),
+            },
+            KvEntry {
+                key: "minimax-m3.attention.indexer.top_k".into(),
+                value: KvVal::U32(idx_top_k as u32),
+            },
+            KvEntry {
+                key: "minimax-m3.attention.indexer.block_size".into(),
+                value: KvVal::U32(idx_block_size as u32),
+            },
+            KvEntry {
+                key: "minimax-m3.attention.indexer.local_blocks".into(),
+                value: KvVal::U32(idx_local_blocks as u32),
+            },
+            KvEntry {
+                key: "minimax-m3.expert_count".into(),
+                value: KvVal::U32(n_exp as u32),
+            },
+            KvEntry {
+                key: "minimax-m3.expert_used_count".into(),
+                value: KvVal::U32(n_used as u32),
+            },
+            KvEntry {
+                key: "minimax-m3.expert_shared_count".into(),
+                value: KvVal::U32(1),
+            },
+            KvEntry {
+                key: "minimax-m3.expert_gating_func".into(),
+                value: KvVal::U32(2),
+            },
+            KvEntry {
+                key: "minimax-m3.expert_weights_scale".into(),
+                value: KvVal::F32(weights_scale),
+            },
+            KvEntry {
+                key: "minimax-m3.expert_weights_norm".into(),
+                value: KvVal::Bool(true),
+            },
+            KvEntry {
+                key: "tokenizer.ggml.tokens".into(),
+                value: KvVal::StrArray((0..vocab).map(|i| format!("t{i}")).collect()),
+            },
+        ];
+
+        let mut tensors = Vec::new();
+        let mut push_t = |name: String, dims: &[u64], vals: Vec<f32>| {
+            tensors.push(f32_tensor(&name, dims, &vals));
+        };
+        push_t(
+            "token_embd.weight".into(),
+            &[hidden as u64, vocab as u64],
+            mk(vocab * hidden, 0.9),
+        );
+        push_t(
+            "output_norm.weight".into(),
+            &[hidden as u64],
+            mk_norm(hidden),
+        );
+        push_t(
+            "output.weight".into(),
+            &[hidden as u64, vocab as u64],
+            mk(vocab * hidden, 0.4),
+        );
+        for l in 0..2usize {
+            push_t(
+                format!("blk.{l}.attn_norm.weight"),
+                &[hidden as u64],
+                mk_norm(hidden),
+            );
+            push_t(
+                format!("blk.{l}.attn_q.weight"),
+                &[hidden as u64, (heads * head_dim) as u64],
+                mk(heads * head_dim * hidden, 0.35),
+            );
+            push_t(
+                format!("blk.{l}.attn_k.weight"),
+                &[hidden as u64, (kv_heads * head_dim) as u64],
+                mk(kv_heads * head_dim * hidden, 0.35),
+            );
+            push_t(
+                format!("blk.{l}.attn_v.weight"),
+                &[hidden as u64, (kv_heads * head_dim) as u64],
+                mk(kv_heads * head_dim * hidden, 0.35),
+            );
+            push_t(
+                format!("blk.{l}.attn_output.weight"),
+                &[(heads * head_dim) as u64, hidden as u64],
+                mk(hidden * heads * head_dim, 0.35),
+            );
+            push_t(
+                format!("blk.{l}.attn_q_norm.weight"),
+                &[head_dim as u64],
+                mk_norm(head_dim),
+            );
+            push_t(
+                format!("blk.{l}.attn_k_norm.weight"),
+                &[head_dim as u64],
+                mk_norm(head_dim),
+            );
+            if l == 1 {
+                // MSA sparse layer indexer weights (layer 0 is leading dense, no indexer).
+                push_t(
+                    format!("blk.{l}.indexer.q_proj.weight"),
+                    &[hidden as u64, (kv_heads * idx_dim) as u64],
+                    mk(kv_heads * idx_dim * hidden, 0.8),
+                );
+                push_t(
+                    format!("blk.{l}.indexer.k_proj.weight"),
+                    &[hidden as u64, idx_dim as u64],
+                    mk(idx_dim * hidden, 0.8),
+                );
+                push_t(
+                    format!("blk.{l}.indexer.q_norm.weight"),
+                    &[idx_dim as u64],
+                    mk_norm(idx_dim),
+                );
+                push_t(
+                    format!("blk.{l}.indexer.k_norm.weight"),
+                    &[idx_dim as u64],
+                    mk_norm(idx_dim),
+                );
+            }
+            push_t(
+                format!("blk.{l}.ffn_norm.weight"),
+                &[hidden as u64],
+                mk_norm(hidden),
+            );
+            if l == 0 {
+                push_t(
+                    format!("blk.{l}.ffn_gate.weight"),
+                    &[hidden as u64, ffn_w as u64],
+                    mk(ffn_w * hidden, 0.35),
+                );
+                push_t(
+                    format!("blk.{l}.ffn_up.weight"),
+                    &[hidden as u64, ffn_w as u64],
+                    mk(ffn_w * hidden, 0.35),
+                );
+                push_t(
+                    format!("blk.{l}.ffn_down.weight"),
+                    &[ffn_w as u64, hidden as u64],
+                    mk(hidden * ffn_w, 0.35),
+                );
+            } else {
+                push_t(
+                    format!("blk.{l}.ffn_gate_inp.weight"),
+                    &[hidden as u64, n_exp as u64],
+                    mk(n_exp * hidden, 0.5),
+                );
+                push_t(
+                    format!("blk.{l}.exp_probs_b.bias"),
+                    &[n_exp as u64],
+                    mk(n_exp, 0.2),
+                );
+                push_t(
+                    format!("blk.{l}.ffn_gate_exps.weight"),
+                    &[hidden as u64, exp_w as u64, n_exp as u64],
+                    mk(n_exp * exp_w * hidden, 0.35),
+                );
+                push_t(
+                    format!("blk.{l}.ffn_up_exps.weight"),
+                    &[hidden as u64, exp_w as u64, n_exp as u64],
+                    mk(n_exp * exp_w * hidden, 0.35),
+                );
+                push_t(
+                    format!("blk.{l}.ffn_down_exps.weight"),
+                    &[exp_w as u64, hidden as u64, n_exp as u64],
+                    mk(n_exp * hidden * exp_w, 0.35),
+                );
+                push_t(
+                    format!("blk.{l}.ffn_gate_shexp.weight"),
+                    &[hidden as u64, exp_w as u64],
+                    mk(exp_w * hidden, 0.35),
+                );
+                push_t(
+                    format!("blk.{l}.ffn_up_shexp.weight"),
+                    &[hidden as u64, exp_w as u64],
+                    mk(exp_w * hidden, 0.35),
+                );
+                push_t(
+                    format!("blk.{l}.ffn_down_shexp.weight"),
+                    &[exp_w as u64, hidden as u64],
+                    mk(hidden * exp_w, 0.35),
+                );
+            }
+        }
+        std::fs::write(&path, write_gguf_v3(&kv_meta, &tensors)).unwrap();
+
+        let insp = bawley_manifest::gguf::inspect(&path, &bawley_manifest::gguf::Limits::default())
+            .unwrap();
+        let reg = AdapterRegistry::builtin().unwrap();
+        let adapter_spec = reg.find("minimax-m3").expect("minimax-m3 registered");
+        adapter_spec.validate_metadata(&insp).unwrap();
+
+        let graph = super::super::adapters::minimax_m3(&insp).unwrap();
+        let f = std::fs::File::open(&path).unwrap();
+        let src = super::super::GgufWeights::with_inspection(&f, &insp).unwrap();
+
+        let read_v = |name: &str| -> Vec<f32> {
+            let idx = insp.tensors.iter().position(|t| t.name == name).unwrap();
+            src.read_vector(idx).unwrap()
+        };
+        let matvec = |w: &[f32], x: &[f32], rows: usize, cols: usize| -> Vec<f32> {
+            (0..rows)
+                .map(|r| {
+                    let row = &w[r * cols..(r + 1) * cols];
+                    row.iter().zip(x).map(|(a, b)| a * b).sum()
+                })
+                .collect()
+        };
+        let rmsnorm = |x: &[f32], w: &[f32]| -> Vec<f32> {
+            let ms = x.iter().map(|v| v * v).sum::<f32>() / (x.len() as f32);
+            let inv = 1.0 / (ms + eps).sqrt();
+            x.iter().zip(w).map(|(xi, wi)| xi * inv * wi).collect()
+        };
+        let swiglu_oai = |g: &[f32], u: &[f32]| -> Vec<f32> {
+            g.iter()
+                .zip(u)
+                .map(|(&gi, &ui)| {
+                    let gc = gi.min(oai_limit);
+                    let uc = ui.clamp(-oai_limit, oai_limit);
+                    let s = gc / (1.0 + (-oai_alpha * gc).exp());
+                    s * (uc + 1.0)
+                })
+                .collect()
+        };
+        let inv_freq = crate::qwen35_ops::rope_inv_freq_partial(rope_dims, rope_base);
+        let rope_neox = |v: &mut [f32], pos: usize| {
+            let half = rope_dims / 2;
+            for i in 0..half {
+                let (s, c) = ((pos as f32) * inv_freq[i]).sin_cos();
+                let (a, b) = (v[i], v[i + half]);
+                v[i] = a * c - b * s;
+                v[i + half] = a * s + b * c;
+            }
+        };
+
+        let emb = read_v("token_embd.weight");
+        let out_norm = read_v("output_norm.weight");
+        let out_w = read_v("output.weight");
+        // 8 tokens => 4 blocks of size 2 (> top_k = 2) so blocks are genuinely pruned!
+        let tokens = [1u32, 3, 5, 2, 7, 4, 6, 0];
+        let gqa = heads / kv_heads;
+        let attn_scale = 1.0f32 / (head_dim as f32).sqrt();
+
+        let run_cpu = |use_msa: bool| -> Vec<f32> {
+            let mut k_hist: Vec<Vec<Vec<f32>>> = vec![Vec::new(); 2];
+            let mut v_hist: Vec<Vec<Vec<f32>>> = vec![Vec::new(); 2];
+            let mut idx_k_hist: Vec<Vec<f32>> = Vec::new();
+            let mut last_logits = Vec::new();
+
+            for (pos, &tok) in tokens.iter().enumerate() {
+                let mut x = emb[tok as usize * hidden..(tok as usize + 1) * hidden].to_vec();
+                for l in 0..2usize {
+                    let h = rmsnorm(&x, &read_v(&format!("blk.{l}.attn_norm.weight")));
+                    let q_raw = matvec(
+                        &read_v(&format!("blk.{l}.attn_q.weight")),
+                        &h,
+                        heads * head_dim,
+                        hidden,
+                    );
+                    let k_raw = matvec(
+                        &read_v(&format!("blk.{l}.attn_k.weight")),
+                        &h,
+                        kv_heads * head_dim,
+                        hidden,
+                    );
+                    let v_cur = matvec(
+                        &read_v(&format!("blk.{l}.attn_v.weight")),
+                        &h,
+                        kv_heads * head_dim,
+                        hidden,
+                    );
+                    let qn_w = read_v(&format!("blk.{l}.attn_q_norm.weight"));
+                    let kn_w = read_v(&format!("blk.{l}.attn_k_norm.weight"));
+
+                    let mut q_cur = vec![0.0f32; heads * head_dim];
+                    for hi in 0..heads {
+                        let mut qh = rmsnorm(&q_raw[hi * head_dim..(hi + 1) * head_dim], &qn_w);
+                        rope_neox(&mut qh, pos);
+                        q_cur[hi * head_dim..(hi + 1) * head_dim].copy_from_slice(&qh);
+                    }
+                    let mut k_cur = vec![0.0f32; kv_heads * head_dim];
+                    for kvh in 0..kv_heads {
+                        let mut kh = rmsnorm(&k_raw[kvh * head_dim..(kvh + 1) * head_dim], &kn_w);
+                        rope_neox(&mut kh, pos);
+                        k_cur[kvh * head_dim..(kvh + 1) * head_dim].copy_from_slice(&kh);
+                    }
+                    k_hist[l].push(k_cur);
+                    v_hist[l].push(v_cur);
+
+                    let per_head_active: Vec<Vec<usize>> = if l == 1 {
+                        let ik_raw =
+                            matvec(&read_v("blk.1.indexer.k_proj.weight"), &h, idx_dim, hidden);
+                        let mut ik = rmsnorm(&ik_raw, &read_v("blk.1.indexer.k_norm.weight"));
+                        rope_neox(&mut ik, pos);
+                        idx_k_hist.push(ik);
+
+                        let iq_raw = matvec(
+                            &read_v("blk.1.indexer.q_proj.weight"),
+                            &h,
+                            kv_heads * idx_dim,
+                            hidden,
+                        );
+                        let iq_nw = read_v("blk.1.indexer.q_norm.weight");
+                        let cur_blk = pos / idx_block_size;
+                        let nblk = cur_blk + 1;
+                        if use_msa && nblk > idx_top_k {
+                            (0..kv_heads)
+                                .map(|kvh| {
+                                    let mut iq = rmsnorm(
+                                        &iq_raw[kvh * idx_dim..(kvh + 1) * idx_dim],
+                                        &iq_nw,
+                                    );
+                                    rope_neox(&mut iq, pos);
+                                    let mut bsc: Vec<(usize, f32)> = (0..nblk)
+                                        .map(|b| {
+                                            let p0 = b * idx_block_size;
+                                            let p1 = ((b + 1) * idx_block_size).min(pos + 1);
+                                            let mut mx = f32::NEG_INFINITY;
+                                            for kp in &idx_k_hist[p0..p1] {
+                                                let dot: f32 =
+                                                    iq.iter().zip(kp).map(|(a, b)| a * b).sum();
+                                                if dot > mx {
+                                                    mx = dot;
+                                                }
+                                            }
+                                            if cur_blk >= b && (cur_blk - b) < idx_local_blocks {
+                                                mx += 1e30f32;
+                                            }
+                                            (b, mx)
+                                        })
+                                        .collect();
+                                    bsc.sort_by(|a, b| {
+                                        b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                                    });
+                                    bsc.truncate(idx_top_k);
+                                    let mut blks: Vec<usize> =
+                                        bsc.into_iter().map(|(b, _)| b).collect();
+                                    blks.sort_unstable();
+                                    let mut pos_list = Vec::new();
+                                    for b in blks {
+                                        let p0 = b * idx_block_size;
+                                        let p1 = ((b + 1) * idx_block_size).min(pos + 1);
+                                        for p in p0..p1 {
+                                            pos_list.push(p);
+                                        }
+                                    }
+                                    pos_list
+                                })
+                                .collect()
+                        } else {
+                            vec![(0..=pos).collect(); kv_heads]
+                        }
+                    } else {
+                        vec![(0..=pos).collect(); kv_heads]
+                    };
+
+                    let mut attn_out = vec![0.0f32; heads * head_dim];
+                    for hi in 0..heads {
+                        let kvh = hi / gqa;
+                        let active = &per_head_active[kvh];
+                        let qh = &q_cur[hi * head_dim..(hi + 1) * head_dim];
+                        let mut scores: Vec<f32> = active
+                            .iter()
+                            .map(|&p| {
+                                let kh = &k_hist[l][p][kvh * head_dim..(kvh + 1) * head_dim];
+                                qh.iter().zip(kh).map(|(a, b)| a * b).sum::<f32>() * attn_scale
+                            })
+                            .collect();
+                        let mx = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                        let mut sum = 0.0f32;
+                        for s in &mut scores {
+                            *s = (*s - mx).exp();
+                            sum += *s;
+                        }
+                        let dst = &mut attn_out[hi * head_dim..(hi + 1) * head_dim];
+                        for (&p, &sc) in active.iter().zip(&scores) {
+                            let w = sc / sum;
+                            let vh = &v_hist[l][p][kvh * head_dim..(kvh + 1) * head_dim];
+                            for d in 0..head_dim {
+                                dst[d] += w * vh[d];
+                            }
+                        }
+                    }
+                    let o = matvec(
+                        &read_v(&format!("blk.{l}.attn_output.weight")),
+                        &attn_out,
+                        hidden,
+                        heads * head_dim,
+                    );
+                    for (xi, oi) in x.iter_mut().zip(o) {
+                        *xi += oi;
+                    }
+
+                    let h2 = rmsnorm(&x, &read_v(&format!("blk.{l}.ffn_norm.weight")));
+                    if l == 0 {
+                        let g = matvec(&read_v("blk.0.ffn_gate.weight"), &h2, ffn_w, hidden);
+                        let u = matvec(&read_v("blk.0.ffn_up.weight"), &h2, ffn_w, hidden);
+                        let mid = swiglu_oai(&g, &u);
+                        let d = matvec(&read_v("blk.0.ffn_down.weight"), &mid, hidden, ffn_w);
+                        for (xi, di) in x.iter_mut().zip(d) {
+                            *xi += di;
+                        }
+                    } else {
+                        let rlog = matvec(&read_v("blk.1.ffn_gate_inp.weight"), &h2, n_exp, hidden);
+                        let bias = read_v("blk.1.exp_probs_b.bias");
+                        let sig: Vec<f32> = rlog.iter().map(|v| 1.0 / (1.0 + (-v).exp())).collect();
+                        let mut order: Vec<usize> = (0..n_exp).collect();
+                        order.sort_by(|&a, &b| (sig[b] + bias[b]).total_cmp(&(sig[a] + bias[a])));
+                        order.truncate(n_used);
+                        let sum: f32 = order.iter().map(|&e| sig[e]).sum();
+                        let gw_all = read_v("blk.1.ffn_gate_exps.weight");
+                        let uw_all = read_v("blk.1.ffn_up_exps.weight");
+                        let dw_all = read_v("blk.1.ffn_down_exps.weight");
+                        for &e in &order {
+                            let w = (sig[e] / sum) * weights_scale;
+                            let g = matvec(
+                                &gw_all[e * exp_w * hidden..(e + 1) * exp_w * hidden],
+                                &h2,
+                                exp_w,
+                                hidden,
+                            );
+                            let u = matvec(
+                                &uw_all[e * exp_w * hidden..(e + 1) * exp_w * hidden],
+                                &h2,
+                                exp_w,
+                                hidden,
+                            );
+                            let mid = swiglu_oai(&g, &u);
+                            let d = matvec(
+                                &dw_all[e * hidden * exp_w..(e + 1) * hidden * exp_w],
+                                &mid,
+                                hidden,
+                                exp_w,
+                            );
+                            for (xi, di) in x.iter_mut().zip(d) {
+                                *xi += w * di;
+                            }
+                        }
+                        let sg = matvec(&read_v("blk.1.ffn_gate_shexp.weight"), &h2, exp_w, hidden);
+                        let su = matvec(&read_v("blk.1.ffn_up_shexp.weight"), &h2, exp_w, hidden);
+                        let smid = swiglu_oai(&sg, &su);
+                        let sd =
+                            matvec(&read_v("blk.1.ffn_down_shexp.weight"), &smid, hidden, exp_w);
+                        for (xi, di) in x.iter_mut().zip(sd) {
+                            *xi += di;
+                        }
+                    }
+                }
+                let xn = rmsnorm(&x, &out_norm);
+                last_logits = matvec(&out_w, &xn, vocab, hidden);
+            }
+            last_logits
+        };
+
+        let expected = run_cpu(true);
+        let dense_baseline = run_cpu(false);
+        let sparse_delta = expected
+            .iter()
+            .zip(&dense_baseline)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            sparse_delta > 1e-3,
+            "minimax-m3 MSA must genuinely prune blocks vs dense GQA (delta={sparse_delta})"
+        );
+
+        let capacity = 32usize;
+        for (kv, tol) in [
+            (KvCache::F32, 1e-4f32),
+            (KvCache::F16, 2e-2f32),
+            (KvCache::Q8_0, 5e-2f32),
+        ] {
+            let opts = EngineOptions {
+                kv,
+                gemm_f16_operands: false,
+                ..Default::default()
+            };
+            let plan = alloc_plan_with(&graph, &src, capacity, opts).unwrap();
+            let model = EngineModel::load_with(
+                Qwen35Gpu::open().unwrap(),
+                graph.clone(),
+                &src,
+                capacity,
+                plan.total(),
+                opts,
+            )
+            .unwrap();
+            assert_eq!(
+                model.allocated_bytes(),
+                plan.total(),
+                "minimax-m3 MSA {kv:?} ledger == plan"
+            );
+
+            let mut seq_out = Vec::new();
+            for &tok in &tokens {
+                model.forward_token(tok, &mut seq_out).unwrap();
+            }
+            let diff = seq_out
+                .iter()
+                .zip(&expected)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                diff < tol,
+                "minimax-m3 MSA {kv:?} decode vs CPU oracle max_diff={diff} >= {tol}"
+            );
+
+            model.reset().unwrap();
+            let mut chunk_out = Vec::new();
+            model
+                .prefill_chunk(&tokens[..5], false, &mut chunk_out)
+                .unwrap();
+            for &tok in &tokens[5..] {
+                model.forward_token(tok, &mut chunk_out).unwrap();
+            }
+            let sc_diff = seq_out
+                .iter()
+                .zip(&chunk_out)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                sc_diff < 1e-3,
+                "minimax-m3 MSA {kv:?} chunk prefill vs seq max_diff={sc_diff}"
+            );
+        }
+
+        // StreamedMoe verification
+        let slot_bytes = (hidden * exp_w * 4 * 3) as u64;
+        let s_opts = EngineOptions {
+            kv: KvCache::F32,
+            gemm_f16_operands: false,
+            expert_cache_bytes: Some(slot_bytes * 2),
+            ..Default::default()
+        };
+        let s_plan = alloc_plan_with(&graph, &src, capacity, s_opts).unwrap();
+        let f2 = std::fs::File::open(&path).unwrap();
+        let s_model = EngineModel::load_with_streamed(
+            Qwen35Gpu::open().unwrap(),
+            graph,
+            Box::new(super::super::GgufWeights::with_inspection(&f2, &insp).unwrap()),
+            capacity,
+            s_plan.total(),
+            s_opts,
+        )
+        .unwrap();
+        assert_eq!(
+            s_model.allocated_bytes(),
+            s_plan.total(),
+            "minimax-m3 MSA StreamedMoe ledger == plan"
+        );
+        let mut s_out = Vec::new();
+        for &tok in &tokens {
+            s_model.forward_token(tok, &mut s_out).unwrap();
+        }
+        let st_diff = s_out
+            .iter()
+            .zip(&expected)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            st_diff < 1e-4,
+            "minimax-m3 MSA StreamedMoe vs oracle max_diff={st_diff}"
         );
     }
 }

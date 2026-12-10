@@ -1,0 +1,53 @@
+{
+  "schema_version": 2,
+  "id": "minimax-m3",
+  "display_name": "MiniMax-M3 MSA MoE (GGUF)",
+  "family": "minimax-m3",
+  "architecture": "minimax-m3",
+  "traits": {
+    "dense": false,
+    "moe": true,
+    "hybrid_linear_attention": false,
+    "ternary_quantized": false
+  },
+  "status": "implemented",
+  "certification": {
+    "state": "unmeasured",
+    "notes": [
+      "MiniMax-M3 (428B-A23B): GQA with per-head QK-norm, partial NeoX RoPE, MiniMax Sparse Attention (MSA) per-KV-head block-max indexer, leading dense SwiGLU-OAI layers, and sigmoid/softmax SwiGLU-OAI routed MoE + shared expert."
+    ]
+  },
+  "required_kernels": ["K01", "K02", "K03", "K08"],
+  "required_transforms": [],
+  "metadata_requirements": [
+    { "key": "general.architecture", "kind": "string", "required": true },
+    { "key": "minimax-m3.block_count", "kind": "u32", "required": true },
+    { "key": "minimax-m3.context_length", "kind": "u32", "required": true },
+    { "key": "minimax-m3.embedding_length", "kind": "u32", "required": true },
+    { "key": "minimax-m3.attention.head_count", "kind": "u32", "required": true },
+    { "key": "minimax-m3.attention.head_count_kv", "kind": "u32", "required": true },
+    { "key": "minimax-m3.attention.indexer.head_count", "kind": "u32", "required": true },
+    { "key": "minimax-m3.attention.indexer.key_length", "kind": "u32", "required": true },
+    { "key": "minimax-m3.attention.indexer.top_k", "kind": "u32", "required": true },
+    { "key": "minimax-m3.attention.indexer.block_size", "kind": "u32", "required": true },
+    { "key": "minimax-m3.attention.indexer.local_blocks", "kind": "u32", "required": true },
+    { "key": "minimax-m3.expert_count", "kind": "u32", "required": true },
+    { "key": "minimax-m3.expert_used_count", "kind": "u32", "required": true },
+    { "key": "tokenizer.ggml.tokens", "kind": "array", "required": true }
+  ],
+  "kv": {
+    "layers_key": "minimax-m3.block_count",
+    "head_count_key": "minimax-m3.attention.head_count",
+    "kv_head_count_key": "minimax-m3.attention.head_count_kv",
+    "embedding_key": "minimax-m3.embedding_length",
+    "key_length_key": "minimax-m3.attention.key_length",
+    "value_length_key": "minimax-m3.attention.value_length"
+  },
+  "expert_meta": {
+    "count_key": "minimax-m3.expert_count",
+    "used_key": "minimax-m3.expert_used_count"
+  },
+  "notes": [
+    "MiniMax-M3 uses MiniMax Sparse Attention (MSA) block-max selection per GQA KV head with local-force bias and SwiGLU-OAI(1.702, 7.0) on leading dense, routed MoE, and shared expert FFNs."
+  ]
+}
