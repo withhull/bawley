@@ -13,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 rust-version = "1.96"
 license = "Apache-2.0"
@@ -23,14 +23,14 @@ readme = "README.md"
 description = "Run Qwen, Llama, Gemma, Mistral, and other open-weight models locally on Apple Silicon Macs"
 
 [workspace.dependencies]
-bawley-manifest = { path = "crates/manifest", version = "0.2.2" }
-bawley-backend = { path = "crates/backend", version = "0.2.2" }
-bawley-core = { path = "crates/core", version = "0.2.2" }
-bawley-llamaref = { path = "crates/llamaref", version = "0.2.2" }
-bawley-planner = { path = "crates/planner", version = "0.2.2" }
-bawley-metal = { path = "crates/metal", version = "0.2.2" }
-bawley-store = { path = "crates/store", version = "0.2.2" }
-bawley-supervisor = { path = "crates/supervisor", version = "0.2.2" }
+bawley-manifest = { path = "crates/manifest", version = "0.2.3" }
+bawley-backend = { path = "crates/backend", version = "0.2.3" }
+bawley-core = { path = "crates/core", version = "0.2.3" }
+bawley-llamaref = { path = "crates/llamaref", version = "0.2.3" }
+bawley-planner = { path = "crates/planner", version = "0.2.3" }
+bawley-metal = { path = "crates/metal", version = "0.2.3" }
+bawley-store = { path = "crates/store", version = "0.2.3" }
+bawley-supervisor = { path = "crates/supervisor", version = "0.2.3" }
 
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0"
