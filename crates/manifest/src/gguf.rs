@@ -78,6 +78,20 @@ impl GgufValue {
         }
     }
 
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            GgufValue::I8(v) => Some(*v as i64),
+            GgufValue::I16(v) => Some(*v as i64),
+            GgufValue::I32(v) => Some(*v as i64),
+            GgufValue::I64(v) => Some(*v),
+            GgufValue::U8(v) => Some(*v as i64),
+            GgufValue::U16(v) => Some(*v as i64),
+            GgufValue::U32(v) => Some(*v as i64),
+            GgufValue::U64(v) => i64::try_from(*v).ok(),
+            _ => None,
+        }
+    }
+
     pub fn as_str(&self) -> Option<&str> {
         match self {
             GgufValue::String(s) => Some(s),

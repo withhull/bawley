@@ -261,6 +261,8 @@ impl InferenceBackend for BawleyCore {
                 "deepseek".to_string(),
                 "deepseek2".to_string(),
                 "deepseek32".to_string(),
+                "deepseek4".to_string(),
+                "deepseek41".to_string(),
                 "glm4".to_string(),
                 "glm4moe".to_string(),
                 "glm-dsa".to_string(),
@@ -627,6 +629,8 @@ impl InferenceBackend for BawleyCore {
                     | "deepseek"
                     | "deepseek2"
                     | "deepseek32"
+                    | "deepseek4"
+                    | "deepseek41"
                     | "glm4"
                     | "glm4moe"
                     | "glm-dsa"
@@ -2584,6 +2588,8 @@ impl BawleyCore {
             "deepseek" => crate::engine::adapters::deepseek(insp)?,
             "deepseek2" => crate::engine::adapters::deepseek2(insp)?,
             "deepseek32" => crate::engine::adapters::deepseek32(insp)?,
+            "deepseek4" => crate::engine::adapters::deepseek4(insp)?,
+            "deepseek41" => crate::engine::adapters::deepseek41(insp)?,
             "glm4" => crate::engine::adapters::glm4(insp)?,
             "glm4moe" => crate::engine::adapters::glm4moe(insp)?,
             "glm-dsa" => crate::engine::adapters::glm_dsa(insp)?,

@@ -87,6 +87,10 @@ pub struct SinkhornHcSpec {
     pub hc_count: usize,
     pub sinkhorn_iters: usize,
     pub hc_eps: f32,
+    /// Single-pass lagged pre-mix (`deepseek41`): collapses using the previous
+    /// sub-block's `pre` weights (or copy 0 on layer 0 attn) while saving this
+    /// sub-block's `pre` weights for the next sub-block.
+    pub lagged_pre: bool,
 }
 
 /// Hyper-connection mixer variant for a layer's attention or FFN sub-block.
@@ -104,6 +108,18 @@ pub enum HcHeadSpec {
     /// Arithmetic mean across all `hc_count` streams (`glm5-next` `build_hc_mean`),
     /// followed by `final_norm` (`output_norm`).
     Mean,
+    /// DeepSeek-V4 learned Sinkhorn head mixer (`output_hc_{fn,base,scale}`),
+    /// followed by `final_norm` (`output_norm`).
+    SinkhornHead {
+        fn_proj: Tensor,
+        base: Tensor,
+        scale: Tensor,
+        hc_count: usize,
+        hc_eps: f32,
+    },
+    /// DeepSeek-V4.1 lagged single-pass collapse using the final FFN's `pre`
+    /// weights, followed by `final_norm` (`output_norm`).
+    LaggedPre,
 }
 
 /// Off-GPU Per-Layer N-Gram Embedding (PLE / Engram) module (`qwen4exp`):
@@ -445,6 +461,112 @@ pub struct KdaSpec {
     pub gate_lower_bound: Option<f32>,
 }
 
+/// DeepSeek-V4.1 global off-GPU multi-layer Engram PLE table (`deepseek41.cpp`):
+/// `per_layer_token_embd.weight` stays off-GPU (zero VRAM) and is lazily read
+/// per Engram layer via exact `engram_hash` with `engram_token_map`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Dsv41EngramGlobalSpec {
+    pub table: Tensor,
+    pub ngram_size: usize,
+    pub heads_per_ngram: usize,
+    pub head_dim: usize,
+    pub pad_id: usize,
+    pub token_map: Vec<i32>,
+    pub multipliers: Vec<u64>,
+    pub head_offsets: Vec<u32>,
+    pub head_vocab_sizes: Vec<u32>,
+}
+
+/// Per-layer DeepSeek-V4.1 Engram gated residual injection (`deepseek41.cpp`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Dsv41EngramLayerSpec {
+    pub module_idx: usize,
+    pub engram_kv: Tensor,
+    pub engram_gate: Tensor,
+}
+
+/// Compressed KV + sparse indexer configuration for a DeepSeek-V4 / V4.1 attention layer.
+#[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
+pub enum Dsv4CompSpec {
+    /// Raw SWA window only (`compress_ratio == 0`).
+    None,
+    /// DeepSeek-V4.1 (`ratio` 1 or 2) with shared KV source `kv_src`, shared
+    /// top-k source `topk_src`, and optional 2-level candidate block selection.
+    V41 {
+        ratio: usize,
+        kv_src: usize,
+        topk_src: usize,
+        /// Present when `kv_src == layer_idx`:
+        comp_wkv: Option<Tensor>,
+        comp_wgate: Option<Tensor>,
+        comp_norm: Option<Tensor>,
+        idx_k: Option<Tensor>,
+        idx_k_norm: Option<Tensor>,
+        /// Present when `topk_src == layer_idx`:
+        idx_q_b: Option<Tensor>,
+        idx_proj: Option<Tensor>,
+        idx_n_head: usize,
+        idx_head_dim: usize,
+        idx_top_k: usize,
+        cand_src: Option<usize>,
+        cand_topk_blocks: usize,
+        cand_block_size: usize,
+    },
+    /// DeepSeek-V4 HCA non-overlapping compression (`ratio == 128`, dense over all HCA rows).
+    V4Hca {
+        ratio: usize,
+        comp_wkv: Tensor,
+        comp_wgate: Tensor,
+        comp_ape: Tensor,
+        comp_norm: Tensor,
+    },
+    /// DeepSeek-V4 CSA+LID 2x-overlap compression (`ratio == 4`, top-K via LID indexer).
+    V4CsaLid {
+        ratio: usize,
+        comp_wkv: Tensor,
+        comp_wgate: Tensor,
+        comp_ape: Tensor,
+        comp_norm: Tensor,
+        lid_wkv: Tensor,
+        lid_wgate: Tensor,
+        lid_ape: Tensor,
+        lid_norm: Tensor,
+        idx_q_b: Tensor,
+        idx_proj: Tensor,
+        idx_n_head: usize,
+        idx_head_dim: usize,
+        idx_top_k: usize,
+    },
+}
+
+/// DeepSeek-V4 / V4.1 single-head unified-KV attention with LoRA Q (`wq_a/wq_b`),
+/// trailing-offset NORM RoPE + De-RoPE, per-head `attn_sinks`, grouped LoRA output
+/// (`wo_a/wo_b`), sliding-window raw KV, and optional compressed KV + DSA indexer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Dsv4AttnSpec {
+    pub layer_idx: usize,
+    pub q_a: Tensor,
+    pub q_a_norm: Tensor,
+    pub q_b: Tensor,
+    pub kv: Tensor,
+    pub kv_norm: Tensor,
+    pub attn_sinks: Tensor,
+    pub wo_a: Tensor,
+    pub wo_b: Tensor,
+    pub q_lora_rank: usize,
+    pub heads: usize,
+    pub head_dim: usize,
+    pub rope_dims: usize,
+    pub rope_base: f32,
+    pub o_groups: usize,
+    pub o_lora_rank: usize,
+    pub window: usize,
+    /// Per-head unweighted RMSNorm on Q before RoPE (`true` on `deepseek4`, `false` on `deepseek41`).
+    pub q_rmsnorm: bool,
+    pub comp: Dsv4CompSpec,
+}
+
 /// The token mixer of a layer.
 #[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::large_enum_variant)]
@@ -454,6 +576,7 @@ pub enum MixerSpec {
     Mla(MlaSpec),
     Inkling2(Inkling2AttnSpec),
     Kda(KdaSpec),
+    Dsv4Attn(Dsv4AttnSpec),
 }
 
 /// Optional shared expert accompanying a routed MoE block (e.g. Qwen3.5-MoE, Gemma 4 26B-A4B).
@@ -491,6 +614,8 @@ pub enum MoeGating {
     Sigmoid,
     /// Top-K selected from raw logits, then `weights = softmax(topk_logits)` (`gpt-oss`).
     SoftmaxTopK,
+    /// `probs = sqrt(softplus(logits))` (`deepseek4`, `deepseek41`).
+    SqrtSoftplus,
 }
 
 /// MoE expert FFN gate activation.
@@ -570,6 +695,9 @@ pub enum FfnSpec {
         /// runs on `rmsnorm(x_residual) * (1/sqrt(hidden)) * router_scale`
         /// instead of `post_norm(x_residual)`.
         router_scale: Option<Tensor>,
+        /// Optional token-ID-to-expert-IDs hash routing table `{expert_used, vocab}`
+        /// (`deepseek4` `blk.{l}.ffn_gate_tid2eid.weight` on leading hash layers).
+        tid2eid: Option<Tensor>,
         gate_up: MoeGateUpSpec,
         down_exps: Tensor,
         gate_exps_bias: Option<Tensor>,
@@ -717,6 +845,8 @@ pub struct LayerSpec {
     pub ffn_out_norm: Option<Tensor>,
     /// Optional Gemma 4 per-layer embedding gated residual block.
     pub gemma4_ple_layer: Option<Gemma4PleLayerSpec>,
+    /// Optional DeepSeek-V4.1 per-layer Engram gated residual block.
+    pub dsv41_engram_layer: Option<Dsv41EngramLayerSpec>,
     /// Optional scalar residual output multiplier `[1]` (`gemma4` `layer_output_scale.weight`).
     pub out_scale: Option<Tensor>,
 }
@@ -770,6 +900,8 @@ pub struct ModelGraph {
     pub ple: Option<PleSpec>,
     /// Optional Gemma 4 global Per-Layer Embedding projection (`gemma4`).
     pub gemma4_ple: Option<Gemma4PleGlobalSpec>,
+    /// Optional DeepSeek-V4.1 global off-GPU multi-layer Engram PLE (`deepseek41`).
+    pub dsv41_engram: Option<Dsv41EngramGlobalSpec>,
     /// Output projection; the embedding itself when the artifact ties them.
     pub head: Tensor,
     /// Optional unpadded vocabulary length (`inkling2` `vocab_size_unpadded`):

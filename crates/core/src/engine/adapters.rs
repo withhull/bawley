@@ -2,10 +2,10 @@
 //! adapter only describes; it never executes.
 
 use super::graph::{
-    AttentionSpec, FfnSpec, GatedDeltaNetSpec, GluActivation, HcBlockSpec, HcHeadSpec,
-    HyperConnDownSpec, HyperConnSpec, LayerSpec, MixerSpec, ModelGraph, MoeActivation,
-    MoeGateUpSpec, MoeGating, MtpSpec, PleSpec, QsaIndexerSpec, SharedExpertSpec, SinkhornHcSpec,
-    Tensor,
+    AttentionSpec, Dsv41EngramGlobalSpec, Dsv41EngramLayerSpec, Dsv4AttnSpec, Dsv4CompSpec,
+    FfnSpec, GatedDeltaNetSpec, GluActivation, HcBlockSpec, HcHeadSpec, HyperConnDownSpec,
+    HyperConnSpec, LayerSpec, MixerSpec, ModelGraph, MoeActivation, MoeGateUpSpec, MoeGating,
+    MtpSpec, PleSpec, QsaIndexerSpec, SharedExpertSpec, SinkhornHcSpec, Tensor,
 };
 use crate::model::{Qwen3Config, TensorNames};
 use crate::qwen35::{Qwen35AttentionTensors, Qwen35Config, Qwen35Layout};
@@ -116,6 +116,7 @@ fn qwen35_layer(cfg: &Qwen35Config, layer: &crate::qwen35::Qwen35Layer) -> Layer
         },
         ffn_out_norm: None,
         gemma4_ple_layer: None,
+        dsv41_engram_layer: None,
         out_scale: None,
     }
 }
@@ -142,6 +143,7 @@ fn qwen35_graph(
         hc_head: None,
         ple: None,
         gemma4_ple: None,
+        dsv41_engram: None,
         head: layout
             .output
             .as_ref()
@@ -224,6 +226,7 @@ pub fn qwen3(cfg: &Qwen3Config, names: &TensorNames, insp: &GgufInspection) -> R
             },
             ffn_out_norm: None,
             gemma4_ple_layer: None,
+            dsv41_engram_layer: None,
             out_scale: None,
         });
     }
@@ -248,6 +251,7 @@ pub fn qwen3(cfg: &Qwen3Config, names: &TensorNames, insp: &GgufInspection) -> R
             None => embedding,
         },
         gemma4_ple: None,
+        dsv41_engram: None,
         vocab_unpadded: None,
         final_logit_softcap: None,
         mtp: None,
@@ -388,6 +392,7 @@ pub fn gemma3(insp: &GgufInspection) -> Result<ModelGraph> {
             },
             ffn_out_norm: Some(index(&p("post_ffw_norm"))?),
             gemma4_ple_layer: None,
+            dsv41_engram_layer: None,
             out_scale: None,
         });
     }
@@ -408,6 +413,7 @@ pub fn gemma3(insp: &GgufInspection) -> Result<ModelGraph> {
         ple: None,
         head: embedding,
         gemma4_ple: None,
+        dsv41_engram: None,
         vocab_unpadded: None,
         final_logit_softcap: None,
         mtp: None,
@@ -651,6 +657,7 @@ pub fn gemma4(insp: &GgufInspection) -> Result<ModelGraph> {
                 router,
                 router_bias: None,
                 router_scale: Some(index(&format!("blk.{l}.ffn_gate_inp.scale"))?),
+                tid2eid: None,
                 gate_up,
                 down_exps,
                 gate_exps_bias: None,
@@ -737,6 +744,7 @@ pub fn gemma4(insp: &GgufInspection) -> Result<ModelGraph> {
             ffn,
             ffn_out_norm: Some(index(&pw("post_ffw_norm"))?),
             gemma4_ple_layer,
+            dsv41_engram_layer: None,
             out_scale: find(&pw("layer_output_scale")),
         });
     }
@@ -758,6 +766,7 @@ pub fn gemma4(insp: &GgufInspection) -> Result<ModelGraph> {
         ple: None,
         head,
         gemma4_ple,
+        dsv41_engram: None,
         vocab_unpadded: None,
         final_logit_softcap,
         mtp: None,
@@ -905,6 +914,7 @@ pub fn llama(insp: &GgufInspection) -> Result<ModelGraph> {
             },
             ffn_out_norm: None,
             gemma4_ple_layer: None,
+            dsv41_engram_layer: None,
             out_scale: None,
         });
     }
@@ -924,6 +934,7 @@ pub fn llama(insp: &GgufInspection) -> Result<ModelGraph> {
         hc_head: None,
         ple: None,
         gemma4_ple: None,
+        dsv41_engram: None,
         head,
         vocab_unpadded: None,
         final_logit_softcap: None,
@@ -1072,6 +1083,7 @@ pub fn qwen2(insp: &GgufInspection) -> Result<ModelGraph> {
             },
             ffn_out_norm: None,
             gemma4_ple_layer: None,
+            dsv41_engram_layer: None,
             out_scale: None,
         });
     }
@@ -1091,6 +1103,7 @@ pub fn qwen2(insp: &GgufInspection) -> Result<ModelGraph> {
         hc_head: None,
         ple: None,
         gemma4_ple: None,
+        dsv41_engram: None,
         head,
         vocab_unpadded: None,
         final_logit_softcap: None,
@@ -1222,6 +1235,7 @@ pub fn qwen3moe(insp: &GgufInspection) -> Result<ModelGraph> {
                 router,
                 router_bias: None,
                 router_scale: None,
+                tid2eid: None,
                 gate_up,
                 down_exps: index(&p("ffn_down_exps"))?,
                 gate_exps_bias: None,
@@ -1290,6 +1304,7 @@ pub fn qwen3moe(insp: &GgufInspection) -> Result<ModelGraph> {
             ffn,
             ffn_out_norm: None,
             gemma4_ple_layer: None,
+            dsv41_engram_layer: None,
             out_scale: None,
         });
     }
@@ -1309,6 +1324,7 @@ pub fn qwen3moe(insp: &GgufInspection) -> Result<ModelGraph> {
         hc_head: None,
         ple: None,
         gemma4_ple: None,
+        dsv41_engram: None,
         head,
         vocab_unpadded: None,
         final_logit_softcap: None,
@@ -1512,6 +1528,7 @@ pub fn qwen35moe(insp: &GgufInspection) -> Result<ModelGraph> {
             router,
             router_bias: None,
             router_scale: None,
+            tid2eid: None,
             gate_up,
             down_exps,
             gate_exps_bias: None,
@@ -1608,6 +1625,7 @@ pub fn qwen35moe(insp: &GgufInspection) -> Result<ModelGraph> {
             ffn: build_moe_ffn(l)?,
             ffn_out_norm: None,
             gemma4_ple_layer: None,
+            dsv41_engram_layer: None,
             out_scale: None,
         });
     }
@@ -1642,6 +1660,7 @@ pub fn qwen35moe(insp: &GgufInspection) -> Result<ModelGraph> {
                 ffn: build_moe_ffn(l)?,
                 ffn_out_norm: None,
                 gemma4_ple_layer: None,
+                dsv41_engram_layer: None,
                 out_scale: None,
             },
             final_norm,
@@ -1666,6 +1685,7 @@ pub fn qwen35moe(insp: &GgufInspection) -> Result<ModelGraph> {
         hc_head: None,
         ple: None,
         gemma4_ple: None,
+        dsv41_engram: None,
         head,
         vocab_unpadded: None,
         final_logit_softcap: None,
@@ -2113,6 +2133,7 @@ pub fn qwen4exp(insp: &GgufInspection) -> Result<ModelGraph> {
                 router,
                 router_bias: None,
                 router_scale: None,
+                tid2eid: None,
                 gate_up,
                 down_exps: index(&p("ffn_down_exps.weight"))?,
                 gate_exps_bias: None,
@@ -2155,6 +2176,7 @@ pub fn qwen4exp(insp: &GgufInspection) -> Result<ModelGraph> {
             ffn,
             ffn_out_norm: None,
             gemma4_ple_layer: None,
+            dsv41_engram_layer: None,
             out_scale: None,
         });
     }
@@ -2175,6 +2197,7 @@ pub fn qwen4exp(insp: &GgufInspection) -> Result<ModelGraph> {
         hc_head: Some(HcHeadSpec::Qwen4(hc_head)),
         ple,
         gemma4_ple: None,
+        dsv41_engram: None,
         head,
         vocab_unpadded: None,
         final_logit_softcap: None,
@@ -2314,6 +2337,7 @@ pub fn qwen2moe(insp: &GgufInspection) -> Result<ModelGraph> {
             router: index(&pw("ffn_gate_inp"))?,
             router_bias: None,
             router_scale: None,
+            tid2eid: None,
             gate_up,
             down_exps: index(&pw("ffn_down_exps"))?,
             gate_exps_bias: None,
@@ -2369,6 +2393,7 @@ pub fn qwen2moe(insp: &GgufInspection) -> Result<ModelGraph> {
             ffn,
             ffn_out_norm: None,
             gemma4_ple_layer: None,
+            dsv41_engram_layer: None,
             out_scale: None,
         });
     }
@@ -2388,6 +2413,7 @@ pub fn qwen2moe(insp: &GgufInspection) -> Result<ModelGraph> {
         hc_head: None,
         ple: None,
         gemma4_ple: None,
+        dsv41_engram: None,
         head,
         vocab_unpadded: None,
         final_logit_softcap: None,
@@ -2539,6 +2565,7 @@ pub fn deepseek(insp: &GgufInspection) -> Result<ModelGraph> {
                 router: index(&pw("ffn_gate_inp"))?,
                 router_bias: None,
                 router_scale: None,
+                tid2eid: None,
                 gate_up,
                 down_exps: index(&pw("ffn_down_exps"))?,
                 gate_exps_bias: None,
@@ -2595,6 +2622,7 @@ pub fn deepseek(insp: &GgufInspection) -> Result<ModelGraph> {
             ffn,
             ffn_out_norm: None,
             gemma4_ple_layer: None,
+            dsv41_engram_layer: None,
             out_scale: None,
         });
     }
@@ -2614,6 +2642,7 @@ pub fn deepseek(insp: &GgufInspection) -> Result<ModelGraph> {
         hc_head: None,
         ple: None,
         gemma4_ple: None,
+        dsv41_engram: None,
         head,
         vocab_unpadded: None,
         final_logit_softcap: None,
@@ -2750,6 +2779,7 @@ pub fn glm4(insp: &GgufInspection) -> Result<ModelGraph> {
             ffn,
             ffn_out_norm: Some(index(&pw("post_ffw_norm"))?),
             gemma4_ple_layer: None,
+            dsv41_engram_layer: None,
             out_scale: None,
         });
     }
@@ -2769,6 +2799,7 @@ pub fn glm4(insp: &GgufInspection) -> Result<ModelGraph> {
         hc_head: None,
         ple: None,
         gemma4_ple: None,
+        dsv41_engram: None,
         head,
         vocab_unpadded: None,
         final_logit_softcap: None,
@@ -2936,6 +2967,7 @@ pub fn glm4moe(insp: &GgufInspection) -> Result<ModelGraph> {
                 router: index(&pw("ffn_gate_inp"))?,
                 router_bias: None,
                 router_scale: None,
+                tid2eid: None,
                 gate_up,
                 down_exps: index(&pw("ffn_down_exps"))?,
                 gate_exps_bias: None,
@@ -3001,6 +3033,7 @@ pub fn glm4moe(insp: &GgufInspection) -> Result<ModelGraph> {
             ffn,
             ffn_out_norm: None,
             gemma4_ple_layer: None,
+            dsv41_engram_layer: None,
             out_scale: None,
         });
     }
@@ -3020,6 +3053,7 @@ pub fn glm4moe(insp: &GgufInspection) -> Result<ModelGraph> {
         hc_head: None,
         ple: None,
         gemma4_ple: None,
+        dsv41_engram: None,
         head,
         vocab_unpadded: None,
         final_logit_softcap: None,
@@ -3162,6 +3196,7 @@ pub fn gpt_oss(insp: &GgufInspection) -> Result<ModelGraph> {
             router: index(&pw("ffn_gate_inp"))?,
             router_bias: find(&pb("ffn_gate_inp")),
             router_scale: None,
+            tid2eid: None,
             gate_up,
             down_exps: index(&pw("ffn_down_exps"))?,
             gate_exps_bias: find(&pb("ffn_gate_exps")),
@@ -3227,6 +3262,7 @@ pub fn gpt_oss(insp: &GgufInspection) -> Result<ModelGraph> {
             ffn,
             ffn_out_norm: None,
             gemma4_ple_layer: None,
+            dsv41_engram_layer: None,
             out_scale: None,
         });
     }
@@ -3246,6 +3282,7 @@ pub fn gpt_oss(insp: &GgufInspection) -> Result<ModelGraph> {
         hc_head: None,
         ple: None,
         gemma4_ple: None,
+        dsv41_engram: None,
         head,
         vocab_unpadded: None,
         final_logit_softcap: None,
@@ -3404,6 +3441,7 @@ pub fn minimax_m2(insp: &GgufInspection) -> Result<ModelGraph> {
                 router: index(&pw("ffn_gate_inp"))?,
                 router_bias: None,
                 router_scale: None,
+                tid2eid: None,
                 gate_up,
                 down_exps,
                 gate_exps_bias: None,
@@ -3425,6 +3463,7 @@ pub fn minimax_m2(insp: &GgufInspection) -> Result<ModelGraph> {
             },
             ffn_out_norm: None,
             gemma4_ple_layer: None,
+            dsv41_engram_layer: None,
             out_scale: None,
         });
     }
@@ -3446,6 +3485,7 @@ pub fn minimax_m2(insp: &GgufInspection) -> Result<ModelGraph> {
         ple: None,
         head,
         gemma4_ple: None,
+        dsv41_engram: None,
         vocab_unpadded: None,
         final_logit_softcap: None,
         mtp: None,
@@ -3678,6 +3718,7 @@ pub fn minimax_m3(insp: &GgufInspection) -> Result<ModelGraph> {
                 router: index(&pw("ffn_gate_inp"))?,
                 router_bias: None,
                 router_scale: None,
+                tid2eid: None,
                 gate_up,
                 down_exps,
                 gate_exps_bias: None,
@@ -3738,6 +3779,7 @@ pub fn minimax_m3(insp: &GgufInspection) -> Result<ModelGraph> {
             ffn,
             ffn_out_norm: None,
             gemma4_ple_layer: None,
+            dsv41_engram_layer: None,
             out_scale: None,
         });
     }
@@ -3759,6 +3801,7 @@ pub fn minimax_m3(insp: &GgufInspection) -> Result<ModelGraph> {
         ple: None,
         head,
         gemma4_ple: None,
+        dsv41_engram: None,
         vocab_unpadded: None,
         final_logit_softcap: None,
         mtp: None,
@@ -4081,6 +4124,7 @@ fn build_mla_graph(insp: &GgufInspection, arch: &str, dsa_mode: MlaDsaMode) -> R
                 router: index(&pw("ffn_gate_inp"))?,
                 router_bias: None,
                 router_scale: None,
+                tid2eid: None,
                 gate_up,
                 down_exps,
                 gate_exps_bias: None,
@@ -4129,6 +4173,7 @@ fn build_mla_graph(insp: &GgufInspection, arch: &str, dsa_mode: MlaDsaMode) -> R
             ffn,
             ffn_out_norm: None,
             gemma4_ple_layer: None,
+            dsv41_engram_layer: None,
             out_scale: None,
         });
     }
@@ -4150,6 +4195,7 @@ fn build_mla_graph(insp: &GgufInspection, arch: &str, dsa_mode: MlaDsaMode) -> R
         ple: None,
         head,
         gemma4_ple: None,
+        dsv41_engram: None,
         vocab_unpadded: None,
         final_logit_softcap: None,
         mtp: None,
@@ -4475,6 +4521,7 @@ fn build_inkling2_graph(insp: &GgufInspection, arch: &str, looped: bool) -> Resu
                 router: index(&pw("ffn_gate_inp"))?,
                 router_bias: None,
                 router_scale: None,
+                tid2eid: None,
                 gate_up: MoeGateUpSpec::Merged(gate_up_exps),
                 down_exps,
                 gate_exps_bias: None,
@@ -4499,6 +4546,7 @@ fn build_inkling2_graph(insp: &GgufInspection, arch: &str, looped: bool) -> Resu
             },
             ffn_out_norm: None,
             gemma4_ple_layer: None,
+            dsv41_engram_layer: None,
             out_scale: None,
         });
     }
@@ -4520,6 +4568,7 @@ fn build_inkling2_graph(insp: &GgufInspection, arch: &str, looped: bool) -> Resu
         ple: None,
         head,
         gemma4_ple: None,
+        dsv41_engram: None,
         vocab_unpadded: (vocab_unpadded < vocab_padded).then_some(vocab_unpadded),
         final_logit_softcap,
         mtp: None,
@@ -4672,6 +4721,7 @@ pub fn glm5_next(insp: &GgufInspection) -> Result<ModelGraph> {
                 hc_count,
                 sinkhorn_iters,
                 hc_eps,
+                lagged_pre: false,
             }))
         };
 
@@ -4798,6 +4848,7 @@ pub fn glm5_next(insp: &GgufInspection) -> Result<ModelGraph> {
                 router: index(&pw("ffn_gate_inp"))?,
                 router_bias: None,
                 router_scale: None,
+                tid2eid: None,
                 gate_up: MoeGateUpSpec::Split {
                     gate: gate_exps,
                     up: up_exps,
@@ -4846,6 +4897,7 @@ pub fn glm5_next(insp: &GgufInspection) -> Result<ModelGraph> {
             ffn,
             ffn_out_norm: None,
             gemma4_ple_layer: None,
+            dsv41_engram_layer: None,
             out_scale: None,
         });
     }
@@ -4867,6 +4919,937 @@ pub fn glm5_next(insp: &GgufInspection) -> Result<ModelGraph> {
         ple: None,
         head,
         gemma4_ple: None,
+        dsv41_engram: None,
+        vocab_unpadded: None,
+        final_logit_softcap: None,
+        mtp: None,
+        eos_token_id: insp
+            .get_u64("tokenizer.ggml.eos_token_id")
+            .map(|v| v as u32),
+    })
+}
+
+/// DeepSeek-V4 (`deepseek4`): 4-stream Sinkhorn mHC + `hc_head`, single-head
+/// unified-KV attention with LoRA Q (`wq_a/wq_b` + unweighted Q RMSNorm),
+/// trailing-offset NORM RoPE + De-RoPE, per-head `attn_sinks`, grouped LoRA
+/// output (`wo_a/wo_b`), sliding-window raw KV, CSA+LID 2x-overlap (`ratio=4`)
+/// and HCA (`ratio=128`) KV compression, plus `sqrt(softplus)` clamped-SwiGLU
+/// MoE with optional leading `tid2eid` hash-routed layers and shared expert.
+/// Derived verbatim from `llama.cpp/src/models/deepseek4.cpp`.
+pub fn deepseek4(insp: &GgufInspection) -> Result<ModelGraph> {
+    let refuse = |what: String| {
+        BawleyError::new(ErrorCode::UnsupportedArchitecture, what)
+            .with_action("Use a DeepSeek-V4 GGUF artifact (general.architecture = deepseek4).")
+    };
+    let req_u64 = |key: &str| -> Result<usize> {
+        insp.get_u64(key)
+            .map(|v| v as usize)
+            .ok_or_else(|| refuse(format!("deepseek4 artifact is missing {key:?}")))
+    };
+    let req_f32 = |key: &str| -> Result<f32> {
+        insp.get(key)
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32)
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| refuse(format!("deepseek4 artifact is missing finite {key:?}")))
+    };
+    let get_u64_at = |key: &str, l: usize| -> Option<usize> {
+        match insp.get(key) {
+            Some(bawley_manifest::gguf::GgufValue::Array(arr)) => {
+                arr.get(l).and_then(|v| v.as_u64()).map(|v| v as usize)
+            }
+            Some(v) => v.as_u64().map(|v| v as usize),
+            None => None,
+        }
+    };
+    let get_f32_at = |key: &str, l: usize| -> Option<f32> {
+        match insp.get(key) {
+            Some(bawley_manifest::gguf::GgufValue::Array(arr)) => {
+                arr.get(l).and_then(|v| v.as_f64()).map(|v| v as f32)
+            }
+            Some(v) => v.as_f64().map(|v| v as f32),
+            None => None,
+        }
+    };
+    let find = |name: &str| -> Option<Tensor> {
+        insp.tensors
+            .iter()
+            .position(|t| t.name == name)
+            .map(|index| Tensor { index })
+    };
+    let index = |name: &str| -> Result<Tensor> {
+        find(name).ok_or_else(|| refuse(format!("deepseek4 artifact is missing tensor {name:?}")))
+    };
+
+    let block_count = req_u64("deepseek4.block_count")?;
+    let nextn = insp.get_u64("deepseek4.nextn_predict_layers").unwrap_or(0) as usize;
+    let n_layers = if nextn > 0 && block_count > nextn {
+        let n_main = block_count - nextn;
+        if find(&format!("blk.{n_main}.nextn.eh_proj.weight")).is_some() {
+            n_main
+        } else {
+            block_count
+        }
+    } else {
+        block_count
+    };
+    if n_layers == 0 {
+        return Err(refuse("deepseek4 block_count must be > 0".into()));
+    }
+
+    let hidden = req_u64("deepseek4.embedding_length")?;
+    let heads = req_u64("deepseek4.attention.head_count")?;
+    let head_dim = req_u64("deepseek4.attention.key_length")?;
+    let rope_dims = insp
+        .get_u64("deepseek4.rope.dimension_count")
+        .map(|v| v as usize)
+        .unwrap_or(head_dim);
+    if rope_dims == 0 || rope_dims > head_dim || !rope_dims.is_multiple_of(2) {
+        return Err(refuse(format!(
+            "deepseek4 invalid rope.dimension_count {rope_dims} for head_dim {head_dim}"
+        )));
+    }
+    let rope_base = insp
+        .get("deepseek4.rope.freq_base")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(10_000.0);
+    let compress_rope_base = insp
+        .get("deepseek4.attention.compress_rope_freq_base")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(rope_base);
+    let eps = req_f32("deepseek4.attention.layer_norm_rms_epsilon")?;
+    let q_lora_rank = req_u64("deepseek4.attention.q_lora_rank")?;
+    let window = req_u64("deepseek4.attention.sliding_window")?;
+    let o_groups = req_u64("deepseek4.attention.output_group_count")?;
+    let o_lora_rank = req_u64("deepseek4.attention.output_lora_rank")?;
+    if heads == 0
+        || o_groups == 0
+        || !heads.is_multiple_of(o_groups)
+        || o_lora_rank == 0
+        || window == 0
+    {
+        return Err(refuse(format!(
+            "deepseek4 invalid attention geometry: heads={heads}, o_groups={o_groups}, o_lora_rank={o_lora_rank}, window={window}"
+        )));
+    }
+
+    let hc_count = req_u64("deepseek4.hyper_connection.count")?;
+    if hc_count != 4 {
+        return Err(refuse(format!(
+            "deepseek4 requires hyper_connection.count == 4 (got {hc_count})"
+        )));
+    }
+    let sinkhorn_iters = req_u64("deepseek4.hyper_connection.sinkhorn_iterations")?;
+    let hc_eps = req_f32("deepseek4.hyper_connection.epsilon")?;
+    let hash_layer_count = insp.get_u64("deepseek4.hash_layer_count").unwrap_or(0) as usize;
+
+    let compress_ratios: Vec<usize> = match insp.get("deepseek4.attention.compress_ratios") {
+        Some(bawley_manifest::gguf::GgufValue::Array(arr)) if arr.len() >= n_layers => arr
+            .iter()
+            .take(n_layers)
+            .map(|v| {
+                v.as_u64()
+                    .map(|x| x as usize)
+                    .ok_or_else(|| refuse("deepseek4 compress_ratios entry is not integer".into()))
+            })
+            .collect::<Result<Vec<_>>>()?,
+        _ => {
+            return Err(refuse(format!(
+                "deepseek4 artifact lacks attention.compress_ratios with at least {n_layers} entries"
+            )));
+        }
+    };
+
+    let idx_n_head = insp
+        .get_u64("deepseek4.attention.indexer.head_count")
+        .unwrap_or(0) as usize;
+    let idx_head_dim = insp
+        .get_u64("deepseek4.attention.indexer.key_length")
+        .unwrap_or(0) as usize;
+    let idx_top_k = insp
+        .get_u64("deepseek4.attention.indexer.top_k")
+        .unwrap_or(0) as usize;
+
+    let expert_count = req_u64("deepseek4.expert_count")?;
+    let expert_used = req_u64("deepseek4.expert_used_count")?;
+    if expert_count == 0 || expert_used == 0 || expert_used > expert_count {
+        return Err(refuse(format!(
+            "deepseek4 invalid expert geometry: expert_count={expert_count}, expert_used={expert_used}"
+        )));
+    }
+    let weights_scale = insp
+        .get("deepseek4.expert_weights_scale")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(1.0);
+    let norm_topk_prob = match insp.get("deepseek4.expert_weights_norm") {
+        Some(bawley_manifest::gguf::GgufValue::Bool(b)) => *b,
+        Some(v) => v.as_u64().unwrap_or(1) != 0,
+        None => true,
+    };
+    if let Some(gf) = insp.get_u64("deepseek4.expert_gating_func") {
+        if gf != 4 {
+            return Err(refuse(format!(
+                "deepseek4 requires expert_gating_func == 4 (sqrtsoftplus), got {gf}"
+            )));
+        }
+    }
+
+    let embedding = index("token_embd.weight")?;
+    let vocab = insp.tensors[embedding.index].dims[1] as usize;
+    let final_norm = index("output_norm.weight")?;
+    let head = index("output.weight")?;
+    let hc_head = Some(HcHeadSpec::SinkhornHead {
+        fn_proj: index("output_hc_fn.weight")?,
+        base: index("output_hc_base.weight")?,
+        scale: index("output_hc_scale.weight")?,
+        hc_count,
+        hc_eps,
+    });
+
+    let mut layers = Vec::with_capacity(n_layers);
+    for (l, &ratio) in compress_ratios.iter().enumerate() {
+        let pw = |s: &str| format!("blk.{l}.{s}.weight");
+        let make_hc = |kind: &str| -> Result<HcBlockSpec> {
+            Ok(HcBlockSpec::Sinkhorn(SinkhornHcSpec {
+                fn_proj: index(&pw(&format!("hc_{kind}_fn")))?,
+                base: index(&pw(&format!("hc_{kind}_base")))?,
+                scale: index(&pw(&format!("hc_{kind}_scale")))?,
+                hc_count,
+                sinkhorn_iters,
+                hc_eps,
+                lagged_pre: false,
+            }))
+        };
+
+        let comp = match ratio {
+            0 => Dsv4CompSpec::None,
+            128 => Dsv4CompSpec::V4Hca {
+                ratio: 128,
+                comp_wkv: index(&pw("attn_compressor_kv"))?,
+                comp_wgate: index(&pw("attn_compressor_gate"))?,
+                comp_ape: index(&pw("attn_compressor_ape"))?,
+                comp_norm: index(&pw("attn_compressor_norm"))?,
+            },
+            4 => {
+                if idx_n_head == 0 || idx_head_dim < rope_dims || idx_top_k == 0 {
+                    return Err(refuse(format!(
+                        "deepseek4 layer {l} CSA+LID requires valid indexer geometry (heads={idx_n_head}, dim={idx_head_dim}, top_k={idx_top_k})"
+                    )));
+                }
+                Dsv4CompSpec::V4CsaLid {
+                    ratio: 4,
+                    comp_wkv: index(&pw("attn_compressor_kv"))?,
+                    comp_wgate: index(&pw("attn_compressor_gate"))?,
+                    comp_ape: index(&pw("attn_compressor_ape"))?,
+                    comp_norm: index(&pw("attn_compressor_norm"))?,
+                    lid_wkv: index(&pw("indexer_compressor_kv"))?,
+                    lid_wgate: index(&pw("indexer_compressor_gate"))?,
+                    lid_ape: index(&pw("indexer_compressor_ape"))?,
+                    lid_norm: index(&pw("indexer_compressor_norm"))?,
+                    idx_q_b: index(&pw("indexer.attn_q_b"))?,
+                    idx_proj: index(&pw("indexer.proj"))?,
+                    idx_n_head,
+                    idx_head_dim,
+                    idx_top_k,
+                }
+            }
+            other => {
+                return Err(refuse(format!(
+                    "deepseek4 layer {l} unsupported compress ratio {other} (expected 0, 4, or 128)"
+                )));
+            }
+        };
+
+        let mixer = MixerSpec::Dsv4Attn(Dsv4AttnSpec {
+            layer_idx: l,
+            q_a: index(&pw("attn_q_a"))?,
+            q_a_norm: index(&pw("attn_q_a_norm"))?,
+            q_b: index(&pw("attn_q_b"))?,
+            kv: index(&pw("attn_kv"))?,
+            kv_norm: index(&pw("attn_kv_a_norm"))?,
+            attn_sinks: index(&pw("attn_sinks"))?,
+            wo_a: index(&pw("attn_output_a"))?,
+            wo_b: index(&pw("attn_output_b"))?,
+            q_lora_rank,
+            heads,
+            head_dim,
+            rope_dims,
+            rope_base: if ratio != 0 {
+                compress_rope_base
+            } else {
+                rope_base
+            },
+            o_groups,
+            o_lora_rank,
+            window,
+            q_rmsnorm: true,
+            comp,
+        });
+
+        let clamp_exp =
+            get_f32_at("deepseek4.swiglu_clamp_exp", l).filter(|&v| v.is_finite() && v > 1e-6);
+        let clamp_shexp = get_f32_at("deepseek4.swiglu_clamp_shexp", l)
+            .filter(|&v| v.is_finite() && v > 1e-6)
+            .or(clamp_exp);
+
+        let gate_exps = index(&pw("ffn_gate_exps"))?;
+        let up_exps = index(&pw("ffn_up_exps"))?;
+        let down_exps = index(&pw("ffn_down_exps"))?;
+        let exp_width = get_u64_at("deepseek4.expert_feed_forward_length", l)
+            .filter(|&v| v > 0)
+            .unwrap_or_else(|| insp.tensors[down_exps.index].dims[0] as usize);
+        let shexp_gate = index(&pw("ffn_gate_shexp"))?;
+        let shexp_up = index(&pw("ffn_up_shexp"))?;
+        let shexp_down = index(&pw("ffn_down_shexp"))?;
+        let shexp_width = insp.tensors[shexp_gate.index].dims[1] as usize;
+
+        let (tid2eid, exp_probs_bias) = if l < hash_layer_count {
+            (Some(index(&pw("ffn_gate_tid2eid"))?), None)
+        } else {
+            (None, find(&format!("blk.{l}.exp_probs_b.bias")))
+        };
+
+        let ffn = FfnSpec::Moe {
+            router: index(&pw("ffn_gate_inp"))?,
+            router_bias: None,
+            router_scale: None,
+            tid2eid,
+            gate_up: MoeGateUpSpec::Split {
+                gate: gate_exps,
+                up: up_exps,
+            },
+            down_exps,
+            gate_exps_bias: None,
+            up_exps_bias: None,
+            down_exps_bias: None,
+            down_exps_scale: None,
+            moe_pre_norm: None,
+            moe_out_norm: None,
+            expert_count,
+            expert_used,
+            width: exp_width,
+            gating: MoeGating::SqrtSoftplus,
+            activation: match clamp_exp {
+                Some(limit) => MoeActivation::SwiGluClamp { limit },
+                None => MoeActivation::Silu,
+            },
+            exp_probs_bias,
+            norm_topk_prob,
+            weights_norm_eps: 0.0,
+            weights_scale,
+            shared: Some(SharedExpertSpec {
+                gate: shexp_gate,
+                up: shexp_up,
+                down: shexp_down,
+                width: shexp_width,
+                gate_inp: None,
+                activation: match clamp_shexp {
+                    Some(limit) => GluActivation::SwiGluClamp { limit },
+                    None => GluActivation::Silu,
+                },
+                out_norm: None,
+            }),
+        };
+
+        layers.push(LayerSpec {
+            pre_norm: Some(index(&pw("attn_norm"))?),
+            hc_attn: Some(make_hc("attn")?),
+            mixer,
+            mixer_out_norm: None,
+            post_norm: Some(index(&pw("ffn_norm"))?),
+            hc_ffn: Some(make_hc("ffn")?),
+            ffn,
+            ffn_out_norm: None,
+            gemma4_ple_layer: None,
+            dsv41_engram_layer: None,
+            out_scale: None,
+        });
+    }
+
+    Ok(ModelGraph {
+        architecture: "deepseek4".to_string(),
+        hidden,
+        vocab,
+        eps,
+        embedding,
+        tok_norm: None,
+        embedding_scale: None,
+        hc_count,
+        layers,
+        output_res_query: None,
+        inkling2_loop: None,
+        final_norm: Some(final_norm),
+        hc_head,
+        ple: None,
+        gemma4_ple: None,
+        dsv41_engram: None,
+        head,
+        vocab_unpadded: None,
+        final_logit_softcap: None,
+        mtp: None,
+        eos_token_id: insp
+            .get_u64("tokenizer.ggml.eos_token_id")
+            .map(|v| v as u32),
+    })
+}
+
+/// DeepSeek-V4.1-Flash (`deepseek41`): lagged single-pass 4-stream Sinkhorn mHC
+/// (no `hc_head`; final collapse uses the last FFN's `pre`), shared compressed
+/// KV (`ratio` 0/1/2) and shared sparse indexer with optional 2-level candidate
+/// block selection, off-GPU multi-layer Engram n-gram PLE residual injection,
+/// and `sqrt(softplus)` clamped-SwiGLU MoE + shared expert. Derived verbatim
+/// from `llama.cpp/src/models/deepseek41.cpp`.
+pub fn deepseek41(insp: &GgufInspection) -> Result<ModelGraph> {
+    let refuse = |what: String| {
+        BawleyError::new(ErrorCode::UnsupportedArchitecture, what)
+            .with_action("Use a DeepSeek-V4.1 GGUF artifact (general.architecture = deepseek41).")
+    };
+    let req_u64 = |key: &str| -> Result<usize> {
+        insp.get_u64(key)
+            .map(|v| v as usize)
+            .ok_or_else(|| refuse(format!("deepseek41 artifact is missing {key:?}")))
+    };
+    let req_f32 = |key: &str| -> Result<f32> {
+        insp.get(key)
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32)
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| refuse(format!("deepseek41 artifact is missing finite {key:?}")))
+    };
+    let get_u64_at = |key: &str, l: usize| -> Option<usize> {
+        match insp.get(key) {
+            Some(bawley_manifest::gguf::GgufValue::Array(arr)) => {
+                arr.get(l).and_then(|v| v.as_u64()).map(|v| v as usize)
+            }
+            Some(v) => v.as_u64().map(|v| v as usize),
+            None => None,
+        }
+    };
+    let get_f32_at = |key: &str, l: usize| -> Option<f32> {
+        match insp.get(key) {
+            Some(bawley_manifest::gguf::GgufValue::Array(arr)) => {
+                arr.get(l).and_then(|v| v.as_f64()).map(|v| v as f32)
+            }
+            Some(v) => v.as_f64().map(|v| v as f32),
+            None => None,
+        }
+    };
+    let find = |name: &str| -> Option<Tensor> {
+        insp.tensors
+            .iter()
+            .position(|t| t.name == name)
+            .map(|index| Tensor { index })
+    };
+    let index = |name: &str| -> Result<Tensor> {
+        find(name).ok_or_else(|| refuse(format!("deepseek41 artifact is missing tensor {name:?}")))
+    };
+
+    let n_layers = req_u64("deepseek41.block_count")?;
+    if n_layers == 0 {
+        return Err(refuse("deepseek41 block_count must be > 0".into()));
+    }
+    let hidden = req_u64("deepseek41.embedding_length")?;
+    let heads = req_u64("deepseek41.attention.head_count")?;
+    let head_dim = req_u64("deepseek41.attention.key_length")?;
+    let rope_dims = insp
+        .get_u64("deepseek41.rope.dimension_count")
+        .map(|v| v as usize)
+        .unwrap_or(head_dim);
+    if rope_dims == 0 || rope_dims > head_dim || !rope_dims.is_multiple_of(2) {
+        return Err(refuse(format!(
+            "deepseek41 invalid rope.dimension_count {rope_dims} for head_dim {head_dim}"
+        )));
+    }
+    let rope_base = insp
+        .get("deepseek41.rope.freq_base")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(10_000.0);
+    let compress_rope_base = insp
+        .get("deepseek41.attention.compress_rope_freq_base")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(rope_base);
+    let eps = req_f32("deepseek41.attention.layer_norm_rms_epsilon")?;
+    let q_lora_rank = req_u64("deepseek41.attention.q_lora_rank")?;
+    let window = req_u64("deepseek41.attention.sliding_window")?;
+    let o_groups = req_u64("deepseek41.attention.output_group_count")?;
+    let o_lora_rank = req_u64("deepseek41.attention.output_lora_rank")?;
+    if heads == 0
+        || o_groups == 0
+        || !heads.is_multiple_of(o_groups)
+        || o_lora_rank == 0
+        || window == 0
+    {
+        return Err(refuse(format!(
+            "deepseek41 invalid attention geometry: heads={heads}, o_groups={o_groups}, o_lora_rank={o_lora_rank}, window={window}"
+        )));
+    }
+
+    let hc_count = req_u64("deepseek41.hyper_connection.count")?;
+    if hc_count != 4 {
+        return Err(refuse(format!(
+            "deepseek41 requires hyper_connection.count == 4 (got {hc_count})"
+        )));
+    }
+    let sinkhorn_iters = req_u64("deepseek41.hyper_connection.sinkhorn_iterations")?;
+    let hc_eps = req_f32("deepseek41.hyper_connection.epsilon")?;
+
+    let idx_n_head = req_u64("deepseek41.attention.indexer.head_count")?;
+    let idx_head_dim = req_u64("deepseek41.attention.indexer.key_length")?;
+    let idx_top_k = req_u64("deepseek41.attention.indexer.top_k")?;
+    if idx_n_head == 0 || idx_head_dim < rope_dims || idx_top_k == 0 {
+        return Err(refuse(format!(
+            "deepseek41 invalid indexer geometry: heads={idx_n_head}, dim={idx_head_dim}, top_k={idx_top_k}"
+        )));
+    }
+
+    let compress_ratios: Vec<usize> = match insp.get("deepseek41.attention.compress_ratios") {
+        Some(bawley_manifest::gguf::GgufValue::Array(arr)) if arr.len() >= n_layers => arr
+            .iter()
+            .take(n_layers)
+            .map(|v| {
+                v.as_u64()
+                    .map(|x| x as usize)
+                    .ok_or_else(|| refuse("deepseek41 compress_ratios entry is not integer".into()))
+            })
+            .collect::<Result<Vec<_>>>()?,
+        _ => {
+            return Err(refuse(format!(
+                "deepseek41 artifact lacks attention.compress_ratios with at least {n_layers} entries"
+            )));
+        }
+    };
+
+    let read_u32_list = |key: &str| -> Result<Vec<usize>> {
+        match insp.get(key) {
+            Some(bawley_manifest::gguf::GgufValue::Array(arr)) => arr
+                .iter()
+                .map(|v| {
+                    v.as_u64()
+                        .map(|x| x as usize)
+                        .ok_or_else(|| refuse(format!("deepseek41 {key:?} entry is not integer")))
+                })
+                .collect(),
+            _ => Err(refuse(format!(
+                "deepseek41 artifact is missing array {key:?}"
+            ))),
+        }
+    };
+    let kv_src_layers = read_u32_list("deepseek41.attention.kv_source_layers")?;
+    let idx_src_layers = read_u32_list("deepseek41.attention.indexer.source_layers")?;
+    if kv_src_layers.iter().any(|&il| il >= n_layers)
+        || idx_src_layers.iter().any(|&il| il >= n_layers)
+    {
+        return Err(refuse(
+            "deepseek41 kv/indexer source layer out of range".into(),
+        ));
+    }
+
+    let mut kv_src: Vec<Option<usize>> = vec![None; n_layers];
+    let mut topk_src: Vec<Option<usize>> = vec![None; n_layers];
+    let mut last_kv: Option<usize> = None;
+    let mut last_idx: Option<usize> = None;
+    for (il, &ratio) in compress_ratios.iter().enumerate() {
+        let is_kv = kv_src_layers.contains(&il);
+        let is_idx = idx_src_layers.contains(&il);
+        if (is_kv || is_idx) && ratio == 0 {
+            return Err(refuse(format!(
+                "deepseek41 source layer {il} has compress_ratio 0"
+            )));
+        }
+        if is_kv {
+            last_kv = Some(il);
+        }
+        if is_idx {
+            last_idx = Some(il);
+        }
+        if ratio == 0 {
+            continue;
+        }
+        let (Some(lk), Some(li)) = (last_kv, last_idx) else {
+            return Err(refuse(format!(
+                "deepseek41 layer {il} has ratio {ratio} before any kv/indexer source"
+            )));
+        };
+        if ratio > 2 || li < lk || compress_ratios[lk] != ratio || compress_ratios[li] != ratio {
+            return Err(refuse(format!(
+                "deepseek41 layer {il}: ratio {ratio} without matching kv/indexer source"
+            )));
+        }
+        kv_src[il] = Some(lk);
+        topk_src[il] = Some(li);
+    }
+
+    let cand_src: Option<usize> = insp
+        .get("deepseek41.attention.indexer.candidate_source_layer")
+        .and_then(|v| v.as_i64())
+        .and_then(|v| if v >= 0 { Some(v as usize) } else { None });
+    let (cand_topk_blocks, cand_block_size) = if let Some(cs) = cand_src {
+        let tb = req_u64("deepseek41.attention.indexer.candidate_top_k_blocks")?;
+        let bs = req_u64("deepseek41.attention.indexer.candidate_block_size")?;
+        if cs >= n_layers || topk_src[cs] != Some(cs) || tb == 0 || bs == 0 {
+            return Err(refuse(
+                "deepseek41 invalid candidate selection metadata".into(),
+            ));
+        }
+        for il in (cs + 1)..n_layers {
+            if topk_src[il] == Some(il) && compress_ratios[il] != compress_ratios[cs] {
+                return Err(refuse(
+                    "deepseek41 candidate consumers must share source compress_ratio".into(),
+                ));
+            }
+        }
+        (tb, bs)
+    } else {
+        (0, 0)
+    };
+
+    // Optional multi-layer off-GPU Engram PLE (`deepseek41.cpp:85-127`).
+    let mut engram_layer_map: Vec<Option<usize>> = vec![None; n_layers];
+    let dsv41_engram = match insp.get("deepseek41.ple.layers") {
+        Some(bawley_manifest::gguf::GgufValue::Array(arr)) if !arr.is_empty() => {
+            let e_layers: Vec<usize> = arr
+                .iter()
+                .map(|v| {
+                    v.as_u64()
+                        .map(|x| x as usize)
+                        .ok_or_else(|| refuse("deepseek41 ple.layers entry is not integer".into()))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let ngram_size = req_u64("deepseek41.ple.ngram_size")?;
+            let heads_per_ngram = req_u64("deepseek41.ple.heads_per_ngram")?;
+            let ple_head_dim = req_u64("deepseek41.embedding_length_per_layer")?;
+            let pad_id = req_u64("deepseek41.engram.pad_token_id")?;
+            let token_map: Vec<i32> = match insp.get("deepseek41.engram.token_map") {
+                Some(bawley_manifest::gguf::GgufValue::Array(tm)) => tm
+                    .iter()
+                    .map(|v| {
+                        v.as_i64()
+                            .and_then(|x| i32::try_from(x).ok())
+                            .ok_or_else(|| {
+                                refuse("deepseek41 engram.token_map entry is not i32".into())
+                            })
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+                _ => return Err(refuse("deepseek41 missing engram.token_map".into())),
+            };
+            let multipliers: Vec<u64> = match insp.get("deepseek41.ple.layer_multipliers") {
+                Some(bawley_manifest::gguf::GgufValue::Array(ms)) => ms
+                    .iter()
+                    .map(|v| {
+                        v.as_u64().ok_or_else(|| {
+                            refuse("deepseek41 ple.layer_multipliers entry is not u64".into())
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+                _ => return Err(refuse("deepseek41 missing ple.layer_multipliers".into())),
+            };
+            let head_offsets: Vec<u32> = match insp.get("deepseek41.ple.head_offsets") {
+                Some(bawley_manifest::gguf::GgufValue::Array(ho)) => ho
+                    .iter()
+                    .map(|v| {
+                        v.as_u64()
+                            .and_then(|x| u32::try_from(x).ok())
+                            .ok_or_else(|| {
+                                refuse("deepseek41 ple.head_offsets entry is not u32".into())
+                            })
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+                _ => return Err(refuse("deepseek41 missing ple.head_offsets".into())),
+            };
+            let head_vocab_sizes: Vec<u32> = match insp.get("deepseek41.ple.head_vocab_sizes") {
+                Some(bawley_manifest::gguf::GgufValue::Array(hv)) => hv
+                    .iter()
+                    .map(|v| {
+                        v.as_u64()
+                            .and_then(|x| u32::try_from(x).ok())
+                            .ok_or_else(|| {
+                                refuse("deepseek41 ple.head_vocab_sizes entry is not u32".into())
+                            })
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+                _ => return Err(refuse("deepseek41 missing ple.head_vocab_sizes".into())),
+            };
+            let n_e = e_layers.len();
+            let n_cols = if ngram_size >= 2 {
+                (ngram_size - 1) * heads_per_ngram
+            } else {
+                0
+            };
+            if n_cols == 0
+                || ple_head_dim == 0
+                || multipliers.len() != n_e * ngram_size
+                || head_offsets.len() != n_e * n_cols
+                || head_vocab_sizes.len() != n_e * n_cols
+                || pad_id >= token_map.len()
+            {
+                return Err(refuse("deepseek41 engram metadata is inconsistent".into()));
+            }
+            for (e, &il) in e_layers.iter().enumerate() {
+                if il >= n_layers || (e > 0 && il <= e_layers[e - 1]) {
+                    return Err(refuse(format!(
+                        "deepseek41 engram layer {il} out of range or out of order"
+                    )));
+                }
+                engram_layer_map[il] = Some(e);
+            }
+            let table = index("per_layer_token_embd.weight")?;
+            let table_rows = insp.tensors[table.index].dims[1] as usize;
+            for c in 0..(n_e * n_cols) {
+                if head_vocab_sizes[c] < 2
+                    || (head_offsets[c] as usize) + (head_vocab_sizes[c] as usize) > table_rows
+                {
+                    return Err(refuse(format!(
+                    "deepseek41 engram head {c} bucket range exceeds per_layer_token_embd rows ({table_rows})"
+                )));
+                }
+            }
+            Some(Dsv41EngramGlobalSpec {
+                table,
+                ngram_size,
+                heads_per_ngram,
+                head_dim: ple_head_dim,
+                pad_id,
+                token_map,
+                multipliers,
+                head_offsets,
+                head_vocab_sizes,
+            })
+        }
+        _ => None,
+    };
+
+    let expert_count = req_u64("deepseek41.expert_count")?;
+    let expert_used = req_u64("deepseek41.expert_used_count")?;
+    if expert_count == 0 || expert_used == 0 || expert_used > expert_count {
+        return Err(refuse(format!(
+            "deepseek41 invalid expert geometry: expert_count={expert_count}, expert_used={expert_used}"
+        )));
+    }
+    let weights_scale = insp
+        .get("deepseek41.expert_weights_scale")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(1.0);
+    let expert_weights_norm = match insp.get("deepseek41.expert_weights_norm") {
+        Some(bawley_manifest::gguf::GgufValue::Bool(b)) => *b,
+        Some(v) => v.as_u64().unwrap_or(1) != 0,
+        None => true,
+    };
+    let norm_topk_prob = expert_weights_norm && expert_used > 1;
+    if let Some(gf) = insp.get_u64("deepseek41.expert_gating_func") {
+        if gf != 4 {
+            return Err(refuse(format!(
+                "deepseek41 requires expert_gating_func == 4 (sqrtsoftplus), got {gf}"
+            )));
+        }
+    }
+
+    let embedding = index("token_embd.weight")?;
+    let vocab = insp.tensors[embedding.index].dims[1] as usize;
+    let final_norm = index("output_norm.weight")?;
+    let head = index("output.weight")?;
+
+    let mut layers = Vec::with_capacity(n_layers);
+    for (l, &ratio) in compress_ratios.iter().enumerate() {
+        let pw = |s: &str| format!("blk.{l}.{s}.weight");
+        let make_hc = |kind: &str| -> Result<HcBlockSpec> {
+            Ok(HcBlockSpec::Sinkhorn(SinkhornHcSpec {
+                fn_proj: index(&pw(&format!("hc_{kind}_fn")))?,
+                base: index(&pw(&format!("hc_{kind}_base")))?,
+                scale: index(&pw(&format!("hc_{kind}_scale")))?,
+                hc_count,
+                sinkhorn_iters,
+                hc_eps,
+                lagged_pre: true,
+            }))
+        };
+
+        let comp = if ratio == 0 {
+            Dsv4CompSpec::None
+        } else {
+            let ks = kv_src[l].unwrap();
+            let ts = topk_src[l].unwrap();
+            let (comp_wkv, comp_wgate, comp_norm, idx_k, idx_k_norm) = if ks == l {
+                (
+                    Some(index(&pw("attn_compressor_kv"))?),
+                    if ratio > 1 {
+                        Some(index(&pw("attn_compressor_gate"))?)
+                    } else {
+                        None
+                    },
+                    Some(index(&pw("attn_compressor_norm"))?),
+                    Some(index(&pw("indexer.attn_k"))?),
+                    Some(index(&pw("indexer.k_norm"))?),
+                )
+            } else {
+                (None, None, None, None, None)
+            };
+            let (idx_q_b, idx_proj) = if ts == l {
+                (
+                    Some(index(&pw("indexer.attn_q_b"))?),
+                    Some(index(&pw("indexer.proj"))?),
+                )
+            } else {
+                (None, None)
+            };
+            Dsv4CompSpec::V41 {
+                ratio,
+                kv_src: ks,
+                topk_src: ts,
+                comp_wkv,
+                comp_wgate,
+                comp_norm,
+                idx_k,
+                idx_k_norm,
+                idx_q_b,
+                idx_proj,
+                idx_n_head,
+                idx_head_dim,
+                idx_top_k,
+                cand_src,
+                cand_topk_blocks,
+                cand_block_size,
+            }
+        };
+
+        let mixer = MixerSpec::Dsv4Attn(Dsv4AttnSpec {
+            layer_idx: l,
+            q_a: index(&pw("attn_q_a"))?,
+            q_a_norm: index(&pw("attn_q_a_norm"))?,
+            q_b: index(&pw("attn_q_b"))?,
+            kv: index(&pw("attn_kv"))?,
+            kv_norm: index(&pw("attn_kv_a_norm"))?,
+            attn_sinks: index(&pw("attn_sinks"))?,
+            wo_a: index(&pw("attn_output_a"))?,
+            wo_b: index(&pw("attn_output_b"))?,
+            q_lora_rank,
+            heads,
+            head_dim,
+            rope_dims,
+            rope_base: if ratio != 0 {
+                compress_rope_base
+            } else {
+                rope_base
+            },
+            o_groups,
+            o_lora_rank,
+            window,
+            q_rmsnorm: false,
+            comp,
+        });
+
+        let clamp_exp =
+            get_f32_at("deepseek41.swiglu_clamp_exp", l).filter(|&v| v.is_finite() && v > 1e-6);
+        let clamp_shexp = get_f32_at("deepseek41.swiglu_clamp_shexp", l)
+            .filter(|&v| v.is_finite() && v > 1e-6)
+            .or(clamp_exp);
+
+        let gate_exps = index(&pw("ffn_gate_exps"))?;
+        let up_exps = index(&pw("ffn_up_exps"))?;
+        let down_exps = index(&pw("ffn_down_exps"))?;
+        let exp_width = get_u64_at("deepseek41.expert_feed_forward_length", l)
+            .filter(|&v| v > 0)
+            .unwrap_or_else(|| insp.tensors[down_exps.index].dims[0] as usize);
+        let shexp_gate = index(&pw("ffn_gate_shexp"))?;
+        let shexp_up = index(&pw("ffn_up_shexp"))?;
+        let shexp_down = index(&pw("ffn_down_shexp"))?;
+        let shexp_width = insp.tensors[shexp_gate.index].dims[1] as usize;
+
+        let ffn = FfnSpec::Moe {
+            router: index(&pw("ffn_gate_inp"))?,
+            router_bias: None,
+            router_scale: None,
+            tid2eid: None,
+            gate_up: MoeGateUpSpec::Split {
+                gate: gate_exps,
+                up: up_exps,
+            },
+            down_exps,
+            gate_exps_bias: None,
+            up_exps_bias: None,
+            down_exps_bias: None,
+            down_exps_scale: None,
+            moe_pre_norm: None,
+            moe_out_norm: None,
+            expert_count,
+            expert_used,
+            width: exp_width,
+            gating: MoeGating::SqrtSoftplus,
+            activation: match clamp_exp {
+                Some(limit) => MoeActivation::SwiGluClamp { limit },
+                None => MoeActivation::Silu,
+            },
+            exp_probs_bias: find(&format!("blk.{l}.exp_probs_b.bias")),
+            norm_topk_prob,
+            weights_norm_eps: 0.0,
+            weights_scale,
+            shared: Some(SharedExpertSpec {
+                gate: shexp_gate,
+                up: shexp_up,
+                down: shexp_down,
+                width: shexp_width,
+                gate_inp: None,
+                activation: match clamp_shexp {
+                    Some(limit) => GluActivation::SwiGluClamp { limit },
+                    None => GluActivation::Silu,
+                },
+                out_norm: None,
+            }),
+        };
+
+        let dsv41_engram_layer = match engram_layer_map[l] {
+            Some(module_idx) => Some(Dsv41EngramLayerSpec {
+                module_idx,
+                engram_kv: index(&pw("engram_kv"))?,
+                engram_gate: index(&pw("engram_gate"))?,
+            }),
+            None => None,
+        };
+
+        layers.push(LayerSpec {
+            pre_norm: Some(index(&pw("attn_norm"))?),
+            hc_attn: Some(make_hc("attn")?),
+            mixer,
+            mixer_out_norm: None,
+            post_norm: Some(index(&pw("ffn_norm"))?),
+            hc_ffn: Some(make_hc("ffn")?),
+            ffn,
+            ffn_out_norm: None,
+            gemma4_ple_layer: None,
+            dsv41_engram_layer,
+            out_scale: None,
+        });
+    }
+
+    Ok(ModelGraph {
+        architecture: "deepseek41".to_string(),
+        hidden,
+        vocab,
+        eps,
+        embedding,
+        tok_norm: None,
+        embedding_scale: None,
+        hc_count,
+        layers,
+        output_res_query: None,
+        inkling2_loop: None,
+        final_norm: Some(final_norm),
+        hc_head: Some(HcHeadSpec::LaggedPre),
+        ple: None,
+        gemma4_ple: None,
+        dsv41_engram,
+        head,
         vocab_unpadded: None,
         final_logit_softcap: None,
         mtp: None,

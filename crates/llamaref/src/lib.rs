@@ -848,6 +848,8 @@ impl InferenceBackend for LlamaRef {
                 "deepseek".to_string(),
                 "deepseek2".to_string(),
                 "deepseek32".to_string(),
+                "deepseek4".to_string(),
+                "deepseek41".to_string(),
                 "glm4".to_string(),
                 "glm4moe".to_string(),
                 "glm-dsa".to_string(),

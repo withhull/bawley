@@ -1,0 +1,59 @@
+{
+  "schema_version": 2,
+  "id": "deepseek4",
+  "display_name": "DeepSeek-V4 mHC CSA+LID/HCA Compressed KV SqrtSoftplus MoE (GGUF)",
+  "family": "deepseek",
+  "architecture": "deepseek4",
+  "traits": {
+    "dense": false,
+    "moe": true,
+    "hybrid_linear_attention": false,
+    "ternary_quantized": false
+  },
+  "status": "implemented",
+  "certification": {
+    "state": "unmeasured",
+    "notes": [
+      "DeepSeek-V4: 4-stream Sinkhorn mHC with hc_head collapse, single-head KV with sliding window + CSA overlap (ratio 4) + LID sparse indexer + HCA (ratio 128), trailing NORM RoPE + De-RoPE, grouped LoRA output projection, hash-routed leading MoE (ffn_gate_tid2eid), and SqrtSoftplus clamped SwiGLU MoE + shared expert."
+    ]
+  },
+  "required_kernels": ["K01", "K02", "K03", "K08"],
+  "required_transforms": [],
+  "metadata_requirements": [
+    { "key": "general.architecture", "kind": "string", "required": true },
+    { "key": "deepseek4.block_count", "kind": "u32", "required": true },
+    { "key": "deepseek4.context_length", "kind": "u32", "required": true },
+    { "key": "deepseek4.embedding_length", "kind": "u32", "required": true },
+    { "key": "deepseek4.attention.head_count", "kind": "any", "required": true },
+    { "key": "deepseek4.attention.q_lora_rank", "kind": "u32", "required": true },
+    { "key": "deepseek4.attention.sliding_window", "kind": "u32", "required": true },
+    { "key": "deepseek4.attention.output_group_count", "kind": "u32", "required": true },
+    { "key": "deepseek4.attention.output_lora_rank", "kind": "u32", "required": true },
+    { "key": "deepseek4.attention.compress_rope_freq_base", "kind": "f32", "required": true },
+    { "key": "deepseek4.attention.compress_ratios", "kind": "array", "required": true },
+    { "key": "deepseek4.attention.indexer.head_count", "kind": "u32", "required": true },
+    { "key": "deepseek4.attention.indexer.key_length", "kind": "u32", "required": true },
+    { "key": "deepseek4.attention.indexer.top_k", "kind": "u32", "required": true },
+    { "key": "deepseek4.hyper_connection.count", "kind": "u32", "required": true },
+    { "key": "deepseek4.hyper_connection.sinkhorn_iterations", "kind": "u32", "required": true },
+    { "key": "deepseek4.hyper_connection.epsilon", "kind": "f32", "required": true },
+    { "key": "deepseek4.expert_count", "kind": "u32", "required": true },
+    { "key": "deepseek4.expert_used_count", "kind": "any", "required": true },
+    { "key": "tokenizer.ggml.tokens", "kind": "array", "required": true }
+  ],
+  "kv": {
+    "layers_key": "deepseek4.block_count",
+    "head_count_key": "deepseek4.attention.head_count",
+    "kv_head_count_key": "deepseek4.attention.head_count_kv",
+    "embedding_key": "deepseek4.embedding_length",
+    "key_length_key": "deepseek4.attention.key_length",
+    "value_length_key": "deepseek4.attention.value_length"
+  },
+  "expert_meta": {
+    "count_key": "deepseek4.expert_count",
+    "used_key": "deepseek4.expert_used_count"
+  },
+  "notes": [
+    "DeepSeek-V4 runs single-head unified KV with SWA + CSA/LID + HCA compression, Sinkhorn mHC, hash-routed leading MoE layers, and StreamedMoe support."
+  ]
+}

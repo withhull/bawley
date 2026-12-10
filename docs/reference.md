@@ -70,12 +70,16 @@ By default, `bawley serve` binds loopback (`127.0.0.1:8378`), creates `<data-dir
 | --- | --- | --- | --- |
 | `gemma4` | Gemma 4 E2B / E4B (off-GPU PLE + shared KV), 12B / 31B (dense), 26B-A4B (parallel shared GeGLU + 128-expert routed MoE) | Resident + `StreamedDense` + `StreamedMoe` | SentencePiece BPE (`llama`) |
 | `gpt-oss` | OpenAI GPT-OSS 20B / 120B (alternating SWA + full GQA, learned attention sinks, SwiGLU-OAI, biased top-K-softmax MoE) | Resident + `StreamedMoe` | Byte-level BPE (`gpt2`) |
-| `deepseek2` | DeepSeek-V3 / R1, GLM-4.7-Flash (30B-A3B), Kimi-K2 (absorbed MLA single compressed KV cache, leading dense + sigmoid/softmax MoE + shared expert) | Resident + `StreamedMoe` | Byte-level BPE |
+| `deepseek4` | DeepSeek-V4 (4-stream Sinkhorn mHC + `hc_head`, single-head unified KV with LoRA Q + unweighted Q RMSNorm + trailing-offset NORM RoPE/De-RoPE + `attn_sinks` + grouped LoRA O, CSA+LID 2×-overlap `ratio=4` & HCA `ratio=128` KV compression, `sqrt(softplus)` clamped-SwiGLU MoE + `tid2eid` hash layers + shared expert) | Resident + `StreamedMoe` | Byte-level BPE |
+| `deepseek41` | DeepSeek-V4.1-Flash (lagged single-pass 4-stream Sinkhorn mHC, shared compressed KV `ratio` 0/1/2 + shared sparse indexer with 2-level candidate block selection, off-GPU multi-layer Engram n-gram PLE, `sqrt(softplus)` clamped-SwiGLU MoE + shared expert) | Resident + `StreamedMoe` | Byte-level BPE |
 | `deepseek32` | DeepSeek-V3.2 (685B-A37B, absorbed MLA + per-layer DSA Lightning Indexer with NeoX indexer RoPE and LayerNorm K, leading dense + sigmoid MoE + shared expert) | Resident + `StreamedMoe` | Byte-level BPE |
+| `deepseek2` | DeepSeek-V3 / R1, GLM-4.7-Flash (30B-A3B), Kimi-K2 (absorbed MLA single compressed KV cache, leading dense + sigmoid/softmax MoE + shared expert) | Resident + `StreamedMoe` | Byte-level BPE |
+| `glm5-next` | GLM-5.3-Flash (320B-A18B, 4-stream Sinkhorn mHC, Kimi Delta Attention + NoPE absorbed MLA with K-Pool DSA indexer, clamped-SwiGLU MoE + shared expert) | Resident + `StreamedMoe` | Byte-level BPE |
 | `glm-dsa` | GLM-5 / GLM-5.1 / GLM-5.2 (744B-A40B, absorbed MLA + full and shared DSA Lightning Indexer layers with NORM indexer RoPE, leading dense + sigmoid MoE + shared expert) | Resident + `StreamedMoe` | Byte-level BPE |
 | `minimax-m2` | MiniMax-M2 / M2.5 / M2.7 (230B-A10B, full-vector Q/K RMSNorm, partial NeoX RoPE, bias-corrected MoE) | Resident + `StreamedMoe` | Byte-level BPE |
 | `minimax-m3` | MiniMax-M3 (428B-A23B, per-head QK-norm, partial NeoX RoPE, MiniMax Sparse Attention per-KV-head block-max indexer, SwiGLU-OAI leading dense + routed/shared MoE) | Resident + `StreamedMoe` | Byte-level BPE |
 | `inkling2` | Inkling 2 (RoPE-free relative-position bias + per-query dynamic sinks, causal static + dynamic shortconv, L2 Q/K/R clipping, unweighted V RMSNorm, full-layer log-scaled `tau`, AttnRes depth mixing, sigmoid SiTU MoE) | Resident + `StreamedMoe` | Byte-level BPE |
+| `inkling2_loop` | Looped Inkling 2 (weight-shared recurrent core passes with per-pass KV/shortconv state, cross-pass AttnRes bank mixing, and low-rank tanh gain/forget control gates) | Resident + `StreamedMoe` | Byte-level BPE |
 | `qwen4exp` | Qwen3.8 / Qwen4 (Hyper-Connections, grouped GDN, QSA sparse attention, off-GPU `F8_E4M3` PLE, MoE) | Resident + `StreamedMoe` | Byte-level BPE (`qwen35`) |
 | `qwen35` | Qwen3.5 0.8B–27B, Qwen3.6 27B (hybrid GDN + Attention) | Resident + `StreamedDense` | Byte-level BPE (`qwen35`) |
 | `qwen35moe` | Qwen3.5 / Qwen3.6 MoE (35B-A3B, 122B-A10B, 397B-A17B) | Resident + `StreamedMoe` | Byte-level BPE (`qwen35`) |
@@ -94,7 +98,7 @@ Built-in chat templates: `gemma4-turns` (tools), `gpt-oss-harmony` (tools), `qwe
 ### Quantization Formats
 
 - **Metal**: `F32`, `F16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q4_K`, `Q5_K`, `Q6_K`.
-- **Host-streamed off-GPU tables**: `F8_E4M3` (plus all supported dequant types, e.g., `qwen4exp` `per_layer_token_embd.weight` with optional F32 scale — zero GPU VRAM).
+- **Host-streamed off-GPU tables**: `F8_E4M3` (plus all supported dequant types, e.g., `qwen4exp`, `gemma4`, and `deepseek41` `per_layer_token_embd.weight` — zero GPU VRAM).
 - **CPU (scalar oracle + aarch64 NEON)**: `F32`, `F16`, `BF16`, `F8_E4M3`, `Q8_0`, `Q4_0`, `Q4_1`, `Q4_K`, `Q5_K`, `Q6_K`.
 - **Container**: single-file and multi-shard split GGUF (`-00001-of-0000N.gguf`).
 - **Unsupported (typed error)**: `Q2_K`, `Q3_K`, `Q8_K`, and `IQ*`.
