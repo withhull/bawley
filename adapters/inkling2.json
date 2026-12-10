@@ -1,0 +1,62 @@
+{
+  "schema_version": 2,
+  "id": "inkling2",
+  "display_name": "Inkling 2 AttnRes ShortConv SiTU-MoE (GGUF)",
+  "family": "inkling2",
+  "architecture": "inkling2",
+  "traits": {
+    "dense": false,
+    "moe": true,
+    "hybrid_linear_attention": false,
+    "ternary_quantized": false
+  },
+  "status": "implemented",
+  "certification": {
+    "state": "unmeasured",
+    "notes": [
+      "Inkling 2: RoPE-free relative-position bias attention with per-query dynamic sinks, L2-norm Q/K/R clipping, unweighted V RMSNorm, log-scaled full-attention tau, causal short convolutions (static + dynamic per-head K/V taps), AttnRes depth mixing, and sigmoid SiTU MoE."
+    ]
+  },
+  "required_kernels": ["K01", "K02", "K03", "K08"],
+  "required_transforms": [],
+  "metadata_requirements": [
+    { "key": "general.architecture", "kind": "string", "required": true },
+    { "key": "inkling2.block_count", "kind": "u32", "required": true },
+    { "key": "inkling2.context_length", "kind": "u32", "required": true },
+    { "key": "inkling2.embedding_length", "kind": "u32", "required": true },
+    { "key": "inkling2.attention.head_count", "kind": "any", "required": true },
+    { "key": "inkling2.attention.head_count_kv", "kind": "any", "required": true },
+    { "key": "inkling2.attention.sliding_window", "kind": "u32", "required": true },
+    { "key": "inkling2.attention.sliding_window_pattern", "kind": "array", "required": true },
+    { "key": "inkling2.attention.relative_length", "kind": "u32", "required": true },
+    { "key": "inkling2.attention.relative_extent", "kind": "u32", "required": true },
+    { "key": "inkling2.attention.qk_clip", "kind": "f32", "required": true },
+    { "key": "inkling2.attention.relative_clip", "kind": "f32", "required": true },
+    { "key": "inkling2.attention.log_scale_floor", "kind": "u32", "required": true },
+    { "key": "inkling2.attention.log_scale_alpha", "kind": "f32", "required": true },
+    { "key": "inkling2.attn_res.block_size", "kind": "u32", "required": true },
+    { "key": "inkling2.shortconv.l_cache", "kind": "u32", "required": true },
+    { "key": "inkling2.vocab_size", "kind": "u32", "required": true },
+    { "key": "inkling2.vocab_size_unpadded", "kind": "u32", "required": true },
+    { "key": "inkling2.activation.situ_beta", "kind": "f32", "required": true },
+    { "key": "inkling2.activation.situ_linear_beta", "kind": "f32", "required": true },
+    { "key": "inkling2.expert_count", "kind": "u32", "required": true },
+    { "key": "inkling2.expert_used_count", "kind": "any", "required": true },
+    { "key": "tokenizer.ggml.tokens", "kind": "array", "required": true }
+  ],
+  "kv": {
+    "layers_key": "inkling2.block_count",
+    "head_count_key": "inkling2.attention.head_count",
+    "kv_head_count_key": "inkling2.attention.head_count_kv",
+    "embedding_key": "inkling2.embedding_length",
+    "key_length_key": "inkling2.attention.key_length",
+    "value_length_key": "inkling2.attention.value_length"
+  },
+  "expert_meta": {
+    "count_key": "inkling2.expert_count",
+    "used_key": "inkling2.expert_used_count"
+  },
+  "notes": [
+    "Inkling 2 combines AttnRes depth mixing, causal shortconv on K/V/attn/FFN, relative-position bias + per-query dynamic sinks, and SiTU MoE with StreamedMoe support."
+  ]
+}

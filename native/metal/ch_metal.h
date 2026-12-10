@@ -332,6 +332,12 @@ int ch_metal_swiglu_oai_mul_f32(ch_metal_ctx *ctx, ch_metal_buffer *gate, ch_met
                                 ch_metal_buffer *out, uint32_t n, float alpha, float limit,
                                 char *err, size_t err_cap);
 
+/* SiTU gated activation (inkling2):
+ * out[i] = (beta * tanh(gate[i] / beta) * sigmoid(gate[i])) * (lb > 0 ? lb * tanh(up[i] / lb) : up[i]). */
+int ch_metal_situ_mul_f32(ch_metal_ctx *ctx, ch_metal_buffer *gate, ch_metal_buffer *up,
+                          ch_metal_buffer *out, uint32_t n, float beta, float linear_beta,
+                          char *err, size_t err_cap);
+
 /* Logit softcapping: x[i] = cap * tanh(x[i] / cap) in place. */
 int ch_metal_f32_softcap(ch_metal_ctx *ctx, ch_metal_buffer *x, uint32_t n, float cap, char *err,
                          size_t err_cap);

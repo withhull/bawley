@@ -612,6 +612,27 @@ kernel void ch_swiglu_oai_mul_f32(device const float *gate [[buffer(0)]],
     out[gid] = out_glu * (y + 1.0f);
 }
 
+/* SiTU gated activation (inkling2; matches llama-graph.cpp LLM_FFN_SITU):
+ * act = beta * tanh(gate / beta) * sigmoid(gate);
+ * up_act = linear_beta > 0 ? linear_beta * tanh(up / linear_beta) : up;
+ * out[i] = act * up_act. */
+kernel void ch_situ_mul_f32(device const float *gate [[buffer(0)]],
+                            device const float *up [[buffer(1)]],
+                            device float *out [[buffer(2)]],
+                            constant uint &n [[buffer(3)]],
+                            constant float &beta [[buffer(4)]],
+                            constant float &linear_beta [[buffer(5)]],
+                            uint gid [[thread_position_in_grid]]) {
+    if (gid >= n) {
+        return;
+    }
+    const float g = gate[gid];
+    const float u = up[gid];
+    const float act = (beta * precise::tanh(g / beta)) / (1.0f + exp(-g));
+    const float u_act = (linear_beta > 0.0f) ? (linear_beta * precise::tanh(u / linear_beta)) : u;
+    out[gid] = act * u_act;
+}
+
 /* Logit softcapping (gemma4 / inkling2): x[i] = cap * tanh(x[i] / cap). */
 kernel void ch_softcap_f32(device float *x [[buffer(0)]],
                            constant uint &n [[buffer(1)]],

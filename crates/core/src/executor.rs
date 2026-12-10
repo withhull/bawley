@@ -267,6 +267,7 @@ impl InferenceBackend for BawleyCore {
                 "gpt-oss".to_string(),
                 "minimax-m2".to_string(),
                 "minimax-m3".to_string(),
+                "inkling2".to_string(),
                 "gemma3".to_string(),
                 "gemma4".to_string(),
                 "llama".to_string(),
@@ -631,6 +632,7 @@ impl InferenceBackend for BawleyCore {
                     | "gemma4"
                     | "minimax-m2"
                     | "minimax-m3"
+                    | "inkling2"
             )
         ) {
             return self.load_unified_metal_arch_engine(
@@ -2585,6 +2587,7 @@ impl BawleyCore {
             "gemma4" => crate::engine::adapters::gemma4(insp)?,
             "minimax-m2" => crate::engine::adapters::minimax_m2(insp)?,
             "minimax-m3" => crate::engine::adapters::minimax_m3(insp)?,
+            "inkling2" => crate::engine::adapters::inkling2(insp)?,
             other => {
                 return Err(BawleyError::new(
                     ErrorCode::UnsupportedArchitecture,

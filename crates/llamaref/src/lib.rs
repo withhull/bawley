@@ -854,6 +854,7 @@ impl InferenceBackend for LlamaRef {
                 "gpt-oss".to_string(),
                 "minimax-m2".to_string(),
                 "minimax-m3".to_string(),
+                "inkling2".to_string(),
                 "gemma3".to_string(),
                 "gemma4".to_string(),
                 "llama".to_string(),

@@ -420,6 +420,17 @@ mod imp {
             err: *mut c_char,
             err_cap: usize,
         ) -> c_int;
+        pub fn ch_metal_situ_mul_f32(
+            ctx: *mut TmMetalCtx,
+            gate: *mut TmMetalBuffer,
+            up: *mut TmMetalBuffer,
+            out: *mut TmMetalBuffer,
+            n: u32,
+            beta: f32,
+            linear_beta: f32,
+            err: *mut c_char,
+            err_cap: usize,
+        ) -> c_int;
         pub fn ch_metal_f32_softcap(
             ctx: *mut TmMetalCtx,
             x: *mut TmMetalBuffer,
@@ -4792,6 +4803,41 @@ impl MetalContext {
                     n,
                     alpha,
                     limit,
+                    err.as_mut_ptr(),
+                    ERR_CAP,
+                )
+            };
+            (code, err)
+        })
+    }
+
+    /// SiTU gated activation (`inkling2`):
+    /// `out[i] = (beta * tanh(gate[i] / beta) * sigmoid(gate[i])) * (lb > 0 ? lb * tanh(up[i] / lb) : up[i])`.
+    pub fn situ_mul(
+        &self,
+        gate: &MetalBuffer,
+        up: &MetalBuffer,
+        out: &MetalBuffer,
+        n: u32,
+        beta: f32,
+        linear_beta: f32,
+    ) -> Result<()> {
+        for (buffer, name) in [(gate, "gate"), (up, "up"), (out, "out")] {
+            self.check_owned(buffer, name)?;
+        }
+        let (gc, uc, oc) = (gate.raw, up.raw, out.raw);
+        self.operate("situ_mul", move |ctx| {
+            let mut err = [0 as c_char; ERR_CAP];
+            // SAFETY: raw handles were validated against this context.
+            let code = unsafe {
+                imp::ch_metal_situ_mul_f32(
+                    ctx,
+                    gc,
+                    uc,
+                    oc,
+                    n,
+                    beta,
+                    linear_beta,
                     err.as_mut_ptr(),
                     ERR_CAP,
                 )

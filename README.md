@@ -1,6 +1,6 @@
 # Bawley
 
-Run Gemma 4, GPT-OSS, Qwen3.5 / 3.6 / 4, DeepSeek-V3/R1, GLM-4.7, MiniMax-M2.5, Kimi-K2, and other open-weight models locally on Apple Silicon Macs with a native Metal engine.
+Run Gemma 4, GPT-OSS, Qwen3.5 / 3.6 / 4, DeepSeek-V3 / V3.2 / R1, GLM-4.7 / GLM-5, MiniMax-M2.5 / M3, Inkling 2, Kimi-K2, and other open-weight models locally on Apple Silicon Macs with a native Metal engine.
 
 Website: [bawley.run](https://bawley.run)
 
@@ -81,7 +81,7 @@ Run `bawley pull --list` to see all 27 built-in catalog tags, or pull any Huggin
 | `glm4.7:flash` | GLM-4.7-Flash MLA MoE | `Q4_K_M` | ~18 GiB | `bawley pull glm4.7:flash` |
 | `minimax-m2.5` | MiniMax-M2.5 MoE | `Q4_K_M` | sharded | `bawley pull minimax-m2.5` |
 
-Supported architectures: `gemma4`, `gpt-oss`, `deepseek2` (DeepSeek-V3/R1, GLM-4.7-Flash, Kimi-K2 MLA), `minimax-m2` (MiniMax-M2/M2.5/M2.7), `qwen4exp`, `qwen35`, `qwen35moe`, `qwen3`, `qwen3moe`, `qwen2`, `qwen2moe`, `deepseek`, `glm4`, `glm4moe`, `gemma3`, and `llama`.  
+Supported architectures: `gemma4`, `gpt-oss`, `deepseek2` (DeepSeek-V3/R1, GLM-4.7-Flash, Kimi-K2 MLA), `deepseek32` (DeepSeek-V3.2 DSA MLA), `glm-dsa` (GLM-5 / 5.1 / 5.2 DSA MLA), `minimax-m2` (MiniMax-M2/M2.5/M2.7), `minimax-m3` (MiniMax-M3 MSA), `inkling2` (Inkling 2 AttnRes ShortConv SiTU-MoE), `qwen4exp`, `qwen35`, `qwen35moe`, `qwen3`, `qwen3moe`, `qwen2`, `qwen2moe`, `deepseek`, `glm4`, `glm4moe`, `gemma3`, and `llama`.  
 Supported quantizations: `F32`, `F16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q4_K`, `Q5_K`, `Q6_K` on Metal (plus off-GPU `F8_E4M3` / host-streamed PLE tables for `gemma4` and `qwen4exp`), single-file and multi-shard GGUF (`-00001-of-0000N.gguf`).
 
 ## API

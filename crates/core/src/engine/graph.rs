@@ -281,12 +281,59 @@ pub struct MlaSpec {
     pub dsa: Option<DsaIndexerSpec>,
 }
 
+/// Inkling 2 (`inkling2.cpp`) RoPE-free relative-position attention with
+/// causal short convolutions (static + dynamic per-head K/V taps on full
+/// layers), L2-norm Q/K/R clipping, unweighted V RMSNorm, log-scaled full-layer
+/// `tau`, learned relative-position bias + per-query dynamic sinks, sigmoid
+/// output gate, and AttnRes depth mixing queries.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Inkling2AttnSpec {
+    pub is_swa: bool,
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+    pub window: Option<usize>,
+    pub n_conv: usize,
+    pub n_rel: usize,
+    pub rel_extent: usize,
+    pub qk_clip: f32,
+    pub rel_clip: f32,
+    pub log_scale_floor: usize,
+    pub log_scale_alpha: f32,
+    pub q_inp_norm: Tensor,
+    pub k_inp_norm: Tensor,
+    pub v_inp_norm: Tensor,
+    pub q: Tensor,
+    pub k: Tensor,
+    pub v: Tensor,
+    pub o: Tensor,
+    pub gate: Tensor,
+    pub q_clip: Tensor,
+    pub sink_proj: Tensor,
+    pub rel: Tensor,
+    pub rel_bias: Tensor,
+    pub rel_clip_w: Tensor,
+    pub k_conv: Tensor,
+    pub v_conv: Tensor,
+    pub k_conv_proj: Option<Tensor>,
+    pub v_conv_proj: Option<Tensor>,
+    pub post_conv: Tensor,
+    pub attn_res_query: Option<Tensor>,
+    pub ffn_res_query: Tensor,
+    pub ffn_post_conv: Tensor,
+    /// `true` when `l % attn_res_block_size == 0` (pushes `inpSA` to AttnRes
+    /// `blocks` and starts a new residual stream from `attn_out`).
+    pub starts_new_res_block: bool,
+}
+
 /// The token mixer of a layer.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum MixerSpec {
     Attention(AttentionSpec),
     GatedDeltaNet(GatedDeltaNetSpec),
     Mla(MlaSpec),
+    Inkling2(Inkling2AttnSpec),
 }
 
 /// Optional shared expert accompanying a routed MoE block (e.g. Qwen3.5-MoE, Gemma 4 26B-A4B).
@@ -332,6 +379,7 @@ pub enum MoeActivation {
     Silu,
     GeluTanh,
     SwiGluOai { alpha: f32, limit: f32 },
+    Situ { beta: f32, linear_beta: f32 },
 }
 
 /// Gate+up projection layout for dense gated FFNs.
@@ -411,6 +459,9 @@ pub enum FfnSpec {
         activation: MoeActivation,
         exp_probs_bias: Option<Tensor>,
         norm_topk_prob: bool,
+        /// Optional additive epsilon for top-K weight normalization (`1e-20` in
+        /// `inkling2`: `w / (sum + eps)`); `0.0` clamps `sum` at F16 min `6.1e-5`.
+        weights_norm_eps: f32,
         weights_scale: f32,
         shared: Option<SharedExpertSpec>,
     },
@@ -552,6 +603,8 @@ pub struct ModelGraph {
     /// RMS norm epsilon shared by every norm in the graph.
     pub eps: f32,
     pub embedding: Tensor,
+    /// Optional RMSNorm applied to token embeddings (`inkling2` `token_embd_norm.weight`).
+    pub tok_norm: Option<Tensor>,
     /// Multiplier on embedding rows before the first layer (Gemma:
     /// `sqrt(hidden)`); `None` is 1.
     pub embedding_scale: Option<f32>,
@@ -559,6 +612,8 @@ pub struct ModelGraph {
     /// for hyper-connection models like `qwen4exp`).
     pub hc_count: usize,
     pub layers: Vec<LayerSpec>,
+    /// Optional AttnRes final mixing query (`inkling2` `output_res_query.weight`).
+    pub output_res_query: Option<Tensor>,
     /// Final RMSNorm before `head` (`None` when `hc_head` replaces it).
     pub final_norm: Option<Tensor>,
     /// Final hyper-connection mixer before `head` (`qwen4exp` has no `output_norm`).
@@ -569,6 +624,9 @@ pub struct ModelGraph {
     pub gemma4_ple: Option<Gemma4PleGlobalSpec>,
     /// Output projection; the embedding itself when the artifact ties them.
     pub head: Tensor,
+    /// Optional unpadded vocabulary length (`inkling2` `vocab_size_unpadded`):
+    /// when `Some(u)` with `u < vocab`, final logits and argmax are sliced to `..u`.
+    pub vocab_unpadded: Option<usize>,
     /// Optional final logit softcapping (`gemma4` / `inkling2`): `cap * tanh(logits / cap)`.
     pub final_logit_softcap: Option<f32>,
     /// Draft head for speculative decoding, when the artifact carries one.

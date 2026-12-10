@@ -131,9 +131,11 @@ fn qwen35_graph(
         vocab: cfg.vocab as usize,
         eps: cfg.rms_eps,
         embedding: t(&layout.token_embd),
+        tok_norm: None,
         embedding_scale: None,
         hc_count: 1,
         layers,
+        output_res_query: None,
         final_norm: Some(t(&layout.output_norm)),
         hc_head: None,
         ple: None,
@@ -143,6 +145,7 @@ fn qwen35_graph(
             .as_ref()
             .map(t)
             .unwrap_or(t(&layout.token_embd)),
+        vocab_unpadded: None,
         final_logit_softcap: None,
         mtp,
         eos_token_id: cfg.eos_token_id,
@@ -229,9 +232,11 @@ pub fn qwen3(cfg: &Qwen3Config, names: &TensorNames, insp: &GgufInspection) -> R
         vocab: cfg.vocab as usize,
         eps: cfg.rms_eps,
         embedding,
+        tok_norm: None,
         embedding_scale: None,
         hc_count: 1,
         layers,
+        output_res_query: None,
         final_norm: Some(index(&names.output_norm)?),
         hc_head: None,
         ple: None,
@@ -240,6 +245,7 @@ pub fn qwen3(cfg: &Qwen3Config, names: &TensorNames, insp: &GgufInspection) -> R
             None => embedding,
         },
         gemma4_ple: None,
+        vocab_unpadded: None,
         final_logit_softcap: None,
         mtp: None,
         eos_token_id: cfg.eos_token_id,
@@ -388,14 +394,17 @@ pub fn gemma3(insp: &GgufInspection) -> Result<ModelGraph> {
         vocab,
         eps,
         embedding,
+        tok_norm: None,
         embedding_scale: Some((hidden as f32).sqrt()),
         hc_count: 1,
         layers,
+        output_res_query: None,
         final_norm: Some(index("output_norm.weight")?),
         hc_head: None,
         ple: None,
         head: embedding,
         gemma4_ple: None,
+        vocab_unpadded: None,
         final_logit_softcap: None,
         mtp: None,
         eos_token_id: insp
@@ -653,6 +662,7 @@ pub fn gemma4(insp: &GgufInspection) -> Result<ModelGraph> {
                 activation: MoeActivation::GeluTanh,
                 exp_probs_bias: None,
                 norm_topk_prob: true,
+                weights_norm_eps: 0.0,
                 weights_scale: 1.0,
                 shared: Some(SharedExpertSpec {
                     gate: ffn_gate,
@@ -733,14 +743,17 @@ pub fn gemma4(insp: &GgufInspection) -> Result<ModelGraph> {
         vocab,
         eps,
         embedding,
+        tok_norm: None,
         embedding_scale: Some((hidden as f32).sqrt()),
         hc_count: 1,
         layers,
+        output_res_query: None,
         final_norm: Some(final_norm),
         hc_head: None,
         ple: None,
         head,
         gemma4_ple,
+        vocab_unpadded: None,
         final_logit_softcap,
         mtp: None,
         eos_token_id: insp
@@ -896,14 +909,17 @@ pub fn llama(insp: &GgufInspection) -> Result<ModelGraph> {
         vocab,
         eps,
         embedding,
+        tok_norm: None,
         embedding_scale: None,
         hc_count: 1,
         layers,
+        output_res_query: None,
         final_norm: Some(index("output_norm.weight")?),
         hc_head: None,
         ple: None,
         gemma4_ple: None,
         head,
+        vocab_unpadded: None,
         final_logit_softcap: None,
         mtp: None,
         eos_token_id: insp
@@ -1059,14 +1075,17 @@ pub fn qwen2(insp: &GgufInspection) -> Result<ModelGraph> {
         vocab,
         eps,
         embedding,
+        tok_norm: None,
         embedding_scale: None,
         hc_count: 1,
         layers,
+        output_res_query: None,
         final_norm: Some(index("output_norm.weight")?),
         hc_head: None,
         ple: None,
         gemma4_ple: None,
         head,
+        vocab_unpadded: None,
         final_logit_softcap: None,
         mtp: None,
         eos_token_id: insp
@@ -1211,6 +1230,7 @@ pub fn qwen3moe(insp: &GgufInspection) -> Result<ModelGraph> {
                 activation: MoeActivation::Silu,
                 exp_probs_bias: None,
                 norm_topk_prob,
+                weights_norm_eps: 0.0,
                 weights_scale: 1.0,
                 shared,
             }
@@ -1272,14 +1292,17 @@ pub fn qwen3moe(insp: &GgufInspection) -> Result<ModelGraph> {
         vocab,
         eps,
         embedding,
+        tok_norm: None,
         embedding_scale: None,
         hc_count: 1,
         layers,
+        output_res_query: None,
         final_norm: Some(index("output_norm.weight")?),
         hc_head: None,
         ple: None,
         gemma4_ple: None,
         head,
+        vocab_unpadded: None,
         final_logit_softcap: None,
         mtp: None,
         eos_token_id: insp
@@ -1496,6 +1519,7 @@ pub fn qwen35moe(insp: &GgufInspection) -> Result<ModelGraph> {
             activation: MoeActivation::Silu,
             exp_probs_bias: None,
             norm_topk_prob,
+            weights_norm_eps: 0.0,
             weights_scale: 1.0,
             shared,
         })
@@ -1624,14 +1648,17 @@ pub fn qwen35moe(insp: &GgufInspection) -> Result<ModelGraph> {
         vocab,
         eps,
         embedding,
+        tok_norm: None,
         embedding_scale: None,
         hc_count: 1,
         layers,
+        output_res_query: None,
         final_norm: Some(output_norm),
         hc_head: None,
         ple: None,
         gemma4_ple: None,
         head,
+        vocab_unpadded: None,
         final_logit_softcap: None,
         mtp,
         eos_token_id: insp
@@ -2092,6 +2119,7 @@ pub fn qwen4exp(insp: &GgufInspection) -> Result<ModelGraph> {
                 activation: MoeActivation::Silu,
                 exp_probs_bias: None,
                 norm_topk_prob,
+                weights_norm_eps: 0.0,
                 weights_scale: 1.0,
                 shared,
             }
@@ -2128,14 +2156,17 @@ pub fn qwen4exp(insp: &GgufInspection) -> Result<ModelGraph> {
         vocab,
         eps,
         embedding,
+        tok_norm: None,
         embedding_scale: None,
         hc_count,
         layers,
+        output_res_query: None,
         final_norm: None,
         hc_head: Some(hc_head),
         ple,
         gemma4_ple: None,
         head,
+        vocab_unpadded: None,
         final_logit_softcap: None,
         mtp: None,
         eos_token_id: insp
@@ -2288,6 +2319,7 @@ pub fn qwen2moe(insp: &GgufInspection) -> Result<ModelGraph> {
             activation: MoeActivation::Silu,
             exp_probs_bias: None,
             norm_topk_prob: false,
+            weights_norm_eps: 0.0,
             weights_scale,
             shared,
         };
@@ -2336,14 +2368,17 @@ pub fn qwen2moe(insp: &GgufInspection) -> Result<ModelGraph> {
         vocab,
         eps,
         embedding,
+        tok_norm: None,
         embedding_scale: None,
         hc_count: 1,
         layers,
+        output_res_query: None,
         final_norm: Some(final_norm),
         hc_head: None,
         ple: None,
         gemma4_ple: None,
         head,
+        vocab_unpadded: None,
         final_logit_softcap: None,
         mtp: None,
         eos_token_id: insp
@@ -2506,6 +2541,7 @@ pub fn deepseek(insp: &GgufInspection) -> Result<ModelGraph> {
                 activation: MoeActivation::Silu,
                 exp_probs_bias: None,
                 norm_topk_prob: false,
+                weights_norm_eps: 0.0,
                 weights_scale,
                 moe_pre_norm: None,
                 moe_out_norm: None,
@@ -2557,14 +2593,17 @@ pub fn deepseek(insp: &GgufInspection) -> Result<ModelGraph> {
         vocab,
         eps,
         embedding,
+        tok_norm: None,
         embedding_scale: None,
         hc_count: 1,
         layers,
+        output_res_query: None,
         final_norm: Some(final_norm),
         hc_head: None,
         ple: None,
         gemma4_ple: None,
         head,
+        vocab_unpadded: None,
         final_logit_softcap: None,
         mtp: None,
         eos_token_id: insp
@@ -2708,14 +2747,17 @@ pub fn glm4(insp: &GgufInspection) -> Result<ModelGraph> {
         vocab,
         eps,
         embedding,
+        tok_norm: None,
         embedding_scale: None,
         hc_count: 1,
         layers,
+        output_res_query: None,
         final_norm: Some(final_norm),
         hc_head: None,
         ple: None,
         gemma4_ple: None,
         head,
+        vocab_unpadded: None,
         final_logit_softcap: None,
         mtp: None,
         eos_token_id: insp
@@ -2896,6 +2938,7 @@ pub fn glm4moe(insp: &GgufInspection) -> Result<ModelGraph> {
                 activation: MoeActivation::Silu,
                 exp_probs_bias: find(&pb("exp_probs_b")),
                 norm_topk_prob,
+                weights_norm_eps: 0.0,
                 weights_scale,
                 shared,
             }
@@ -2954,14 +2997,17 @@ pub fn glm4moe(insp: &GgufInspection) -> Result<ModelGraph> {
         vocab,
         eps,
         embedding,
+        tok_norm: None,
         embedding_scale: None,
         hc_count: 1,
         layers,
+        output_res_query: None,
         final_norm: Some(final_norm),
         hc_head: None,
         ple: None,
         gemma4_ple: None,
         head,
+        vocab_unpadded: None,
         final_logit_softcap: None,
         mtp: None,
         eos_token_id: insp
@@ -3120,6 +3166,7 @@ pub fn gpt_oss(insp: &GgufInspection) -> Result<ModelGraph> {
             },
             exp_probs_bias: None,
             norm_topk_prob: false,
+            weights_norm_eps: 0.0,
             weights_scale,
             shared: None,
         };
@@ -3175,14 +3222,17 @@ pub fn gpt_oss(insp: &GgufInspection) -> Result<ModelGraph> {
         vocab,
         eps,
         embedding,
+        tok_norm: None,
         embedding_scale: None,
         hc_count: 1,
         layers,
+        output_res_query: None,
         final_norm: Some(final_norm),
         hc_head: None,
         ple: None,
         gemma4_ple: None,
         head,
+        vocab_unpadded: None,
         final_logit_softcap: None,
         mtp: None,
         eos_token_id: insp
@@ -3354,6 +3404,7 @@ pub fn minimax_m2(insp: &GgufInspection) -> Result<ModelGraph> {
                 activation: MoeActivation::Silu,
                 exp_probs_bias: find(&format!("blk.{l}.exp_probs_b.bias")),
                 norm_topk_prob: true,
+                weights_norm_eps: 0.0,
                 weights_scale,
                 shared: None,
             },
@@ -3369,14 +3420,17 @@ pub fn minimax_m2(insp: &GgufInspection) -> Result<ModelGraph> {
         vocab,
         eps,
         embedding,
+        tok_norm: None,
         embedding_scale: None,
         hc_count: 1,
         layers,
+        output_res_query: None,
         final_norm: Some(final_norm),
         hc_head: None,
         ple: None,
         head,
         gemma4_ple: None,
+        vocab_unpadded: None,
         final_logit_softcap: None,
         mtp: None,
         eos_token_id: insp
@@ -3626,6 +3680,7 @@ pub fn minimax_m3(insp: &GgufInspection) -> Result<ModelGraph> {
                 },
                 exp_probs_bias: find(&format!("blk.{l}.exp_probs_b.bias")),
                 norm_topk_prob,
+                weights_norm_eps: 0.0,
                 weights_scale,
                 shared,
             }
@@ -3677,14 +3732,17 @@ pub fn minimax_m3(insp: &GgufInspection) -> Result<ModelGraph> {
         vocab,
         eps,
         embedding,
+        tok_norm: None,
         embedding_scale: None,
         hc_count: 1,
         layers,
+        output_res_query: None,
         final_norm: Some(final_norm),
         hc_head: None,
         ple: None,
         head,
         gemma4_ple: None,
+        vocab_unpadded: None,
         final_logit_softcap: None,
         mtp: None,
         eos_token_id: insp
@@ -4021,6 +4079,7 @@ fn build_mla_graph(insp: &GgufInspection, arch: &str, dsa_mode: MlaDsaMode) -> R
                 activation: MoeActivation::Silu,
                 exp_probs_bias: find(&format!("blk.{l}.exp_probs_b.bias")),
                 norm_topk_prob,
+                weights_norm_eps: 0.0,
                 weights_scale,
                 shared,
             }
@@ -4063,14 +4122,17 @@ fn build_mla_graph(insp: &GgufInspection, arch: &str, dsa_mode: MlaDsaMode) -> R
         vocab,
         eps,
         embedding,
+        tok_norm: None,
         embedding_scale: None,
         hc_count: 1,
         layers,
+        output_res_query: None,
         final_norm: Some(final_norm),
         hc_head: None,
         ple: None,
         head,
         gemma4_ple: None,
+        vocab_unpadded: None,
         final_logit_softcap: None,
         mtp: None,
         eos_token_id: insp
@@ -4104,4 +4166,265 @@ pub fn deepseek32(insp: &GgufInspection) -> Result<ModelGraph> {
 /// LayerNorm indexer K), leading dense layers, and sigmoid sparse SwiGLU MoE + shared expert.
 pub fn glm_dsa(insp: &GgufInspection) -> Result<ModelGraph> {
     build_mla_graph(insp, "glm-dsa", MlaDsaMode::GlmDsa)
+}
+
+/// Inkling 2 (`general.architecture = "inkling2"`): derived verbatim from
+/// `llama.cpp b13122` (`src/models/inkling2.cpp`). RoPE-free relative-position
+/// bias attention with per-query dynamic sinks, L2-norm Q/K/R clipping,
+/// unweighted V RMSNorm, log-scaled full-layer `tau`, causal short convolutions
+/// (static + dynamic per-head K/V taps on full layers), AttnRes depth mixing,
+/// sigmoid SiTU MoE (`expert_weights_norm_eps = 1e-20`), final logit softcap,
+/// and padded vocabulary slicing (`vocab_size_unpadded`).
+pub fn inkling2(insp: &GgufInspection) -> Result<ModelGraph> {
+    let refuse = |what: String| {
+        BawleyError::new(ErrorCode::UnsupportedArchitecture, what).with_action(
+            "Confirm the artifact with 'bawley inspect'; Inkling 2 parameters are never guessed.",
+        )
+    };
+    let req_u64 = |key: &str| -> Result<usize> {
+        insp.get_u64(key)
+            .filter(|&v| v > 0)
+            .map(|v| v as usize)
+            .ok_or_else(|| refuse(format!("inkling2 artifact is missing positive {key:?}")))
+    };
+    let req_f32 = |key: &str| -> Result<f32> {
+        insp.get(key)
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32)
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| refuse(format!("inkling2 artifact is missing finite {key:?}")))
+    };
+    let get_u64_at = |key: &str, l: usize| -> Option<usize> {
+        match insp.get(key) {
+            Some(bawley_manifest::gguf::GgufValue::Array(arr)) => {
+                arr.get(l).and_then(|v| v.as_u64()).map(|v| v as usize)
+            }
+            Some(v) => v.as_u64().map(|v| v as usize),
+            None => None,
+        }
+    };
+
+    let n_layers = req_u64("inkling2.block_count")?;
+    let hidden = req_u64("inkling2.embedding_length")?;
+    let eps = req_f32("inkling2.attention.layer_norm_rms_epsilon")?;
+    let qk_clip = req_f32("inkling2.attention.qk_clip")?;
+    let attn_res_block_size = req_u64("inkling2.attn_res.block_size")?;
+    let n_conv = req_u64("inkling2.shortconv.l_cache")?;
+    if !(2..=64).contains(&n_conv) {
+        return Err(refuse(format!(
+            "inkling2 shortconv.l_cache ({n_conv}) must be in 2..=64"
+        )));
+    }
+    let n_rel = req_u64("inkling2.attention.relative_length")?;
+    let rel_extent_full = req_u64("inkling2.attention.relative_extent")?;
+    let rel_clip = req_f32("inkling2.attention.relative_clip")?;
+    let log_scale_floor = req_u64("inkling2.attention.log_scale_floor")?;
+    let log_scale_alpha = req_f32("inkling2.attention.log_scale_alpha")?;
+    let n_swa = req_u64("inkling2.attention.sliding_window")?;
+    let vocab_padded = req_u64("inkling2.vocab_size")?;
+    let vocab_unpadded = req_u64("inkling2.vocab_size_unpadded")?;
+    if vocab_unpadded > vocab_padded {
+        return Err(refuse(format!(
+            "inkling2 vocab_size_unpadded ({vocab_unpadded}) > vocab_size ({vocab_padded})"
+        )));
+    }
+    let situ_beta = req_f32("inkling2.activation.situ_beta")?;
+    let situ_linear_beta = req_f32("inkling2.activation.situ_linear_beta")?;
+    if eps <= 0.0
+        || qk_clip <= 0.0
+        || rel_clip <= 0.0
+        || situ_beta <= 0.0
+        || situ_linear_beta <= 0.0
+    {
+        return Err(refuse(
+            "inkling2 norm/clip/situ parameters must be positive".into(),
+        ));
+    }
+    let weights_scale = insp
+        .get("inkling2.expert_weights_scale")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .filter(|&v| v > 0.0)
+        .unwrap_or(1.0);
+    let final_logit_softcap = insp
+        .get("inkling2.final_logit_softcapping")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .filter(|&v| v > 0.0);
+    let expert_count = req_u64("inkling2.expert_count")?;
+
+    // Per-layer SWA pattern (`inkling2.attention.sliding_window_pattern`).
+    let swa_pattern: Vec<bool> = match insp.get("inkling2.attention.sliding_window_pattern") {
+        Some(bawley_manifest::gguf::GgufValue::Array(arr)) if arr.len() == n_layers => arr
+            .iter()
+            .map(|v| match v {
+                bawley_manifest::gguf::GgufValue::Bool(b) => *b,
+                other => other.as_u64().unwrap_or(0) != 0,
+            })
+            .collect(),
+        _ => {
+            return Err(refuse(format!(
+                "inkling2 artifact is missing boolean/u32 sliding_window_pattern of length {n_layers}"
+            )));
+        }
+    };
+
+    let find = |name: &str| -> Option<Tensor> {
+        insp.tensors
+            .iter()
+            .position(|t| t.name == name)
+            .map(|index| Tensor { index })
+    };
+    let index = |name: &str| -> Result<Tensor> {
+        find(name).ok_or_else(|| refuse(format!("inkling2 artifact is missing tensor {name:?}")))
+    };
+
+    let embedding = index("token_embd.weight")?;
+    let tok_norm = index("token_embd_norm.weight")?;
+    let head = index("output.weight")?;
+    let final_norm = index("output_norm.weight")?;
+    let output_res_query = index("output_res_query.weight")?;
+
+    let mut layers = Vec::with_capacity(n_layers);
+    for (l, &is_swa) in swa_pattern.iter().enumerate() {
+        let pw = |s: &str| format!("blk.{l}.{s}.weight");
+        let heads = get_u64_at("inkling2.attention.head_count", l)
+            .filter(|&v| v > 0)
+            .ok_or_else(|| refuse(format!("inkling2 missing head_count for layer {l}")))?;
+        let kv_heads = get_u64_at("inkling2.attention.head_count_kv", l)
+            .filter(|&v| v > 0)
+            .ok_or_else(|| refuse(format!("inkling2 missing head_count_kv for layer {l}")))?;
+        if !heads.is_multiple_of(kv_heads) {
+            return Err(refuse(format!(
+                "inkling2 layer {l} head_count ({heads}) not divisible by head_count_kv ({kv_heads})"
+            )));
+        }
+        let q_t = index(&pw("attn_q"))?;
+        let head_dim = get_u64_at("inkling2.attention.key_length", l)
+            .filter(|&v| v > 0)
+            .unwrap_or_else(|| (insp.tensors[q_t.index].dims[1] as usize) / heads);
+        let expert_used = get_u64_at("inkling2.expert_used_count", l)
+            .filter(|&v| v > 0 && v <= expert_count)
+            .ok_or_else(|| refuse(format!("inkling2 missing expert_used_count for layer {l}")))?;
+
+        let (q_inp_norm, k_inp_norm, v_inp_norm, k_conv_proj, v_conv_proj) = if is_swa {
+            let n = index(&pw("attn_norm"))?;
+            (n, n, n, None, None)
+        } else {
+            (
+                index(&pw("attn_q_inp_norm"))?,
+                index(&pw("attn_k_inp_norm"))?,
+                index(&pw("attn_v_inp_norm"))?,
+                Some(index(&pw("attn_k_conv_proj"))?),
+                Some(index(&pw("attn_v_conv_proj"))?),
+            )
+        };
+        let attn_res_query = if l > 0 {
+            Some(index(&pw("attn_res_query"))?)
+        } else {
+            None
+        };
+        let gate_up_exps = index(&pw("ffn_gate_up_exps"))?;
+        let down_exps = index(&pw("ffn_down_exps"))?;
+        let exp_width = get_u64_at("inkling2.expert_feed_forward_length", l)
+            .filter(|&v| v > 0)
+            .unwrap_or_else(|| insp.tensors[down_exps.index].dims[0] as usize);
+
+        layers.push(LayerSpec {
+            pre_norm: None,
+            hc_attn: None,
+            mixer: MixerSpec::Inkling2(super::graph::Inkling2AttnSpec {
+                is_swa,
+                heads,
+                kv_heads,
+                head_dim,
+                window: is_swa.then_some(n_swa),
+                n_conv,
+                n_rel,
+                rel_extent: if is_swa { n_swa } else { rel_extent_full },
+                qk_clip,
+                rel_clip,
+                log_scale_floor,
+                log_scale_alpha,
+                q_inp_norm,
+                k_inp_norm,
+                v_inp_norm,
+                q: q_t,
+                k: index(&pw("attn_k"))?,
+                v: index(&pw("attn_v"))?,
+                o: index(&pw("attn_output"))?,
+                gate: index(&pw("attn_gate"))?,
+                q_clip: index(&pw("attn_q_clip"))?,
+                sink_proj: index(&pw("attn_sink_proj"))?,
+                rel: index(&pw("attn_rel"))?,
+                rel_bias: index(&pw("attn_rel_bias"))?,
+                rel_clip_w: index(&pw("attn_rel_clip"))?,
+                k_conv: index(&pw("attn_k_conv"))?,
+                v_conv: index(&pw("attn_v_conv"))?,
+                k_conv_proj,
+                v_conv_proj,
+                post_conv: index(&pw("attn_post_conv"))?,
+                attn_res_query,
+                ffn_res_query: index(&pw("ffn_res_query"))?,
+                ffn_post_conv: index(&pw("ffn_post_conv"))?,
+                starts_new_res_block: l.is_multiple_of(attn_res_block_size),
+            }),
+            mixer_out_norm: None,
+            post_norm: Some(index(&pw("ffn_norm"))?),
+            hc_ffn: None,
+            ffn: FfnSpec::Moe {
+                router: index(&pw("ffn_gate_inp"))?,
+                router_bias: None,
+                router_scale: None,
+                gate_up: MoeGateUpSpec::Merged(gate_up_exps),
+                down_exps,
+                gate_exps_bias: None,
+                up_exps_bias: None,
+                down_exps_bias: None,
+                down_exps_scale: None,
+                moe_pre_norm: None,
+                moe_out_norm: None,
+                expert_count,
+                expert_used,
+                width: exp_width,
+                gating: MoeGating::Sigmoid,
+                activation: MoeActivation::Situ {
+                    beta: situ_beta,
+                    linear_beta: situ_linear_beta,
+                },
+                exp_probs_bias: find(&format!("blk.{l}.exp_probs_b.bias")),
+                norm_topk_prob: true,
+                weights_norm_eps: 1e-20,
+                weights_scale,
+                shared: None,
+            },
+            ffn_out_norm: None,
+            gemma4_ple_layer: None,
+            out_scale: None,
+        });
+    }
+
+    Ok(ModelGraph {
+        architecture: "inkling2".to_string(),
+        hidden,
+        vocab: vocab_padded,
+        eps,
+        embedding,
+        tok_norm: Some(tok_norm),
+        embedding_scale: None,
+        hc_count: 1,
+        layers,
+        output_res_query: Some(output_res_query),
+        final_norm: Some(final_norm),
+        hc_head: None,
+        ple: None,
+        head,
+        gemma4_ple: None,
+        vocab_unpadded: (vocab_unpadded < vocab_padded).then_some(vocab_unpadded),
+        final_logit_softcap,
+        mtp: None,
+        eos_token_id: insp
+            .get_u64("tokenizer.ggml.eos_token_id")
+            .map(|v| v as u32),
+    })
 }
