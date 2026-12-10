@@ -77,7 +77,12 @@ if [ -n "${NOTARY_PROFILE:-}" ]; then
         echo "error: NOTARY_PROFILE requires CODESIGN_IDENTITY" >&2
         exit 1
     fi
-    xcrun notarytool submit "$TARBALL" --keychain-profile "$NOTARY_PROFILE" --wait
+    # notarytool accepts .zip/.dmg/.pkg (not .tar.gz); submit a temporary zip of the signed binary.
+    NOTARY_ZIP="dist/${PKG_NAME}-notary.zip"
+    rm -f "$NOTARY_ZIP"
+    ditto -c -k "${STAGE_DIR}/bawley" "$NOTARY_ZIP"
+    xcrun notarytool submit "$NOTARY_ZIP" --keychain-profile "$NOTARY_PROFILE" --wait
+    rm -f "$NOTARY_ZIP"
 fi
 
 (
