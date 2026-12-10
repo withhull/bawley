@@ -1,15 +1,15 @@
 [package]
-name = "chine-backend"
+name = "bawley-backend"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Chine versioned inference-backend interface"
+description = "Bawley versioned inference-backend interface"
 
 [dependencies]
-chine-manifest.workspace = true
+bawley-manifest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

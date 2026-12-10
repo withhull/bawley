@@ -1,17 +1,17 @@
 [package]
-name = "chine-core"
+name = "bawley-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "ChineCore: experimental custom native executor (ADR-005)"
+description = "BawleyCore: experimental custom native executor (ADR-005)"
 
 [dependencies]
-chine-manifest.workspace = true
-chine-backend.workspace = true
-chine-metal.workspace = true
+bawley-manifest.workspace = true
+bawley-backend.workspace = true
+bawley-metal.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 libc.workspace = true

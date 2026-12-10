@@ -1,4 +1,4 @@
-//! Chine inference-backend interface (ADR-005).
+//! Bawley inference-backend interface (ADR-005).
 //!
 //! A narrow, versioned contract between the supervisor and execution
 //! backends. Backends own weights, kernels, samplers, and execution buffers;
@@ -13,9 +13,9 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use chine_manifest::error::{ChineError, ErrorCode, Result};
-use chine_manifest::plan::ExecutionPlan;
-use chine_manifest::records::EngineIdentity;
+use bawley_manifest::error::{BawleyError, ErrorCode, Result};
+use bawley_manifest::plan::ExecutionPlan;
+use bawley_manifest::records::EngineIdentity;
 
 pub mod grammar;
 pub mod output;
@@ -34,8 +34,8 @@ pub enum BackendId {
     ReferenceTest,
     /// Experimental custom native executor (ADR-005). Real weights, scalar
     /// reference kernels at Stage 0.
-    #[serde(rename = "chinecore")]
-    ChineCore,
+    #[serde(rename = "bawleycore")]
+    BawleyCore,
     /// Pinned llama.cpp via the checked C shim: the compatibility backend and
     /// numerical oracle (ADR-005/ADR-006).
     #[serde(rename = "llama.cpp")]
@@ -46,7 +46,7 @@ impl BackendId {
     pub fn as_str(self) -> &'static str {
         match self {
             BackendId::ReferenceTest => "reference-test",
-            BackendId::ChineCore => "chinecore",
+            BackendId::BawleyCore => "bawleycore",
             BackendId::LlamaCpp => "llama.cpp",
         }
     }
@@ -54,7 +54,7 @@ impl BackendId {
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "reference-test" => Some(BackendId::ReferenceTest),
-            "chinecore" => Some(BackendId::ChineCore),
+            "bawleycore" => Some(BackendId::BawleyCore),
             "llama.cpp" | "llama" => Some(BackendId::LlamaCpp),
             _ => None,
         }
@@ -70,7 +70,7 @@ pub struct BackendCapabilities {
     pub moe: bool,
     pub hybrid: bool,
     pub ternary: bool,
-    /// True when the backend requires a GPU bridge. Stage 0 ChineCore is
+    /// True when the backend requires a GPU bridge. Stage 0 BawleyCore is
     /// scalar CPU; the flag exists so the supervisor can say so honestly.
     pub requires_gpu: bool,
     pub notes: Vec<String>,
@@ -239,7 +239,7 @@ impl SamplingPolicy {
     /// Validate the settings; unsupported values are typed rejections.
     pub fn validate(&self) -> Result<()> {
         if !self.temperature.is_finite() || !(0.0..=2.0).contains(&self.temperature) {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 format!(
                     "temperature {} is outside the supported range 0.0..=2.0",
@@ -249,7 +249,7 @@ impl SamplingPolicy {
         }
         if let Some(p) = self.top_p {
             if !p.is_finite() || !(0.0..=1.0).contains(&p) {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidRequest,
                     format!("top_p {p} is outside the supported range 0.0..=1.0"),
                 ));
@@ -325,7 +325,7 @@ pub enum BatchEvent<'a> {
     },
     Error {
         member: usize,
-        error: ChineError,
+        error: BawleyError,
     },
 }
 
@@ -591,19 +591,19 @@ pub trait InferenceBackend: Send {
         ctl: &mut BatchControl<'_>,
     ) -> Result<()> {
         if requests.is_empty() {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "generate_batch requires at least one member",
             ));
         }
         if ctl.cancels.len() != requests.len() {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::Internal,
                 "generate_batch cancel slice length does not match requests",
             ));
         }
         if requests.len() > 1 {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 format!(
                     "backend {} supports at most {} decode slot(s) on this load (requested {})",
@@ -679,14 +679,14 @@ pub trait InferenceBackend: Send {
     /// Backends that do not expose embeddings refuse with `ErrorCode::Unavailable`
     /// rather than fabricating synthetic vectors.
     fn embed(&mut self, _tokens: &[u32], _normalize: bool) -> Result<Vec<f32>> {
-        Err(ChineError::new(
+        Err(BawleyError::new(
             ErrorCode::Unavailable,
             format!(
                 "backend {} does not support embeddings in this build",
                 self.backend_id().as_str()
             ),
         )
-        .with_action("Run with --engine chinecore to compute real model embeddings."))
+        .with_action("Run with --engine bawleycore to compute real model embeddings."))
     }
 
     fn stats(&self) -> BackendStats;
@@ -708,7 +708,7 @@ impl ArtifactRef {
     /// store's canonical payload path; hashes are the recorded identities the
     /// backend must re-verify before executing.
     pub fn from_record(
-        artifact: &chine_manifest::records::ModelArtifact,
+        artifact: &bawley_manifest::records::ModelArtifact,
         payload_path: &std::path::Path,
     ) -> Self {
         Self {
@@ -730,7 +730,7 @@ impl ArtifactRef {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineKind {
     ReferenceTest,
-    ChineCore,
+    BawleyCore,
     LlamaCpp,
 }
 
@@ -738,7 +738,7 @@ impl EngineKind {
     pub fn backend_id(self) -> BackendId {
         match self {
             EngineKind::ReferenceTest => BackendId::ReferenceTest,
-            EngineKind::ChineCore => BackendId::ChineCore,
+            EngineKind::BawleyCore => BackendId::BawleyCore,
             EngineKind::LlamaCpp => BackendId::LlamaCpp,
         }
     }
@@ -757,7 +757,7 @@ mod tests {
     fn backend_ids_roundtrip_on_the_wire() {
         for id in [
             BackendId::ReferenceTest,
-            BackendId::ChineCore,
+            BackendId::BawleyCore,
             BackendId::LlamaCpp,
         ] {
             let s = serde_json::to_string(&id).unwrap();
@@ -789,7 +789,7 @@ mod tests {
         assert!(is_synthetic_engine(
             "reference-test (kernels not implemented: K01)"
         ));
-        assert!(!is_synthetic_engine("chinecore"));
+        assert!(!is_synthetic_engine("bawleycore"));
         assert!(!is_synthetic_engine("native"));
     }
 }

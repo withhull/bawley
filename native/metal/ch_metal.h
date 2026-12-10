@@ -1,5 +1,5 @@
 /*
- * ch_metal.h — ChineCore <-> Metal narrow C ABI (ADR-007).
+ * ch_metal.h — BawleyCore <-> Metal narrow C ABI (ADR-007).
  *
  * One context owns one MTLDevice, one MTLCommandQueue, and the compiled
  * compute pipelines for the operations declared here. Buffers are opaque
@@ -13,8 +13,8 @@
  * observed from any thread. Return 0 on success, a CH_METAL_ERR_* code on
  * failure, with a human-readable message in `err` when provided.
  *
- * This is NOT the worker ABI (native/executor/chine_worker_abi.h); only
- * ChineCore uses this interface.
+ * This is NOT the worker ABI (native/executor/bawley_worker_abi.h); only
+ * BawleyCore uses this interface.
  */
 #ifndef CH_METAL_H
 #define CH_METAL_H

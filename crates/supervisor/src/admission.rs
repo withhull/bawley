@@ -9,9 +9,9 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
-use chine_manifest::error::{ChineError, ErrorCode, Result};
-use chine_manifest::records::ReserveClass;
-use chine_manifest::units::Bytes;
+use bawley_manifest::error::{BawleyError, ErrorCode, Result};
+use bawley_manifest::records::ReserveClass;
+use bawley_manifest::units::Bytes;
 
 #[derive(Debug)]
 struct Reservation {
@@ -77,7 +77,7 @@ impl LiveLedger {
             .saturating_add(self.overhead_estimate)
             .saturating_add(self.safety_reserve);
         if admitted > self.budget {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidPlan,
                 format!(
                     "reservation '{}' of {} would need {} (R {} + U {} + H {}) against budget {}",

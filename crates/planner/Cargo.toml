@@ -1,15 +1,15 @@
 [package]
-name = "chine-planner"
+name = "bawley-planner"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Chine feasibility, memory admission, and cost planning"
+description = "Bawley feasibility, memory admission, and cost planning"
 
 [dependencies]
-chine-manifest.workspace = true
+bawley-manifest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 libc.workspace = true

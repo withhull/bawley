@@ -2,7 +2,7 @@
 
 ## What this project is
 
-Chine is a Mac-native, high-performance local inference framework for
+Bawley is a Mac-native, high-performance local inference framework for
 Apple Silicon. Canonical positioning and the five engineering goals live in
 `docs/adr/ADR-006-positioning-and-memory-tiers.md` (Addendum 2026-11-23: no
 declared memory minimum — admission is typed and decides per model and per
@@ -18,9 +18,9 @@ scripts/test.sh      # fmt check + clippy -D warnings + full test suite
 scripts/demo.sh      # end-to-end demo on a generated fixture (temp data dir)
 scripts/fetch-llama.sh # pinned llama.cpp reference + tm shim into .deps/ (gitignored)
 
-cargo test -p chine-core          # single crate
-CHINE_DATA_DIR=$(mktemp -d) target/debug/chine doctor
-cargo run -p chine-manifest --example gen_fixture -- /tmp/fixture.gguf
+cargo test -p bawley-core          # single crate
+BAWLEY_DATA_DIR=$(mktemp -d) target/debug/bawley doctor
+cargo run -p bawley-manifest --example gen_fixture -- /tmp/fixture.gguf
 ```
 
 Always run `scripts/test.sh` before calling work done. It is the same gate
@@ -51,15 +51,15 @@ what was verified, with which command, on which artifact).
    leased through completion fences; never reclaim in-flight memory to fake
    fast cancellation.
 5. **Backends behind the interface.** New execution work implements
-   `chine_backend::InferenceBackend` (ADR-005) or stays outside the
+   `bawley_backend::InferenceBackend` (ADR-005) or stays outside the
    runtime. Do not couple new engines to the supervisor directly.
 6. **Comparisons are measured, not asserted.** Benchmark against
    llama.cpp / MLX / Splash only under the four-way identity rules
    (identical artifacts, token IDs, numerical profiles, declared cache
    state) with registered tolerances (`benchmarks/README.md`). Reference
-   comparisons run through `chine verify --reference`; llama.cpp is
+   comparisons run through `bawley verify --reference`; llama.cpp is
    pinned and loaded at runtime (`scripts/fetch-llama.sh`,
-   `CHINE_LLAMA_LIB`), never vendored.
+   `BAWLEY_LLAMA_LIB`), never vendored.
 7. **No unmeasured rewrites.** Profile first; a custom kernel or replacement
    subsystem must demonstrate a gap or a capability the reference path lacks.
 8. **Architecture decisions get an ADR** in `docs/adr/` before restructuring
@@ -71,13 +71,13 @@ what was verified, with which command, on which artifact).
   interface), `planner` (admission/cost), `store` (artifacts/packing),
   `core` (custom executor), `supervisor` (runtime/API/bench/verify),
   `cli`. Dependencies point one way; never create cycles.
-- Typed errors only: `chine_manifest::ErrorCode` (`crates/manifest/src/error.rs`),
+- Typed errors only: `bawley_manifest::ErrorCode` (`crates/manifest/src/error.rs`),
   each with a safe next action. No `anyhow` in library crates.
 - Units are exact: `Bytes` (GiB != GB). JSON/serde for all records; schema
   versions bump with migration notes.
 - Upstream constants that matter are pinned by revision and re-derived, not
   hand-edited (see `crates/manifest/src/ggml.rs`).
-- Tests: fixture-based (`chine_manifest::testing` writes valid tiny GGUF
+- Tests: fixture-based (`bawley_manifest::testing` writes valid tiny GGUF
   files with finite values); adversarial cases belong next to the code they
   guard. Isolated-worker e2e coverage lives in `crates/cli/tests/e2e.rs`.
 - Keep the README clean and current: short sections, real states, no
@@ -85,8 +85,8 @@ what was verified, with which command, on which artifact).
 
 ## Data and secrets
 
-- Runtime data defaults to `~/Library/Application Support/Chine`
-  (`CHINE_DATA_DIR` overrides; tests always use temp dirs).
+- Runtime data defaults to `~/Library/Application Support/Bawley`
+  (`BAWLEY_DATA_DIR` overrides; tests always use temp dirs).
 - API tokens live in `control/api-token` (0600). Never log prompts,
   completions, or tokens; logs are structured, rotated, and capped.
 - Never commit secrets, model weights, or generated store data.

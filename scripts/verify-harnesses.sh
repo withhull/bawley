@@ -1,5 +1,5 @@
 #!/bin/sh
-# End-to-end verification of Chine CLI + OpenAI + Anthropic + Ollama harnesses
+# End-to-end verification of Bawley CLI + OpenAI + Anthropic + Ollama harnesses
 # against a real local GGUF model on Apple Silicon Metal.
 #
 # Usage: scripts/verify-harnesses.sh <model.gguf> [budget]
@@ -8,8 +8,8 @@ cd "$(dirname "$0")/.."
 
 MODEL="${1:?usage: scripts/verify-harnesses.sh <model.gguf> [budget]}"
 BUDGET="${2:-3GiB}"
-BIN="target/release/chine"
-[ -x "$BIN" ] || cargo build --release -p chine-cli
+BIN="target/release/bawley"
+[ -x "$BIN" ] || cargo build --release -p bawley-cli
 
 TMP="$(mktemp -d)"
 PORT=18378
@@ -23,7 +23,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-export CHINE_DATA_DIR="$TMP"
+export BAWLEY_DATA_DIR="$TMP"
 
 echo "=== 1. CLI catalog, import, list, info/show, alias/cp, embed, chat ==="
 "$BIN" pull --list >/dev/null
@@ -39,7 +39,7 @@ printf '%s\n' "$SHOW_OUT" | grep -q "artifact id:"
 "$BIN" info test:copy --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert set(["test:model","test:copy","test:copy2"]).issubset(set(d["aliases"])), d; print("alias/cp OK:", d["aliases"])'
 
 EMB_OUT="$("$BIN" embed test:model --memory-budget "$BUDGET" --context 2048 --input "Paris is the capital of France." --json)"
-echo "$EMB_OUT" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["dimensions"] > 0 and abs(d["l2_norm"] - 1.0) < 1e-4 and len(d["embedding"]) == d["dimensions"], d; print("chine embed OK: dim=%d, l2=%.6f, %dms" % (d["dimensions"], d["l2_norm"], d["elapsed_ms"]))'
+echo "$EMB_OUT" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["dimensions"] > 0 and abs(d["l2_norm"] - 1.0) < 1e-4 and len(d["embedding"]) == d["dimensions"], d; print("bawley embed OK: dim=%d, l2=%.6f, %dms" % (d["dimensions"], d["l2_norm"], d["elapsed_ms"]))'
 
 CHAT_OUT="$("$BIN" chat test:model --memory-budget "$BUDGET" --context 2048 --max-output 16 --message "Reply with only the word: Paris" --json)"
 echo "$CHAT_OUT" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["committed_tokens"] > 0, d; print("chat --message OK:", repr(d["reply"]))'
@@ -47,18 +47,18 @@ echo "$CHAT_OUT" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d
 REPL_OUT="$(printf 'My favorite color is blue.\nWhat is my favorite color?\n/exit\n' | "$BIN" chat test:model --memory-budget "$BUDGET" --context 2048 --max-output 24 2>/dev/null)"
 echo "chat REPL OK (output len=${#REPL_OUT})"
 
-echo "=== 2. Start chine serve (--no-auth loopback for Ollama + OpenAI + Anthropic harnesses) ==="
+echo "=== 2. Start bawley serve (--no-auth loopback for Ollama + OpenAI + Anthropic harnesses) ==="
 "$BIN" serve --port "$PORT" --memory-budget "$BUDGET" --context 2048 --no-auth > "$TMP/serve.log" 2>&1 &
 SERVER_PID=$!
 
-# Wait for readiness probe (`GET /` -> "Chine is running")
+# Wait for readiness probe (`GET /` -> "Bawley is running")
 for _ in $(seq 1 50); do
-    if curl -fsS "http://127.0.0.1:${PORT}/" 2>/dev/null | grep -q "Chine is running"; then
+    if curl -fsS "http://127.0.0.1:${PORT}/" 2>/dev/null | grep -q "Bawley is running"; then
         break
     fi
     sleep 0.1
 done
-curl -fsS "http://127.0.0.1:${PORT}/" | grep -q "Chine is running"
+curl -fsS "http://127.0.0.1:${PORT}/" | grep -q "Bawley is running"
 echo "GET / (Ollama liveness) OK"
 
 python3 - "$PORT" <<'PY'
@@ -216,17 +216,17 @@ PY
 
 echo "=== 3. CLI ps, unload/stop, rm ==="
 "$BIN" ps --port "$PORT" | grep -q "test:model"
-echo "chine ps OK"
+echo "bawley ps OK"
 
-"$BIN" unload test:model --port "$PORT" --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["unloaded"] == 1, d; print("chine unload OK")'
-"$BIN" ps --port "$PORT" --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert len(d["loaded_models"]) == 0, d; print("chine ps after unload OK (0 loaded)")'
-"$BIN" stop --port "$PORT" --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["unloaded"] == 0, d; print("chine stop alias OK")'
+"$BIN" unload test:model --port "$PORT" --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["unloaded"] == 1, d; print("bawley unload OK")'
+"$BIN" ps --port "$PORT" --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert len(d["loaded_models"]) == 0, d; print("bawley ps after unload OK (0 loaded)")'
+"$BIN" stop --port "$PORT" --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["unloaded"] == 0, d; print("bawley stop alias OK")'
 
 kill "$SERVER_PID"
 wait "$SERVER_PID" 2>/dev/null || true
 SERVER_PID=""
 
 "$BIN" rm test:model >/dev/null
-"$BIN" list --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert len(d["models"]) == 0, d; print("chine rm + empty list OK")'
+"$BIN" list --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert len(d["models"]) == 0, d; print("bawley rm + empty list OK")'
 
 echo "=== ALL HARNESSES PASSED END TO END ==="

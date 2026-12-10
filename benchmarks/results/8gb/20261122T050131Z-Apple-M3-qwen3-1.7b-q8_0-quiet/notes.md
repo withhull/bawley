@@ -15,12 +15,12 @@
 
 | engine | rounds | warm TTFT | warm e2e tok/s | warm decode tok/s | footprint peak |
 | --- | --- | --- | --- | --- | --- |
-| chinecore-metal | 3 | 588 ms | 40.89 | 44.93 | 2233 MiB |
+| bawleycore-metal | 3 | 588 ms | 40.89 | 44.93 | 2233 MiB |
 | llama-metal | 3 | 559 ms | 41.44 | 45.38 | 380 MiB |
 
 - Paired decode: median **0.990** (0.991 / 0.989 / 0.990) — the
   tightest paired band recorded in this harness on any model: both
-  engines steady to within ±0.05 tok/s (ChineCore 44.88-44.96,
+  engines steady to within ±0.05 tok/s (BawleyCore 44.88-44.96,
   llama.cpp 45.37-45.39, no bimodality this run). Decode at 99%, the
   >= 90% bar met in every pair.
 - Paired TTFT: median **1.05x** — prefill **~95%** (585-589 vs

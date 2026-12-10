@@ -1,4 +1,4 @@
-//! Compiles the ChineCore–Metal C ABI (ADR-007) on macOS: one Objective-C
+//! Compiles the BawleyCore–Metal C ABI (ADR-007) on macOS: one Objective-C
 //! translation unit, linked against Metal and Foundation. The MSL kernels
 //! are NOT compiled here — they ship as source (`native/metal/kernels.metal`)
 //! and are compiled by the OS Metal compiler at context creation, so no

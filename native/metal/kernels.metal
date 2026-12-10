@@ -1,5 +1,5 @@
 /*
- * ChineCore Metal kernels (ADR-007), compiled at runtime from this exact
+ * BawleyCore Metal kernels (ADR-007), compiled at runtime from this exact
  * repository revision. Correctness-first: every kernel is validated against
  * the CPU scalar reference before any tuning; see crates/metal tests.
  *
@@ -206,7 +206,7 @@ kernel void ch_copy_f32(device const float *src [[buffer(0)]],
 
 /*
  * Greedy argmax over f32 logits, exactly the CPU rule
- * (`chine_backend::sampling::argmax`): NaN entries are skipped, the
+ * (`bawley_backend::sampling::argmax`): NaN entries are skipped, the
  * largest value wins, and ties go to the lowest index. That order is
  * associative, so the two-pass parallel reduction returns the sequential
  * answer. CH_ARGMAX_NONE means every entry was NaN.

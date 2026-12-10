@@ -29,15 +29,15 @@ jobs:
       # tests (pinned llama.cpp library + artifacts) and physical-Mac
       # qualification are separate, machine-local gates.
       - name: build worker binary
-        run: cargo build -p chine-cli
+        run: cargo build -p bawley-cli
       - name: tests
         env:
-          CHINE_TEST_WORKER_BIN: ${{ github.workspace }}/target/debug/chine
-          CHINE_REQUIRE_ISOLATED_WORKER: "1"
+          BAWLEY_TEST_WORKER_BIN: ${{ github.workspace }}/target/debug/bawley
+          BAWLEY_REQUIRE_ISOLATED_WORKER: "1"
           # The macOS runners expose a Metal GPU (verified in run 39021321957:
           # GPU kernel tests executed, zero skips); a runner without a device
           # must fail the gate, never silently skip the GPU suite.
-          CHINE_REQUIRE_METAL: "1"
+          BAWLEY_REQUIRE_METAL: "1"
         run: cargo test --workspace
       # The llama.cpp reference backend, the pinned shim, and physical-Mac
       # qualification runs are intentionally NOT part of this workflow:

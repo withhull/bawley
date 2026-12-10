@@ -21,8 +21,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use chine_backend::{BackendId, BatchControl, BatchEvent, EngineKind, InferenceBackend};
-use chine_manifest::error::{ChineError, ErrorCode, Result};
+use bawley_backend::{BackendId, BatchControl, BatchEvent, EngineKind, InferenceBackend};
+use bawley_manifest::error::{BawleyError, ErrorCode, Result};
 
 use crate::engine::{GenControl, ReferenceTestEngine, RunState};
 use crate::proto::{hello_ack, validate_handshake, WorkerFrame};
@@ -40,8 +40,8 @@ const SCORE_CHUNK_FLOATS: usize = 16_384;
 fn make_backend(kind: EngineKind) -> Box<dyn InferenceBackend> {
     match kind {
         EngineKind::ReferenceTest => Box::new(ReferenceTestEngine::new()),
-        EngineKind::ChineCore => Box::new(chine_core::ChineCore::new()),
-        EngineKind::LlamaCpp => Box::new(chine_llamaref::LlamaRef::new()),
+        EngineKind::BawleyCore => Box::new(bawley_core::BawleyCore::new()),
+        EngineKind::LlamaCpp => Box::new(bawley_llamaref::LlamaRef::new()),
     }
 }
 
@@ -52,7 +52,7 @@ type Writer = Arc<Mutex<UnixStream>>;
 fn write_frame(writer: &Writer, frame: &WorkerFrame) -> Result<()> {
     let mut stream = writer
         .lock()
-        .map_err(|_| ChineError::new(ErrorCode::WorkerFailed, "worker writer lock poisoned"))?;
+        .map_err(|_| BawleyError::new(ErrorCode::WorkerFailed, "worker writer lock poisoned"))?;
     frame.write_to(&mut *stream)
 }
 
@@ -64,17 +64,17 @@ fn write_frame_best_effort(writer: &Writer, frame: &WorkerFrame) {
 /// be a private path (the store's tmp directory).
 pub fn run_worker(socket_path: &Path, engine: EngineKind) -> Result<()> {
     if socket_path.exists() {
-        std::fs::remove_file(socket_path).map_err(ChineError::from)?;
+        std::fs::remove_file(socket_path).map_err(BawleyError::from)?;
     }
     let listener = UnixListener::bind(socket_path).map_err(|e| {
-        ChineError::new(
+        BawleyError::new(
             ErrorCode::WorkerFailed,
             format!("cannot bind worker socket {}: {e}", socket_path.display()),
         )
         .with_source(e)
     })?;
     let (stream, _) = listener.accept().map_err(|e| {
-        ChineError::new(ErrorCode::WorkerFailed, format!("accept failed: {e}")).with_source(e)
+        BawleyError::new(ErrorCode::WorkerFailed, format!("accept failed: {e}")).with_source(e)
     })?;
     let result = serve(stream, engine);
     let _ = std::fs::remove_file(socket_path);
@@ -125,7 +125,7 @@ fn serve(stream: UnixStream, kind: EngineKind) -> Result<()> {
     let mut loaded = false;
 
     // Reader (main thread only) and shared writer (main + heartbeat threads).
-    let reader = RefCell::new(stream.try_clone().map_err(ChineError::from)?);
+    let reader = RefCell::new(stream.try_clone().map_err(BawleyError::from)?);
     let writer: Writer = Arc::new(Mutex::new(stream));
     let cancel = Arc::new(AtomicBool::new(false));
     let paused = Arc::new(AtomicBool::new(false));
@@ -155,7 +155,7 @@ fn serve(stream: UnixStream, kind: EngineKind) -> Result<()> {
             )?;
         }
         Some(_) => {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::WorkerFailed,
                 "first frame was not Hello",
             ))
@@ -196,7 +196,7 @@ fn serve(stream: UnixStream, kind: EngineKind) -> Result<()> {
                         if !caps.architectures.is_empty() {
                             if let Some(arch) = artifact.arch_id.as_deref() {
                                 if !caps.supports_arch(arch) {
-                                    return Err(ChineError::new(
+                                    return Err(BawleyError::new(
                                         ErrorCode::UnsupportedArchitecture,
                                         format!(
                                             "backend {} does not execute architecture {arch:?} in this build (supported: {})",
@@ -321,7 +321,7 @@ fn serve(stream: UnixStream, kind: EngineKind) -> Result<()> {
                     if members.is_empty() {
                         write_frame(
                             &writer,
-                            &error_frame(&ChineError::new(
+                            &error_frame(&BawleyError::new(
                                 ErrorCode::InvalidRequest,
                                 "GenerateBatch requires at least one member",
                             )),
@@ -332,7 +332,7 @@ fn serve(stream: UnixStream, kind: EngineKind) -> Result<()> {
                     if members.len() > slots {
                         write_frame(
                             &writer,
-                            &error_frame(&ChineError::new(
+                            &error_frame(&BawleyError::new(
                                 ErrorCode::InvalidRequest,
                                 format!(
                                     "GenerateBatch of {} members exceeds the {} prepared decode slot(s)",
@@ -343,11 +343,11 @@ fn serve(stream: UnixStream, kind: EngineKind) -> Result<()> {
                         )?;
                         continue;
                     }
-                    let mut bad_member: Option<ChineError> = None;
+                    let mut bad_member: Option<BawleyError> = None;
                     let mut seen_ids = std::collections::HashSet::with_capacity(members.len());
                     for m in &members {
                         if !seen_ids.insert(m.request_id.clone()) {
-                            bad_member = Some(ChineError::new(
+                            bad_member = Some(BawleyError::new(
                                 ErrorCode::InvalidRequest,
                                 format!("duplicate request_id {:?} in GenerateBatch", m.request_id),
                             ));
@@ -537,7 +537,7 @@ fn serve(stream: UnixStream, kind: EngineKind) -> Result<()> {
                 other => {
                     // Unexpected but harmless control frames (e.g. heartbeat
                     // from a confused client) are a protocol violation.
-                    return Err(ChineError::new(
+                    return Err(BawleyError::new(
                         ErrorCode::WorkerFailed,
                         format!("unexpected control frame in worker: {other:?}"),
                     ));
@@ -547,7 +547,7 @@ fn serve(stream: UnixStream, kind: EngineKind) -> Result<()> {
     }
 }
 
-fn error_frame(e: &ChineError) -> WorkerFrame {
+fn error_frame(e: &BawleyError) -> WorkerFrame {
     WorkerFrame::Error {
         code: e.code().as_str().into(),
         message: e.message().to_string(),
@@ -602,7 +602,7 @@ fn generate_streaming(
         }
     };
     let pending_state: Cell<Option<RunState>> = Cell::new(None);
-    let mut outcome_slot: Option<ChineError> = None;
+    let mut outcome_slot: Option<BawleyError> = None;
     let result = {
         let mut on_token = |index: u64, text: &str| -> bool {
             let _ = drain_control(reader, cancel, paused, trim_epoch, prefetch_enabled, writer);
@@ -623,7 +623,7 @@ fn generate_streaming(
             )
             .is_err()
             {
-                outcome_slot = Some(ChineError::new(
+                outcome_slot = Some(BawleyError::new(
                     ErrorCode::WorkerFailed,
                     "supervisor connection lost while streaming",
                 ));
@@ -707,7 +707,7 @@ fn generate_batch_streaming(
             cancel_all();
         }
     };
-    let mut write_error: Option<ChineError> = None;
+    let mut write_error: Option<BawleyError> = None;
     let res = {
         let mut on_event = |ev: BatchEvent<'_>| -> bool {
             let _ = drain_batch_control();
@@ -731,7 +731,7 @@ fn generate_batch_streaming(
                         text: text.to_string(),
                     };
                     if write_frame(writer, &frame).is_err() {
-                        write_error = Some(ChineError::new(
+                        write_error = Some(BawleyError::new(
                             ErrorCode::WorkerFailed,
                             "supervisor connection lost while streaming batch",
                         ));
@@ -749,7 +749,7 @@ fn generate_batch_streaming(
                         timing: outcome.timing,
                     };
                     if write_frame(writer, &frame).is_err() {
-                        write_error = Some(ChineError::new(
+                        write_error = Some(BawleyError::new(
                             ErrorCode::WorkerFailed,
                             "supervisor connection lost while completing batch member",
                         ));
@@ -842,7 +842,7 @@ fn poll_frame(reader: &RefCell<UnixStream>, timeout: Duration) -> Result<PollRes
         if err.kind() == std::io::ErrorKind::Interrupted {
             return Ok(PollResult::Timeout);
         }
-        return Err(ChineError::from(err));
+        return Err(BawleyError::from(err));
     }
     if rc == 0 {
         return Ok(PollResult::Timeout);
@@ -855,7 +855,7 @@ fn poll_frame(reader: &RefCell<UnixStream>, timeout: Duration) -> Result<PollRes
     let mut stream = reader.borrow_mut();
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
-        .map_err(ChineError::from)?;
+        .map_err(BawleyError::from)?;
     match WorkerFrame::read_from(&mut *stream)? {
         Some(frame) => Ok(PollResult::Frame(Box::new(frame))),
         None => Ok(PollResult::Eof),
@@ -866,7 +866,7 @@ fn read_frame_blocking(reader: &RefCell<UnixStream>) -> Result<Option<WorkerFram
     let mut stream = reader.borrow_mut();
     stream
         .set_read_timeout(Some(Duration::from_secs(30)))
-        .map_err(ChineError::from)?;
+        .map_err(BawleyError::from)?;
     WorkerFrame::read_from(&mut *stream)
 }
 
@@ -876,13 +876,13 @@ pub fn engine_from_args(args: &[String]) -> Result<EngineKind> {
     while let Some(arg) = iter.next() {
         if arg == "--engine" {
             let value = iter.next().ok_or_else(|| {
-                ChineError::new(ErrorCode::InvalidRequest, "--engine needs a value")
+                BawleyError::new(ErrorCode::InvalidRequest, "--engine needs a value")
             })?;
             return match BackendId::parse(value) {
                 Some(BackendId::ReferenceTest) => Ok(EngineKind::ReferenceTest),
-                Some(BackendId::ChineCore) => Ok(EngineKind::ChineCore),
+                Some(BackendId::BawleyCore) => Ok(EngineKind::BawleyCore),
                 Some(BackendId::LlamaCpp) => Ok(EngineKind::LlamaCpp),
-                None => Err(ChineError::new(
+                None => Err(BawleyError::new(
                     ErrorCode::InvalidRequest,
                     format!("unknown worker engine {value:?}"),
                 )),
@@ -896,9 +896,9 @@ pub fn engine_from_args(args: &[String]) -> Result<EngineKind> {
 mod tests {
     use super::*;
     use crate::proto::{hello, WorkerFrame};
-    use chine_backend::ArtifactRef;
-    use chine_manifest::ids::Id;
-    use chine_manifest::plan::{ExecutionMode, ExecutionPlan, PlanContext};
+    use bawley_backend::ArtifactRef;
+    use bawley_manifest::ids::Id;
+    use bawley_manifest::plan::{ExecutionMode, ExecutionPlan, PlanContext};
 
     fn admitted_plan() -> ExecutionPlan {
         let mut p = ExecutionPlan::new_skeleton(
@@ -942,8 +942,8 @@ mod tests {
     fn engine_arg_parsing_is_strict() {
         assert_eq!(engine_from_args(&[]).unwrap(), EngineKind::ReferenceTest);
         assert_eq!(
-            engine_from_args(&["--engine".into(), "chinecore".into()]).unwrap(),
-            EngineKind::ChineCore
+            engine_from_args(&["--engine".into(), "bawleycore".into()]).unwrap(),
+            EngineKind::BawleyCore
         );
         assert_eq!(
             engine_from_args(&["--engine".into(), "llama".into()]).unwrap(),
@@ -988,7 +988,7 @@ mod tests {
             max_output_tokens: 50,
             stop: vec![],
             seed: 1,
-            sampling: chine_backend::SamplingPolicy::default(),
+            sampling: bawley_backend::SamplingPolicy::default(),
             ignore_eos: false,
             response_format: None,
         }
@@ -1139,7 +1139,7 @@ mod tests {
             max_output_tokens: 60,
             stop: vec![],
             seed: 0,
-            sampling: chine_backend::SamplingPolicy::default(),
+            sampling: bawley_backend::SamplingPolicy::default(),
             ignore_eos: false,
             response_format: None,
         }

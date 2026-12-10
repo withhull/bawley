@@ -2,7 +2,7 @@
 //! that executes any [`ModelGraph`].
 //!
 //! Every block is built from the qualified device operators
-//! ([`Qwen35Gpu`]'s `*_dev` ops and the `chine-metal` kernels). Each
+//! ([`Qwen35Gpu`]'s `*_dev` ops and the `bawley-metal` kernels). Each
 //! block offers a per-token `decode` and a chunked `prefill`, and both run
 //! the block's one sequential `core`, so the two paths cannot diverge. The
 //! engine owns one command buffer per decode step and per prefill chunk,
@@ -11,8 +11,8 @@
 
 use std::sync::Arc;
 
-use chine_manifest::error::{ChineError, ErrorCode, Result};
-use chine_metal::{
+use bawley_manifest::error::{BawleyError, ErrorCode, Result};
+use bawley_metal::{
     MetalBuffer, MetalContext, ARGMAX_NONE, ARGMAX_PARTIAL_BYTES, ATTENTION_SK_SLICES,
     GEMM_MAX_BATCH, GEMM_MMA_MAX_BATCH,
 };
@@ -47,7 +47,7 @@ pub const PREFILL_BATCH: usize = 512;
 /// bench's own ±1.2% band) — the chained accept rates on real-text-style
 /// prompts (1.46-1.91 per cycle) do not transfer to the frozen synthetic
 /// workload, so no request-level win is established and the default stays
-/// at the measured-safe one-draft form. CHINE_MTP_DRAFTS overrides it
+/// at the measured-safe one-draft form. BAWLEY_MTP_DRAFTS overrides it
 /// for experiments. Served tokens never depend on it.
 pub const MTP_DRAFTS: usize = 1;
 
@@ -55,7 +55,7 @@ pub const MTP_DRAFTS: usize = 1;
 /// n-gram / prompt-lookup speculation (ADR-014 item 3): 3 drafts + 1 anchor
 /// token = 4 verify rows, matching one full 4x4 register-tiled small-batch
 /// `mul_mv` tile in a single weight pass. Overridable via
-/// `CHINE_LOOKUP_DRAFTS` (1..=4). Works on every supported model family and
+/// `BAWLEY_LOOKUP_DRAFTS` (1..=4). Works on every supported model family and
 /// memory tier with zero extra weights.
 pub const LOOKUP_DRAFTS: usize = 3;
 
@@ -381,13 +381,13 @@ impl Matrix {
         let type_id = src.tensor_type_id(t.index)?;
         let (in_dim, out_dim) = src.tensor_dims(t.index)?;
         if out_dim <= 1 {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::Internal,
                 format!("tensor {} is 1-D; vectors use the f32 path", t.index),
             ));
         }
         if !matches!(type_id, 0 | 1 | 2 | 3 | 8 | 12 | 13 | 14) {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::UnsupportedQuantization,
                 format!(
                     "engine matrices must be F32, F16, Q8_0, Q4_0, Q4_1, Q4_K, Q5_K or Q6_K; tensor {} is type {type_id}",
@@ -426,13 +426,13 @@ impl Matrix {
     ) -> Result<Self> {
         let (total, type_id, in_dim, out_dim) = Self::validate_meta(src, t)?;
         let buf = slot.as_ref().ok_or_else(|| {
-            ChineError::new(
+            BawleyError::new(
                 ErrorCode::Internal,
                 format!("streamed matrix pool missing slot for tensor {}", t.index),
             )
         })?;
         if buf.len() < total {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::Internal,
                 format!(
                     "streamed matrix pool slot ({} B) smaller than tensor {} ({total} B)",
@@ -590,8 +590,8 @@ impl Matrix {
     }
 }
 
-fn unsupported_type(type_id: u32) -> ChineError {
-    ChineError::new(
+fn unsupported_type(type_id: u32) -> BawleyError {
+    BawleyError::new(
         ErrorCode::UnsupportedQuantization,
         format!("no device projection for stored type {type_id}"),
     )
@@ -895,7 +895,7 @@ impl SwiGluBlock {
         p: &mut Plan,
     ) -> Result<()> {
         let Some((gate, up, down, width, _)) = spec.dense_parts() else {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::Internal,
                 "SwiGluBlock::plan called on non-dense FFN",
             ));
@@ -924,7 +924,7 @@ impl SwiGluBlock {
         pool: Option<(&LayerMatrixPool, &mut Vec<StreamedUpload>)>,
     ) -> Result<Self> {
         let Some((gate, up, down, width, act)) = spec.dense_parts() else {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::Internal,
                 "SwiGluBlock::load called on non-dense FFN",
             ));
@@ -1038,7 +1038,7 @@ impl StackedMatrix {
         let (in_dim, out_dim) = src.tensor_dims(t.index)?;
         let slices = src.tensor_slices(t.index)? as usize;
         if slices != expected_slices || slices == 0 {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidArtifact,
                 format!(
                     "expert tensor {} has {slices} slices, expected {expected_slices}",
@@ -1047,7 +1047,7 @@ impl StackedMatrix {
             ));
         }
         if !total.is_multiple_of(slices as u64) {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidArtifact,
                 format!(
                     "expert tensor {} bytes ({total}) is not divisible by {slices} experts",
@@ -1056,7 +1056,7 @@ impl StackedMatrix {
             ));
         }
         if !matches!(type_id, 0 | 1 | 2 | 3 | 8 | 12 | 13 | 14) {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::UnsupportedQuantization,
                 format!(
                     "MoE expert tensor {} has unsupported GGML type {type_id}",
@@ -1104,13 +1104,13 @@ impl StackedMatrix {
         let (total, type_id, in_dim, out_dim, slices) =
             Self::validate_meta(src, t, expected_slices)?;
         let buf = slot.as_ref().ok_or_else(|| {
-            ChineError::new(
+            BawleyError::new(
                 ErrorCode::Internal,
                 format!("streamed MoE pool missing slot for tensor {}", t.index),
             )
         })?;
         if (buf.len() as u64) < total {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::Internal,
                 format!(
                     "streamed MoE pool slot ({} B) smaller than tensor {} ({total} B)",
@@ -1164,7 +1164,7 @@ impl StackedMatrix {
 /// dropped experts, and optional top-K probability renormalization.
 fn route_topk(logits: &[f32], k: usize, norm_topk_prob: bool) -> Result<Vec<(usize, f32)>> {
     if logits.is_empty() || k == 0 || k > logits.len() {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::Internal,
             format!("invalid MoE routing: {} logits, k={k}", logits.len()),
         ));
@@ -1172,7 +1172,7 @@ fn route_topk(logits: &[f32], k: usize, norm_topk_prob: bool) -> Result<Vec<(usi
     let mut max_v = f32::NEG_INFINITY;
     for &v in logits {
         if !v.is_finite() {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::Internal,
                 "MoE router produced non-finite logits",
             ));
@@ -1189,7 +1189,7 @@ fn route_topk(logits: &[f32], k: usize, norm_topk_prob: bool) -> Result<Vec<(usi
         sum += p;
     }
     if sum <= 0.0 || !sum.is_finite() {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::Internal,
             "MoE router softmax denominator is non-finite",
         ));
@@ -1384,7 +1384,7 @@ impl ExpertSliceDesc {
             StackedMatrix::validate_meta(src, t, expected_slices)?;
         let stride_bytes = total / slices as u64;
         if !out_dim.is_multiple_of(2) || !stride_bytes.is_multiple_of(2) {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidArtifact,
                 format!(
                     "merged expert tensor {} (out_dim={out_dim}, slice_bytes={stride_bytes}) must be evenly divisible into gate and up halves",
@@ -1475,7 +1475,7 @@ impl ExpertCachePlan {
             }
         }
         if total_experts == 0 {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidPlan,
                 "expert_cache_bytes was requested on a graph with no MoE layers",
             ));
@@ -1484,13 +1484,13 @@ impl ExpertCachePlan {
             .checked_add(max_up)
             .and_then(|v| v.checked_add(max_down))
             .ok_or_else(|| {
-                ChineError::new(
+                BawleyError::new(
                     ErrorCode::InvalidArtifact,
                     "MoE expert slot byte size overflows u64",
                 )
             })?;
         if slot_bytes == 0 || budget_bytes < slot_bytes {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidPlan,
                 format!(
                     "StreamedMoe expert cache budget ({budget_bytes} B) cannot hold even one routed expert slot ({slot_bytes} B)"
@@ -1501,7 +1501,7 @@ impl ExpertCachePlan {
         let max_fit = usize::try_from(budget_bytes / slot_bytes).unwrap_or(usize::MAX);
         let num_slots = max_fit.min(total_experts).max(1);
         let pool_bytes = (num_slots as u64).checked_mul(slot_bytes).ok_or_else(|| {
-            ChineError::new(
+            BawleyError::new(
                 ErrorCode::InvalidPlan,
                 "MoE expert cache pool byte size overflows u64",
             )
@@ -1801,7 +1801,7 @@ impl MoeFfnBlock {
             ..
         } = spec
         else {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::Internal,
                 "MoeFfnBlock::plan called on non-MoE FFN",
             ));
@@ -1858,7 +1858,7 @@ impl MoeFfnBlock {
             shared,
         } = spec
         else {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::Internal,
                 "MoeFfnBlock::load called on non-MoE FFN",
             ));
@@ -1871,7 +1871,7 @@ impl MoeFfnBlock {
         };
         let load_merged = |m: StackedMatrix| -> Result<ResidentGateUp> {
             if !m.out_dim.is_multiple_of(2) || !m.slice_bytes.is_multiple_of(2) {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidArtifact,
                     "merged ffn_gate_up_exps tensor must have even out_dim and slice_bytes",
                 ));
@@ -2012,7 +2012,7 @@ impl MoeFfnBlock {
                 down,
             } => {
                 let (pool, src) = expert_cache.ok_or_else(|| {
-                    ChineError::new(
+                    BawleyError::new(
                         ErrorCode::Internal,
                         "streamed MoE block executed without an ExpertCachePool",
                     )
@@ -2107,7 +2107,7 @@ impl MoeFfnBlock {
     ) -> Result<()> {
         let ctx = gpu.context();
         let router_buf = s.moe_router.as_ref().ok_or_else(|| {
-            ChineError::new(
+            BawleyError::new(
                 ErrorCode::Internal,
                 "MoE prefill missing moe_router scratch",
             )
@@ -2311,7 +2311,7 @@ impl GdnBlock {
             || s.head_v != s.state_size
             || s.channels != 2 * key + value
         {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::UnsupportedArchitecture,
                 format!(
                     "Gated DeltaNet geometry (key {key}, value {value}, channels {}, groups {}, value heads {}, state_size {}, head_v {}) has no engine block yet",
@@ -2500,7 +2500,7 @@ impl GdnBlock {
     /// on the device, in queue order with the surrounding chunks.
     fn copy_snapshot(&self, gpu: &Qwen35Gpu, save: bool) -> Result<()> {
         let Some((snap_state, snap_hist)) = &self.snapshot else {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::Internal,
                 "prefix snapshot requested on a block loaded without the prefix cache",
             ));
@@ -2525,7 +2525,7 @@ impl GdnBlock {
     /// single-session, so slot 0 is the live state here.
     fn roll_back(&self, gpu: &Qwen35Gpu, accepted: u32) -> Result<()> {
         let Some((rb_state, rb_hist)) = &self.rollback else {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::Internal,
                 "rollback requested on a block loaded without speculation",
             ));
@@ -2607,7 +2607,7 @@ impl GdnBlock {
         let dr = self.spec.dt_rank;
         if let Some((mat, _)) = &self.qkv_z {
             let tmp = s.gdn_qkv_z.as_ref().ok_or_else(|| {
-                ChineError::new(ErrorCode::Internal, "missing gdn_qkv_z prefill scratch")
+                BawleyError::new(ErrorCode::Internal, "missing gdn_qkv_z prefill scratch")
             })?;
             mat.gemm(gpu, &s.h, tmp, nn, exact)?;
             let row_w = ch + vz;
@@ -2630,7 +2630,7 @@ impl GdnBlock {
         }
         if let Some((mat, _)) = &self.beta_alpha {
             let tmp = s.gdn_ba.as_ref().ok_or_else(|| {
-                ChineError::new(ErrorCode::Internal, "missing gdn_ba prefill scratch")
+                BawleyError::new(ErrorCode::Internal, "missing gdn_ba prefill scratch")
             })?;
             mat.gemm(gpu, &s.h, tmp, nn, exact)?;
             let row_w = 2 * dr;
@@ -2738,7 +2738,7 @@ impl GdnBlock {
             return self.out.gemm(gpu, &s.e, &s.proj, nn, exact);
         }
         if mode.capture {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::Internal,
                 "rollback capture needs the chunk-wide core",
             ));
@@ -2851,13 +2851,13 @@ impl GdnBlock {
         let dr = spec.dt_rank as u32;
         let rollback = if capture {
             if nn < 2 {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::Internal,
                     "rollback capture requires at least 2 verify rows",
                 ));
             }
             let Some(rb) = &self.rollback else {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::Internal,
                     "rollback capture on a block loaded without speculation",
                 ));
@@ -3125,7 +3125,7 @@ impl AttentionBlock {
         match (s.q_norm, s.k_norm) {
             (Some(q_norm), Some(k_norm)) => Ok((Some(q_norm), Some(k_norm))),
             (None, None) => Ok((None, None)),
-            _ => Err(ChineError::new(
+            _ => Err(BawleyError::new(
                 ErrorCode::UnsupportedArchitecture,
                 format!(
                     "attention variant (output gate {}, q_norm {}, k_norm {}) has asymmetric Q/K norms; unsupported",
@@ -3144,7 +3144,7 @@ impl AttentionBlock {
 
     fn check_kv_supported(s: &AttentionSpec, kv: KvCache) -> Result<()> {
         if kv == KvCache::Q8_0 && !s.head_dim.is_multiple_of(32) {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::UnsupportedArchitecture,
                 format!(
                     "q8_0 KV cache requires head_dim to be a multiple of 32 (got {})",
@@ -3245,7 +3245,7 @@ impl AttentionBlock {
         if let Some(rf) = s.rope_freqs {
             let factors = src.read_vector(rf.index)?;
             if factors.len() != inv_freq_vals.len() {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidArtifact,
                     format!(
                         "rope_freqs.weight has {} elements, expected {}",
@@ -3256,7 +3256,7 @@ impl AttentionBlock {
             }
             for (v, f) in inv_freq_vals.iter_mut().zip(factors.iter()) {
                 if *f == 0.0 || !f.is_finite() {
-                    return Err(ChineError::new(
+                    return Err(BawleyError::new(
                         ErrorCode::InvalidArtifact,
                         "rope_freqs.weight contains a zero or non-finite factor",
                     ));
@@ -3352,7 +3352,7 @@ impl AttentionBlock {
         v: &[u8],
     ) -> Result<()> {
         if restore_len > saved_len || restore_len > self.cache_cap {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::Internal,
                 format!(
                     "KV prefix restore length {restore_len} exceeds saved {saved_len} or capacity {}",
@@ -4412,7 +4412,7 @@ impl PleBlock {
             Some(t) => {
                 let vals = src.read_vector(t.index)?;
                 if vals.is_empty() || !vals[0].is_finite() {
-                    return Err(ChineError::new(
+                    return Err(BawleyError::new(
                         ErrorCode::InvalidArtifact,
                         "per_layer_token_embd.scale must contain a finite F32 scalar",
                     ));
@@ -4718,7 +4718,7 @@ impl Layer {
             (Mixer::Attention(b), LayerHostSnapshot::Attention { saved_len, k, v }) => {
                 b.restore_kv_prefix(*saved_len, restore_len, k, v)
             }
-            _ => Err(ChineError::new(
+            _ => Err(BawleyError::new(
                 ErrorCode::Internal,
                 "mismatched layer host snapshot kind during LRU prefix restore",
             )),
@@ -4770,10 +4770,10 @@ impl Layer {
             return hc_ffn.combine(gpu, hc_s, x, 1);
         }
         let pre_norm = self.pre_norm.as_ref().ok_or_else(|| {
-            ChineError::new(ErrorCode::Internal, "layer missing pre_norm and hc_attn")
+            BawleyError::new(ErrorCode::Internal, "layer missing pre_norm and hc_attn")
         })?;
         let post_norm = self.post_norm.as_ref().ok_or_else(|| {
-            ChineError::new(ErrorCode::Internal, "layer missing post_norm and hc_ffn")
+            BawleyError::new(ErrorCode::Internal, "layer missing post_norm and hc_ffn")
         })?;
         ctx.rmsnorm(x, pre_norm, &self.h, 1, hidden as u32, eps)?;
         match &self.mixer {
@@ -4828,10 +4828,10 @@ impl Layer {
             return hc_ffn.combine(gpu, hc_s, &s.x, n);
         }
         let pre_norm = self.pre_norm.as_ref().ok_or_else(|| {
-            ChineError::new(ErrorCode::Internal, "layer missing pre_norm and hc_attn")
+            BawleyError::new(ErrorCode::Internal, "layer missing pre_norm and hc_attn")
         })?;
         let post_norm = self.post_norm.as_ref().ok_or_else(|| {
-            ChineError::new(ErrorCode::Internal, "layer missing post_norm and hc_ffn")
+            BawleyError::new(ErrorCode::Internal, "layer missing post_norm and hc_ffn")
         })?;
         ctx.rmsnorm(&s.x, pre_norm, &s.h, nn, hidden as u32, eps)?;
         match &self.mixer {
@@ -4885,10 +4885,10 @@ impl Layer {
             return hc_ffn.combine(gpu, hc_s, &s.x, n);
         }
         let pre_norm = self.pre_norm.as_ref().ok_or_else(|| {
-            ChineError::new(ErrorCode::Internal, "layer missing pre_norm and hc_attn")
+            BawleyError::new(ErrorCode::Internal, "layer missing pre_norm and hc_attn")
         })?;
         let post_norm = self.post_norm.as_ref().ok_or_else(|| {
-            ChineError::new(ErrorCode::Internal, "layer missing post_norm and hc_ffn")
+            BawleyError::new(ErrorCode::Internal, "layer missing post_norm and hc_ffn")
         })?;
         ctx.rmsnorm(&s.x, pre_norm, &s.h, nn, hidden as u32, eps)?;
         match &self.mixer {
@@ -5216,7 +5216,7 @@ pub fn alloc_plan_with(
     opts: EngineOptions,
 ) -> Result<GpuAllocPlan> {
     if opts.decode_slots == 0 || opts.decode_slots > GEMM_MAX_BATCH as usize {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::InvalidPlan,
             format!(
                 "decode_slots {} is outside 1..={GEMM_MAX_BATCH}",
@@ -5226,21 +5226,21 @@ pub fn alloc_plan_with(
         .with_action("Batch width is bounded by the mid-batch GEMM kernels."));
     }
     if opts.lookup_drafts > 4 {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::InvalidPlan,
             format!("lookup_drafts {} is outside 0..=4", opts.lookup_drafts),
         )
-        .with_action("Set CHINE_LOOKUP_DRAFTS in 1..=4 (default 3)."));
+        .with_action("Set BAWLEY_LOOKUP_DRAFTS in 1..=4 (default 3)."));
     }
     if opts.mtp && opts.lookup_drafts > 0 {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::InvalidPlan,
             "cannot combine MTP speculative decoding and n-gram lookup speculation in one load",
         )
         .with_action("Choose one of --speculative (MTP head) or --speculative-lookup."));
     }
     if opts.decode_slots > 1 && (opts.mtp || opts.lookup_drafts > 0) {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::InvalidPlan,
             "speculative decoding is single-session; it cannot run inside a decode batch",
         )
@@ -5249,7 +5249,7 @@ pub fn alloc_plan_with(
         ));
     }
     if opts.decode_slots > 1 && opts.prefix_cache {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::InvalidPlan,
             "the prefix cache is single-session in this build; batch members prefill their own prompts",
         )
@@ -5261,20 +5261,20 @@ pub fn alloc_plan_with(
         .min(graph.layers.len());
     if res_layers < graph.layers.len() {
         if opts.expert_cache_bytes.is_some() {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidPlan,
                 "cannot combine layer-level streaming (StreamedDense) with expert-level streaming (StreamedMoe)",
             ));
         }
         if opts.mtp || opts.lookup_drafts > 0 {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidPlan,
                 "speculative decoding requires resident weights in this build; it cannot run on a streamed Metal plan",
             )
             .with_action("Serve without --speculative / --speculative-lookup on streamed plans, or raise --memory-budget."));
         }
         if opts.decode_slots > 1 {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidPlan,
                 "concurrent decode batching requires resident weights in this build; it cannot run on a streamed Metal plan",
             )
@@ -5283,14 +5283,14 @@ pub fn alloc_plan_with(
     }
     if opts.expert_cache_bytes.is_some() {
         if opts.mtp || opts.lookup_drafts > 0 {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidPlan,
                 "speculative decoding requires resident weights in this build; it cannot run on StreamedMoe",
             )
             .with_action("Serve without --speculative / --speculative-lookup on StreamedMoe plans, or raise --memory-budget."));
         }
         if opts.decode_slots > 1 {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidPlan,
                 "concurrent decode batching requires resident weights in this build; it cannot run on StreamedMoe",
             )
@@ -5356,7 +5356,7 @@ pub fn alloc_plan_with(
 
 fn mtp_spec(graph: &ModelGraph) -> Result<&super::graph::MtpSpec> {
     graph.mtp.as_ref().ok_or_else(|| {
-        ChineError::new(
+        BawleyError::new(
             ErrorCode::UnsupportedArchitecture,
             format!(
                 "{} artifact has no multi-token-prediction block; speculative decoding needs one",
@@ -5677,7 +5677,7 @@ impl EngineModel {
             || opts.expert_cache_bytes.is_some()
             || graph.ple.is_some()
         {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidPlan,
                 "streamed GPU residency or host-streamed PLE tables require load_with_streamed with an owned verified WeightSource",
             ));
@@ -5732,7 +5732,7 @@ impl EngineModel {
         let plan = alloc_plan_with(&graph, src, capacity, opts)?;
         let total = plan.total();
         if total > admitted_gpu_bytes {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidPlan,
                 format!(
                     "GPU admission of {admitted_gpu_bytes} B does not cover the exact plan of {total} B (weights {} + expert_cache {} + state {} + scratch {}); nothing was allocated",
@@ -5927,13 +5927,13 @@ impl EngineModel {
             return Ok(());
         }
         let hc_s = self.hc_scratch.as_ref().ok_or_else(|| {
-            ChineError::new(
+            BawleyError::new(
                 ErrorCode::Internal,
                 "PLE layer executed without Hyper-Connections scratch",
             )
         })?;
         let src = self.stream_source.as_deref().ok_or_else(|| {
-            ChineError::new(
+            BawleyError::new(
                 ErrorCode::Internal,
                 "PLE layer executed without a retained verified WeightSource",
             )
@@ -5975,7 +5975,7 @@ impl EngineModel {
             return hc_head.mix(&self.gpu, hc_s, dst_h, 1, eps, true);
         }
         let norm = self.final_norm.as_ref().ok_or_else(|| {
-            ChineError::new(
+            BawleyError::new(
                 ErrorCode::Internal,
                 "model missing both final_norm and hc_head",
             )
@@ -5997,7 +5997,7 @@ impl EngineModel {
             return hc_head.mix(&self.gpu, hc_s, dst_h, n, eps, exact);
         }
         let norm = self.final_norm.as_ref().ok_or_else(|| {
-            ChineError::new(
+            BawleyError::new(
                 ErrorCode::Internal,
                 "model missing both final_norm and hc_head",
             )
@@ -6031,7 +6031,7 @@ impl EngineModel {
             return Ok(None);
         };
         let src = self.stream_source.as_deref().ok_or_else(|| {
-            ChineError::new(
+            BawleyError::new(
                 ErrorCode::Internal,
                 "StreamedMoe executed without a verified WeightSource",
             )
@@ -6048,7 +6048,7 @@ impl EngineModel {
             return Ok(());
         }
         let src = self.stream_source.as_ref().ok_or_else(|| {
-            ChineError::new(
+            BawleyError::new(
                 ErrorCode::Internal,
                 "streamed layer executed without a verified WeightSource",
             )
@@ -6397,7 +6397,7 @@ impl EngineModel {
             return Ok(());
         };
         let Some(snap) = &mtp.hid_snap else {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::Internal,
                 "MTP prefix snapshot requested without the prefix cache",
             ));
@@ -6464,14 +6464,14 @@ impl EngineModel {
     pub fn verify_drafts_greedy(&self, token: u32, drafts: &[u32]) -> Result<SpecStep> {
         self.ensure_valid()?;
         let Some((verify_logits, verify_ids)) = &self.lookup_verify else {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "lookup speculation verify called on an engine loaded without lookup_drafts",
             ));
         };
         let k = drafts.len();
         if k == 0 || k > self.lookup_drafts {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 format!(
                     "lookup draft count {k} is outside 1..={}",
@@ -6543,7 +6543,7 @@ impl EngineModel {
             for r in 0..=k {
                 let v = u32::from_le_bytes([b[4 * r], b[4 * r + 1], b[4 * r + 2], b[4 * r + 3]]);
                 if v == ARGMAX_NONE {
-                    return Err(ChineError::new(
+                    return Err(BawleyError::new(
                         ErrorCode::Internal,
                         "lookup speculative verify produced a NaN argmax; the session is discarded",
                     ));
@@ -6610,7 +6610,7 @@ impl EngineModel {
     fn speculate(&self, token: u32, forced: Option<&[u32]>) -> Result<SpecStep> {
         self.ensure_valid()?;
         let Some(mtp) = &self.mtp else {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "speculation needs an engine loaded with the MTP head",
             ));
@@ -6618,7 +6618,7 @@ impl EngineModel {
         let k = self.mtp_drafts;
         if let Some(fs) = forced {
             if fs.len() > k {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidRequest,
                     "forced drafts exceed the engine's drafts per cycle",
                 ));
@@ -6626,7 +6626,7 @@ impl EngineModel {
         }
         let pending = self.mtp_pending.borrow().clone();
         if pending.last() != Some(&token) {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "speculation must continue the session's last greedy token",
             )
@@ -6651,7 +6651,7 @@ impl EngineModel {
                 }
                 ctx.copy_f32(&mtp.hid, 0, &mtp.hin, 0, m as u32 * hh)?;
                 let main_final_norm = self.final_norm.as_ref().ok_or_else(|| {
-                    ChineError::new(
+                    BawleyError::new(
                         ErrorCode::UnsupportedArchitecture,
                         "MTP speculation requires a standard final_norm (qwen4exp MTP not yet wired)",
                     )
@@ -6793,7 +6793,7 @@ impl EngineModel {
                 .collect();
             let truth: Vec<Option<u32>> = (0..=k).map(|r| id(k + r)).collect();
             if drafts.iter().any(Option::is_none) || truth.iter().any(Option::is_none) {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::Internal,
                     "speculative verify produced a NaN argmax; the session is discarded",
                 ));
@@ -6844,7 +6844,7 @@ impl EngineModel {
 
     fn ensure_valid(&self) -> Result<()> {
         if !self.session_valid.get() {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "engine session was interrupted and its partial state was discarded",
             )
@@ -6869,14 +6869,14 @@ impl EngineModel {
     fn check_tokens_slot(&self, tokens: &[u32], slot: u32) -> Result<usize> {
         let vocab = self.graph.vocab;
         if let Some(bad) = tokens.iter().find(|t| **t as usize >= vocab) {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 format!("token id {bad} is outside the {vocab}-entry vocabulary"),
             ));
         }
         let pos = self.positions.borrow()[slot as usize];
         if pos + tokens.len() > self.capacity {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidPlan,
                 format!(
                     "tokens {pos}..{} exceed the admitted {}-position context",
@@ -6985,7 +6985,7 @@ impl EngineModel {
                 GreedyInput::Token(t) => self.check_tokens(&[t])?,
                 GreedyInput::Previous(prev) => {
                     if self.ple.is_some() {
-                        return Err(ChineError::new(
+                        return Err(BawleyError::new(
                             ErrorCode::InvalidRequest,
                             "pipelined GreedyInput::Previous is unsupported on models with off-GPU PLE n-gram tables",
                         )
@@ -6993,13 +6993,13 @@ impl EngineModel {
                     }
                     let pos = self.check_tokens(&[])?;
                     if pos == 0 || prev.slot != token_slot(pos - 1) {
-                        return Err(ChineError::new(
+                        return Err(BawleyError::new(
                             ErrorCode::Internal,
                             "pipelined step does not follow the step it reads",
                         ));
                     }
                     if pos + 1 > self.capacity {
-                        return Err(ChineError::new(
+                        return Err(BawleyError::new(
                             ErrorCode::InvalidPlan,
                             format!(
                                 "token {pos} exceeds the admitted {}-position context",
@@ -7276,38 +7276,38 @@ impl EngineModel {
         self.ensure_valid()?;
         let slots_count = self.positions.borrow().len();
         let result = (|| {
-            let batch_exact = std::env::var("CHINE_BATCH_EXACT")
+            let batch_exact = std::env::var("BAWLEY_BATCH_EXACT")
                 .map(|v| v == "1")
                 .unwrap_or(false);
             let n = tokens.len();
             if n == 0 || n > GEMM_MAX_BATCH as usize {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidRequest,
                     format!("decode batch of {n} members is outside 1..={GEMM_MAX_BATCH}"),
                 ));
             }
             if slots.len() != n {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::Internal,
                     "decode batch tokens and slots disagree in length",
                 ));
             }
             let vocab = self.graph.vocab;
             if let Some(bad) = tokens.iter().find(|t| **t as usize >= vocab) {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidRequest,
                     format!("token id {bad} is outside the {vocab}-entry vocabulary"),
                 ));
             }
             for (i, &slot) in slots.iter().enumerate() {
                 if slot as usize >= slots_count {
-                    return Err(ChineError::new(
+                    return Err(BawleyError::new(
                         ErrorCode::Internal,
                         format!("decode slot {slot} is outside 0..{slots_count}"),
                     ));
                 }
                 if slots[..i].contains(&slot) {
-                    return Err(ChineError::new(
+                    return Err(BawleyError::new(
                         ErrorCode::Internal,
                         format!("decode slot {slot} appears twice in one batch"),
                     ));
@@ -7318,7 +7318,7 @@ impl EngineModel {
                 .map(|&slot| {
                     let pos = self.positions.borrow()[slot as usize];
                     if pos >= self.capacity {
-                        return Err(ChineError::new(
+                        return Err(BawleyError::new(
                             ErrorCode::InvalidPlan,
                             format!(
                                 "slot {slot} at position {pos} exceeds the admitted {}-position context",
@@ -7333,7 +7333,7 @@ impl EngineModel {
             let n = tokens.len();
             let s = &self.prefill;
             let batch_logits = self.batch_logits.as_ref().ok_or_else(|| {
-                ChineError::new(
+                BawleyError::new(
                     ErrorCode::Internal,
                     "batched step on a single-session engine (no batch logits buffer)",
                 )
@@ -7420,7 +7420,7 @@ impl EngineModel {
         let result = (|| {
             let n = tokens.len();
             if n == 0 || n > self.prefill_batch {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidRequest,
                     format!(
                         "prefill chunk of {n} tokens is outside 1..={}",
@@ -7534,7 +7534,7 @@ impl EngineModel {
                 if let Some((mtp, m, mpos)) = mtp_rows {
                     if m > 0 {
                         let main_final_norm = self.final_norm.as_ref().ok_or_else(|| {
-                            ChineError::new(
+                            BawleyError::new(
                                 ErrorCode::UnsupportedArchitecture,
                                 "MTP speculation requires a standard final_norm",
                             )
@@ -7613,13 +7613,13 @@ impl EngineModel {
     /// leaves `prefix_lru` intact and resets live slot 0 cleanly.
     pub fn embed_tokens(&self, tokens: &[u32], normalize: bool) -> Result<Vec<f32>> {
         if tokens.is_empty() {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "embedding input produced zero tokens",
             ));
         }
         if tokens.len() > self.capacity {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::ContextExceedsBudget,
                 format!(
                     "embedding input of {} tokens exceeds admitted context {}",
@@ -7630,7 +7630,7 @@ impl EngineModel {
         }
         let vocab = self.graph.vocab;
         if let Some(bad) = tokens.iter().find(|t| **t as usize >= vocab) {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 format!("token id {bad} is outside the {vocab}-entry vocabulary"),
             ));
@@ -7715,14 +7715,14 @@ mod oracle_tests {
     use super::*;
     use crate::qwen35_forward::TensorSource;
     use crate::qwen35_gpu::bytes_f32;
-    use chine_metal::probe;
+    use bawley_metal::probe;
 
     fn qwen35_graph(src: &impl TensorSource) -> ModelGraph {
         crate::engine::adapters::qwen35(src.config(), src.layout())
     }
     use crate::qwen35_forward::Qwen35Model;
     use crate::qwen35_kv::KvPrecision;
-    use chine_manifest::testing::{synthetic_qwen3_bytes, SyntheticConfig};
+    use bawley_manifest::testing::{synthetic_qwen3_bytes, SyntheticConfig};
 
     /// Registered device-vs-oracle tolerances for the complete fixture
     /// model (observed worst: hidden 5.4e-7, logits 1.4e-6 over 3 tokens).
@@ -7733,8 +7733,8 @@ mod oracle_tests {
         let probe = probe();
         if !probe.available {
             assert!(
-                std::env::var("CHINE_REQUIRE_METAL").is_err(),
-                "CHINE_REQUIRE_METAL is set but no Metal device is available"
+                std::env::var("BAWLEY_REQUIRE_METAL").is_err(),
+                "BAWLEY_REQUIRE_METAL is set but no Metal device is available"
             );
             eprintln!("skipping: no Metal device");
             return None;
@@ -7916,26 +7916,26 @@ mod oracle_tests {
         assert!(model.prefill_chunk(&too_many, true, &mut l).is_err());
     }
 
-    /// Machine-local (CHINE_QWEN35_GGUF): on the pinned artifacts, batched
+    /// Machine-local (BAWLEY_QWEN35_GGUF): on the pinned artifacts, batched
     /// prefill stays within the registered drift of sequential decode for
     /// the artifact's dominant weight dtype and resolved GEMM operand
     /// profile (the shipping default is metal-f16-act, ADR-010;
-    /// `CHINE_QWEN35_GEMM_F32=1` restores f32 operands); prints 512-token
+    /// `BAWLEY_QWEN35_GEMM_F32=1` restores f32 operands); prints 512-token
     /// prefill time for both (measurement, not asserted).
     #[test]
     fn real_artifact_batched_prefill_matches_sequential_when_available() {
-        let Some(path) = std::env::var("CHINE_QWEN35_GGUF")
+        let Some(path) = std::env::var("BAWLEY_QWEN35_GGUF")
             .ok()
             .map(std::path::PathBuf::from)
             .filter(|p| p.exists())
         else {
-            eprintln!("skipping: CHINE_QWEN35_GGUF not set");
+            eprintln!("skipping: BAWLEY_QWEN35_GGUF not set");
             return;
         };
         if gpu_or_skip().is_none() {
             return;
         }
-        let gemm_f16_operands = std::env::var("CHINE_QWEN35_GEMM_F32")
+        let gemm_f16_operands = std::env::var("BAWLEY_QWEN35_GEMM_F32")
             .map(|v| v != "1")
             .unwrap_or(true);
         let engine_opts = EngineOptions {
@@ -8083,7 +8083,7 @@ mod oracle_tests {
         assert_eq!(top1(&batched), top1(&seq), "last-token top-1");
         assert_eq!(top1(&batched_next), top1(&seq_next), "next-step top-1");
 
-        if std::env::var("CHINE_PROFILE").ok().as_deref() == Some("1") {
+        if std::env::var("BAWLEY_PROFILE").ok().as_deref() == Some("1") {
             let ctx = model.context();
             model.reset().unwrap();
             model.set_grouped(false);
@@ -8116,20 +8116,20 @@ mod oracle_tests {
     /// GPU busy time, command buffers, and GPU time per operator for the
     /// pinned model's decode. Prints a table; asserts only that the
     /// accounting is consistent. Run with
-    /// `CHINE_QWEN35_GGUF=... CHINE_PROFILE=1 cargo test --release
-    /// -p chine-core profile_pinned_decode -- --nocapture`.
+    /// `BAWLEY_QWEN35_GGUF=... BAWLEY_PROFILE=1 cargo test --release
+    /// -p bawley-core profile_pinned_decode -- --nocapture`.
     #[test]
     fn profile_pinned_decode_when_requested() {
-        let Some(path) = std::env::var("CHINE_QWEN35_GGUF")
+        let Some(path) = std::env::var("BAWLEY_QWEN35_GGUF")
             .ok()
             .map(std::path::PathBuf::from)
             .filter(|p| p.exists())
         else {
-            eprintln!("skipping: CHINE_QWEN35_GGUF not set");
+            eprintln!("skipping: BAWLEY_QWEN35_GGUF not set");
             return;
         };
-        if std::env::var("CHINE_PROFILE").ok().as_deref() != Some("1") {
-            eprintln!("skipping: CHINE_PROFILE=1 not set (measurement only)");
+        if std::env::var("BAWLEY_PROFILE").ok().as_deref() != Some("1") {
+            eprintln!("skipping: BAWLEY_PROFILE=1 not set (measurement only)");
             return;
         }
         if gpu_or_skip().is_none() {
@@ -8212,23 +8212,23 @@ mod oracle_tests {
 
     /// Grouped prefill profile on a pinned qwen35 artifact (machine-local):
     /// a 512-token chunk through the production encoder with the per-operator
-    /// GPU table. The K-quant pins point CHINE_QWEN35_GGUF at the Q4_K_M
+    /// GPU table. The K-quant pins point BAWLEY_QWEN35_GGUF at the Q4_K_M
     /// artifact; the Q8_0 pin is the control (its prefill is at parity, so
     /// any class that costs the same on both pins does not own the K-quant
-    /// prefill gap). Run with `CHINE_QWEN35_GGUF=... CHINE_PROFILE=1 cargo
-    /// test --release -p chine-core profile_qwen35_prefill -- --nocapture`.
+    /// prefill gap). Run with `BAWLEY_QWEN35_GGUF=... BAWLEY_PROFILE=1 cargo
+    /// test --release -p bawley-core profile_qwen35_prefill -- --nocapture`.
     #[test]
     fn profile_qwen35_prefill_when_requested() {
-        let Some(path) = std::env::var("CHINE_QWEN35_GGUF")
+        let Some(path) = std::env::var("BAWLEY_QWEN35_GGUF")
             .ok()
             .map(std::path::PathBuf::from)
             .filter(|p| p.exists())
         else {
-            eprintln!("skipping: CHINE_QWEN35_GGUF not set");
+            eprintln!("skipping: BAWLEY_QWEN35_GGUF not set");
             return;
         };
-        if std::env::var("CHINE_PROFILE").ok().as_deref() != Some("1") {
-            eprintln!("skipping: CHINE_PROFILE=1 not set (measurement only)");
+        if std::env::var("BAWLEY_PROFILE").ok().as_deref() != Some("1") {
+            eprintln!("skipping: BAWLEY_PROFILE=1 not set (measurement only)");
             return;
         }
         if gpu_or_skip().is_none() {
@@ -8318,11 +8318,11 @@ mod oracle_tests {
 
     /// Same measurement for the pinned Gemma 3 pins (the Q4_0 artifact
     /// first, the Q8_0 pin as the control). Run with
-    /// `CHINE_GEMMA3_Q40_GGUF=... CHINE_PROFILE=1 cargo test --release
-    /// -p chine-core profile_gemma3_decode -- --nocapture`.
+    /// `BAWLEY_GEMMA3_Q40_GGUF=... BAWLEY_PROFILE=1 cargo test --release
+    /// -p bawley-core profile_gemma3_decode -- --nocapture`.
     #[test]
     fn profile_gemma3_decode_when_requested() {
-        let path = ["CHINE_GEMMA3_Q40_GGUF", "CHINE_GEMMA3_GGUF"]
+        let path = ["BAWLEY_GEMMA3_Q40_GGUF", "BAWLEY_GEMMA3_GGUF"]
             .iter()
             .find_map(|k| {
                 std::env::var(k)
@@ -8331,18 +8331,18 @@ mod oracle_tests {
                     .filter(|p| p.exists())
             });
         let Some(path) = path else {
-            eprintln!("skipping: CHINE_GEMMA3_Q40_GGUF / CHINE_GEMMA3_GGUF not set");
+            eprintln!("skipping: BAWLEY_GEMMA3_Q40_GGUF / BAWLEY_GEMMA3_GGUF not set");
             return;
         };
-        if std::env::var("CHINE_PROFILE").ok().as_deref() != Some("1") {
-            eprintln!("skipping: CHINE_PROFILE=1 not set (measurement only)");
+        if std::env::var("BAWLEY_PROFILE").ok().as_deref() != Some("1") {
+            eprintln!("skipping: BAWLEY_PROFILE=1 not set (measurement only)");
             return;
         }
         if gpu_or_skip().is_none() {
             return;
         }
         eprintln!("gemma3 pin: {}", path.display());
-        let insp = chine_manifest::gguf::inspect(&path, &Default::default()).unwrap();
+        let insp = bawley_manifest::gguf::inspect(&path, &Default::default()).unwrap();
         let file = std::fs::File::open(&path).unwrap();
         let src = crate::engine::GgufWeights::with_inspection(&file, &insp).unwrap();
         let graph = crate::engine::adapters::gemma3(&insp).unwrap();
@@ -8419,26 +8419,26 @@ mod oracle_tests {
     }
 
     /// Profile Llama 3.2 1B decode (at 512-token context) and 512-token prefill
-    /// per operator. Run with `CHINE_LLAMA_GGUF=... CHINE_PROFILE=1 cargo test
-    /// --release -p chine-core profile_llama -- --nocapture`.
+    /// per operator. Run with `BAWLEY_LLAMA_GGUF=... BAWLEY_PROFILE=1 cargo test
+    /// --release -p bawley-core profile_llama -- --nocapture`.
     #[test]
     fn profile_llama_when_requested() {
-        let Some(path) = std::env::var("CHINE_LLAMA_GGUF")
+        let Some(path) = std::env::var("BAWLEY_LLAMA_GGUF")
             .ok()
             .map(std::path::PathBuf::from)
             .filter(|p| p.exists())
         else {
-            eprintln!("skipping: CHINE_LLAMA_GGUF not set");
+            eprintln!("skipping: BAWLEY_LLAMA_GGUF not set");
             return;
         };
-        if std::env::var("CHINE_PROFILE").ok().as_deref() != Some("1") {
-            eprintln!("skipping: CHINE_PROFILE=1 not set");
+        if std::env::var("BAWLEY_PROFILE").ok().as_deref() != Some("1") {
+            eprintln!("skipping: BAWLEY_PROFILE=1 not set");
             return;
         }
         if gpu_or_skip().is_none() {
             return;
         }
-        let insp = chine_manifest::gguf::inspect(&path, &Default::default()).unwrap();
+        let insp = bawley_manifest::gguf::inspect(&path, &Default::default()).unwrap();
         let file = std::fs::File::open(&path).unwrap();
         let src = crate::engine::GgufWeights::with_inspection(&file, &insp).unwrap();
         let graph = crate::engine::adapters::llama(&insp).unwrap();
@@ -8547,12 +8547,12 @@ mod oracle_tests {
     /// Run with --release for speed.
     #[test]
     fn real_artifact_gpu_model_matches_cpu_when_available() {
-        let Some(path) = std::env::var("CHINE_QWEN35_GGUF")
+        let Some(path) = std::env::var("BAWLEY_QWEN35_GGUF")
             .ok()
             .map(std::path::PathBuf::from)
             .filter(|p| p.exists())
         else {
-            eprintln!("skipping: CHINE_QWEN35_GGUF not set (pinned Qwen3.5-0.8B Q8_0)");
+            eprintln!("skipping: BAWLEY_QWEN35_GGUF not set (pinned Qwen3.5-0.8B Q8_0)");
             return;
         };
         if gpu_or_skip().is_none() {
@@ -8799,15 +8799,15 @@ mod greedy_tests {
     use super::*;
     use crate::qwen35_forward::{ArtifactTensorSource, TensorSource};
     use crate::sampling::argmax;
-    use chine_manifest::testing::{synthetic_qwen3_bytes, SyntheticConfig};
+    use bawley_manifest::testing::{synthetic_qwen3_bytes, SyntheticConfig};
 
     fn gpu_or_skip() -> bool {
-        if chine_metal::probe().available {
+        if bawley_metal::probe().available {
             return true;
         }
         assert!(
-            std::env::var("CHINE_REQUIRE_METAL").is_err(),
-            "CHINE_REQUIRE_METAL is set but no Metal device is available"
+            std::env::var("BAWLEY_REQUIRE_METAL").is_err(),
+            "BAWLEY_REQUIRE_METAL is set but no Metal device is available"
         );
         eprintln!("skipping: no Metal device");
         false
@@ -8931,16 +8931,16 @@ mod greedy_tests {
         device_greedy_equals_cpu_greedy(&ArtifactTensorSource::open(&path).unwrap(), 24);
     }
 
-    /// Machine-local (CHINE_QWEN35_GGUF): the same equality on the
+    /// Machine-local (BAWLEY_QWEN35_GGUF): the same equality on the
     /// pinned artifact, with per-token time for both paths.
     #[test]
     fn device_greedy_equals_cpu_greedy_on_the_pinned_artifact() {
-        let Some(path) = std::env::var("CHINE_QWEN35_GGUF")
+        let Some(path) = std::env::var("BAWLEY_QWEN35_GGUF")
             .ok()
             .map(std::path::PathBuf::from)
             .filter(|p| p.exists())
         else {
-            eprintln!("skipping: CHINE_QWEN35_GGUF not set");
+            eprintln!("skipping: BAWLEY_QWEN35_GGUF not set");
             return;
         };
         if !gpu_or_skip() {
@@ -8961,15 +8961,15 @@ mod greedy_tests {
 mod chunk_core_tests {
     use super::*;
     use crate::qwen35_forward::{ArtifactTensorSource, TensorSource};
-    use chine_manifest::testing::{synthetic_qwen3_bytes, SyntheticConfig};
+    use bawley_manifest::testing::{synthetic_qwen3_bytes, SyntheticConfig};
 
     fn gpu_or_skip() -> bool {
-        if chine_metal::probe().available {
+        if bawley_metal::probe().available {
             return true;
         }
         assert!(
-            std::env::var("CHINE_REQUIRE_METAL").is_err(),
-            "CHINE_REQUIRE_METAL is set but no Metal device is available"
+            std::env::var("BAWLEY_REQUIRE_METAL").is_err(),
+            "BAWLEY_REQUIRE_METAL is set but no Metal device is available"
         );
         eprintln!("skipping: no Metal device");
         false
@@ -9012,11 +9012,11 @@ mod chunk_core_tests {
     /// agree), for partial, single, exact and multi-chunk prompts.
     fn chunk_core_matches_per_token(src: &(impl TensorSource + WeightSource), lens: &[usize]) {
         // The resolved GEMM operand profile (ADR-010): the shipping default
-        // is metal-f16-act; `CHINE_QWEN35_GEMM_F32=1` restores f32
+        // is metal-f16-act; `BAWLEY_QWEN35_GEMM_F32=1` restores f32
         // operands. The register-vs-generic recurrence bound is
         // profile-dependent: f16 operand rounding amplifies the two
         // compilations' fast-math difference.
-        let gemm_f16_operands = std::env::var("CHINE_QWEN35_GEMM_F32")
+        let gemm_f16_operands = std::env::var("BAWLEY_QWEN35_GEMM_F32")
             .map(|v| v != "1")
             .unwrap_or(true);
         let engine_opts = EngineOptions {
@@ -9126,15 +9126,15 @@ mod chunk_core_tests {
         chunk_core_matches_per_token(&ArtifactTensorSource::open(&path).unwrap(), &[1, 5, 16, 37]);
     }
 
-    /// Machine-local (CHINE_QWEN35_GGUF), with 512-token timing.
+    /// Machine-local (BAWLEY_QWEN35_GGUF), with 512-token timing.
     #[test]
     fn chunk_cores_are_bit_identical_on_the_pinned_artifact() {
-        let Some(path) = std::env::var("CHINE_QWEN35_GGUF")
+        let Some(path) = std::env::var("BAWLEY_QWEN35_GGUF")
             .ok()
             .map(std::path::PathBuf::from)
             .filter(|p| p.exists())
         else {
-            eprintln!("skipping: CHINE_QWEN35_GGUF not set");
+            eprintln!("skipping: BAWLEY_QWEN35_GGUF not set");
             return;
         };
         if !gpu_or_skip() {
@@ -9150,15 +9150,15 @@ mod chunk_core_tests {
 #[cfg(test)]
 mod qwen3_tests {
     use super::*;
-    use chine_manifest::testing::{write_synthetic, SyntheticConfig};
+    use bawley_manifest::testing::{write_synthetic, SyntheticConfig};
 
     fn gpu_or_skip() -> bool {
-        if chine_metal::probe().available {
+        if bawley_metal::probe().available {
             return true;
         }
         assert!(
-            std::env::var("CHINE_REQUIRE_METAL").is_err(),
-            "CHINE_REQUIRE_METAL is set but no Metal device is available"
+            std::env::var("BAWLEY_REQUIRE_METAL").is_err(),
+            "BAWLEY_REQUIRE_METAL is set but no Metal device is available"
         );
         eprintln!("skipping: no Metal device");
         false
@@ -9177,9 +9177,9 @@ mod qwen3_tests {
         let path = dir.path().join("qwen3.gguf");
         write_synthetic(&path, &SyntheticConfig::tiny_qwen3()).unwrap();
         let file = std::fs::File::open(&path).unwrap();
-        let insp =
-            chine_manifest::gguf::inspect(&path, &chine_manifest::gguf::Limits::default()).unwrap();
-        let registry = chine_manifest::adapter::AdapterRegistry::builtin().unwrap();
+        let insp = bawley_manifest::gguf::inspect(&path, &bawley_manifest::gguf::Limits::default())
+            .unwrap();
+        let registry = bawley_manifest::adapter::AdapterRegistry::builtin().unwrap();
         let (cfg, _) = crate::model::resolve(&insp, &registry).unwrap();
         let mut names = crate::model::TensorNames::for_layers(cfg.layers);
         names.resolve(&insp).unwrap();
@@ -9267,29 +9267,29 @@ mod qwen3_real_tests {
     use super::*;
 
     /// Measurement (opt-in): 512-token prefill of the pinned dense Qwen3
-    /// (`CHINE_REAL_GGUF`) on the engine with declared f16 KV, batched vs
-    /// sequential drift, and with `CHINE_PROFILE=1` the ungrouped GPU time
+    /// (`BAWLEY_REAL_GGUF`) on the engine with declared f16 KV, batched vs
+    /// sequential drift, and with `BAWLEY_PROFILE=1` the ungrouped GPU time
     /// per operator.
     #[test]
     fn real_qwen3_prefill_timing_and_profile_when_available() {
-        let Some(path) = std::env::var("CHINE_REAL_GGUF")
+        let Some(path) = std::env::var("BAWLEY_REAL_GGUF")
             .ok()
             .map(std::path::PathBuf::from)
             .filter(|p| p.exists())
         else {
-            eprintln!("skipping: CHINE_REAL_GGUF not set");
+            eprintln!("skipping: BAWLEY_REAL_GGUF not set");
             return;
         };
-        if !chine_metal::probe().available {
+        if !bawley_metal::probe().available {
             eprintln!("skipping: no Metal device");
             return;
         }
         let file = std::fs::File::open(&path).unwrap();
-        let insp =
-            chine_manifest::gguf::inspect(&path, &chine_manifest::gguf::Limits::default()).unwrap();
-        let registry = chine_manifest::adapter::AdapterRegistry::builtin().unwrap();
+        let insp = bawley_manifest::gguf::inspect(&path, &bawley_manifest::gguf::Limits::default())
+            .unwrap();
+        let registry = bawley_manifest::adapter::AdapterRegistry::builtin().unwrap();
         let Ok((cfg, _)) = crate::model::resolve(&insp, &registry) else {
-            eprintln!("skipping: CHINE_REAL_GGUF is not a dense Qwen3 artifact");
+            eprintln!("skipping: BAWLEY_REAL_GGUF is not a dense Qwen3 artifact");
             return;
         };
         let mut names = crate::model::TensorNames::for_layers(cfg.layers);
@@ -9355,7 +9355,7 @@ mod qwen3_real_tests {
             "top-1"
         );
 
-        if std::env::var("CHINE_PROFILE").ok().as_deref() == Some("1") {
+        if std::env::var("BAWLEY_PROFILE").ok().as_deref() == Some("1") {
             let ctx = model.context();
             model.reset().unwrap();
             model.set_grouped(false);
@@ -9385,15 +9385,15 @@ mod qwen3_real_tests {
 mod prefix_cache_tests {
     use super::*;
     use crate::qwen35_forward::{ArtifactTensorSource, TensorSource};
-    use chine_manifest::testing::{write_synthetic, SyntheticConfig};
+    use bawley_manifest::testing::{write_synthetic, SyntheticConfig};
 
     fn gpu_or_skip() -> bool {
-        if chine_metal::probe().available {
+        if bawley_metal::probe().available {
             return true;
         }
         assert!(
-            std::env::var("CHINE_REQUIRE_METAL").is_err(),
-            "CHINE_REQUIRE_METAL is set but no Metal device is available"
+            std::env::var("BAWLEY_REQUIRE_METAL").is_err(),
+            "BAWLEY_REQUIRE_METAL is set but no Metal device is available"
         );
         eprintln!("skipping: no Metal device");
         false
@@ -9535,12 +9535,12 @@ mod prefix_cache_tests {
 
     #[test]
     fn prefix_hit_is_bit_identical_to_a_cold_prefill_on_the_pinned_artifact() {
-        let Some(path) = std::env::var("CHINE_QWEN35_GGUF")
+        let Some(path) = std::env::var("BAWLEY_QWEN35_GGUF")
             .ok()
             .map(std::path::PathBuf::from)
             .filter(|p| p.exists())
         else {
-            eprintln!("skipping: CHINE_QWEN35_GGUF not set");
+            eprintln!("skipping: BAWLEY_QWEN35_GGUF not set");
             return;
         };
         if !gpu_or_skip() {
@@ -9725,9 +9725,9 @@ mod prefix_cache_tests {
         // 2. Qwen3 (dense attention).
         let q3_path = dir.path().join("q3.gguf");
         write_synthetic(&q3_path, &SyntheticConfig::tiny_qwen3()).unwrap();
-        let q3_insp = chine_manifest::gguf::inspect(&q3_path, &Default::default()).unwrap();
+        let q3_insp = bawley_manifest::gguf::inspect(&q3_path, &Default::default()).unwrap();
         let q3_file = std::fs::File::open(&q3_path).unwrap();
-        let registry = chine_manifest::adapter::AdapterRegistry::builtin().unwrap();
+        let registry = bawley_manifest::adapter::AdapterRegistry::builtin().unwrap();
         let (q3_cfg, _) = crate::model::resolve(&q3_insp, &registry).unwrap();
         let mut q3_names = crate::model::TensorNames::for_layers(q3_cfg.layers);
         q3_names.resolve(&q3_insp).unwrap();
@@ -9738,7 +9738,7 @@ mod prefix_cache_tests {
         // 3. Gemma 3 (sliding-window + global attention).
         let g3_path = dir.path().join("g3.gguf");
         write_synthetic(&g3_path, &SyntheticConfig::tiny_gemma3()).unwrap();
-        let g3_insp = chine_manifest::gguf::inspect(&g3_path, &Default::default()).unwrap();
+        let g3_insp = bawley_manifest::gguf::inspect(&g3_path, &Default::default()).unwrap();
         let g3_file = std::fs::File::open(&g3_path).unwrap();
         let g3_graph = crate::engine::adapters::gemma3(&g3_insp).unwrap();
         let g3_src = crate::engine::GgufWeights::with_inspection(&g3_file, &g3_insp).unwrap();
@@ -9760,15 +9760,15 @@ mod mtp_tests {
 
     use super::*;
     use crate::qwen35_forward::{ArtifactTensorSource, TensorSource};
-    use chine_manifest::testing::{write_synthetic, SyntheticConfig};
+    use bawley_manifest::testing::{write_synthetic, SyntheticConfig};
 
     fn gpu_or_skip() -> bool {
-        if chine_metal::probe().available {
+        if bawley_metal::probe().available {
             return true;
         }
         assert!(
-            std::env::var("CHINE_REQUIRE_METAL").is_err(),
-            "CHINE_REQUIRE_METAL is set but no Metal device is available"
+            std::env::var("BAWLEY_REQUIRE_METAL").is_err(),
+            "BAWLEY_REQUIRE_METAL is set but no Metal device is available"
         );
         eprintln!("skipping: no Metal device");
         false
@@ -10061,12 +10061,12 @@ mod mtp_tests {
 
     #[test]
     fn speculative_greedy_is_token_identical_on_the_pinned_artifact() {
-        let Some(path) = std::env::var("CHINE_QWEN35_GGUF")
+        let Some(path) = std::env::var("BAWLEY_QWEN35_GGUF")
             .ok()
             .map(std::path::PathBuf::from)
             .filter(|p| p.exists())
         else {
-            eprintln!("skipping: CHINE_QWEN35_GGUF not set");
+            eprintln!("skipping: BAWLEY_QWEN35_GGUF not set");
             return;
         };
         if !gpu_or_skip() {
@@ -10138,15 +10138,15 @@ mod mtp_tests {
 mod gemma3_tests {
     use super::*;
     use crate::engine::GgufWeights;
-    use chine_manifest::testing::{write_synthetic, SyntheticConfig};
+    use bawley_manifest::testing::{write_synthetic, SyntheticConfig};
 
     fn gpu_or_skip() -> bool {
-        if chine_metal::probe().available {
+        if bawley_metal::probe().available {
             return true;
         }
         assert!(
-            std::env::var("CHINE_REQUIRE_METAL").is_err(),
-            "CHINE_REQUIRE_METAL is set but no Metal device is available"
+            std::env::var("BAWLEY_REQUIRE_METAL").is_err(),
+            "BAWLEY_REQUIRE_METAL is set but no Metal device is available"
         );
         eprintln!("skipping: no Metal device");
         false
@@ -10196,7 +10196,7 @@ mod gemma3_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("g3.gguf");
         write_synthetic(&path, &SyntheticConfig::tiny_gemma3()).unwrap();
-        let insp = chine_manifest::gguf::inspect(&path, &Default::default()).unwrap();
+        let insp = bawley_manifest::gguf::inspect(&path, &Default::default()).unwrap();
         let file = std::fs::File::open(&path).unwrap();
         let src = GgufWeights::with_inspection(&file, &insp).unwrap();
         let graph = crate::engine::adapters::gemma3(&insp).unwrap();
@@ -10227,7 +10227,7 @@ mod gemma3_tests {
         // prints here on any future failure, from which the bound can be
         // tightened (passing tests' output is captured, so the exact VM
         // value is not otherwise visible).
-        let probe = chine_metal::probe();
+        let probe = bawley_metal::probe();
         let virtualized = probe.info.to_lowercase().contains("paravirtual");
         eprintln!("gemma3 fixture gate on: {}", probe.info);
         let top1 = |v: &[f32]| {
@@ -10327,11 +10327,11 @@ mod batch_tests {
     use crate::qwen35_forward::TensorSource;
 
     fn gpu_probe_unavailable() -> bool {
-        let probe = chine_metal::probe();
+        let probe = bawley_metal::probe();
         if !probe.available {
             assert!(
-                std::env::var("CHINE_REQUIRE_METAL").is_err(),
-                "CHINE_REQUIRE_METAL is set but no Metal device is available"
+                std::env::var("BAWLEY_REQUIRE_METAL").is_err(),
+                "BAWLEY_REQUIRE_METAL is set but no Metal device is available"
             );
             eprintln!("skipping: no Metal device");
             return true;
@@ -10345,8 +10345,8 @@ mod batch_tests {
     /// prefix reuse) refuse to coexist with a batch.
     #[test]
     fn decode_slot_contracts_refuse_before_allocation() {
-        let bytes = chine_manifest::testing::synthetic_qwen3_bytes(
-            &chine_manifest::testing::SyntheticConfig::tiny_qwen35(),
+        let bytes = bawley_manifest::testing::synthetic_qwen3_bytes(
+            &bawley_manifest::testing::SyntheticConfig::tiny_qwen35(),
         );
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("q35.gguf");
@@ -10407,8 +10407,8 @@ mod batch_tests {
         if gpu_probe_unavailable() {
             return;
         }
-        let bytes = chine_manifest::testing::synthetic_qwen3_bytes(
-            &chine_manifest::testing::SyntheticConfig::tiny_qwen35(),
+        let bytes = bawley_manifest::testing::synthetic_qwen3_bytes(
+            &bawley_manifest::testing::SyntheticConfig::tiny_qwen35(),
         );
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("q35.gguf");
@@ -10500,11 +10500,11 @@ mod batch_real_tests {
     }
 
     fn gpu_ready() -> bool {
-        let probe = chine_metal::probe();
+        let probe = bawley_metal::probe();
         if !probe.available {
             assert!(
-                std::env::var("CHINE_REQUIRE_METAL").is_err(),
-                "CHINE_REQUIRE_METAL is set but no Metal device is available"
+                std::env::var("BAWLEY_REQUIRE_METAL").is_err(),
+                "BAWLEY_REQUIRE_METAL is set but no Metal device is available"
             );
             eprintln!("skipping: no Metal device");
             return false;
@@ -10512,7 +10512,7 @@ mod batch_real_tests {
         true
     }
 
-    /// Machine-local (CHINE_QWEN35_GGUF, ADR-014 item 1): four members
+    /// Machine-local (BAWLEY_QWEN35_GGUF, ADR-014 item 1): four members
     /// with distinct real prompts, each prefilled into its own decode
     /// slot and decoded together through `step_batch_greedy`, must track
     /// each member's single-session greedy decode with top-1 equal at
@@ -10524,18 +10524,18 @@ mod batch_real_tests {
     /// request-level effects, the quiet acceptance decides).
     #[test]
     fn real_artifact_batched_decode_matches_members_when_available() {
-        let Some(path) = std::env::var("CHINE_QWEN35_GGUF")
+        let Some(path) = std::env::var("BAWLEY_QWEN35_GGUF")
             .ok()
             .map(std::path::PathBuf::from)
             .filter(|p| p.exists())
         else {
-            eprintln!("skipping: CHINE_QWEN35_GGUF not set");
+            eprintln!("skipping: BAWLEY_QWEN35_GGUF not set");
             return;
         };
         if !gpu_ready() {
             return;
         }
-        let members_env = std::env::var("CHINE_BATCH_MEMBERS").unwrap_or_default();
+        let members_env = std::env::var("BAWLEY_BATCH_MEMBERS").unwrap_or_default();
         let members: usize = members_env.parse().unwrap_or(4).clamp(1, 4);
         const STEPS: usize = 16;
         // Always load the full batch engine so a narrow batch is still
@@ -10746,26 +10746,26 @@ mod batch_real_tests {
     /// vs single-session `forward_token_greedy` on the pinned Qwen3.5
     /// artifact, then prints the ungrouped per-operator GPU table and
     /// dispatch counts so every optimization targets a measured bottleneck.
-    /// Run with `CHINE_QWEN35_GGUF=... CHINE_PROFILE=1 cargo test --release
-    /// -p chine-core profile_batched_decode_when_requested -- --nocapture`.
+    /// Run with `BAWLEY_QWEN35_GGUF=... BAWLEY_PROFILE=1 cargo test --release
+    /// -p bawley-core profile_batched_decode_when_requested -- --nocapture`.
     #[test]
     fn profile_batched_decode_when_requested() {
-        let Some(path) = std::env::var("CHINE_QWEN35_GGUF")
+        let Some(path) = std::env::var("BAWLEY_QWEN35_GGUF")
             .ok()
             .map(std::path::PathBuf::from)
             .filter(|p| p.exists())
         else {
-            eprintln!("skipping: CHINE_QWEN35_GGUF not set");
+            eprintln!("skipping: BAWLEY_QWEN35_GGUF not set");
             return;
         };
-        if std::env::var("CHINE_PROFILE").ok().as_deref() != Some("1") {
-            eprintln!("skipping: CHINE_PROFILE=1 not set (measurement only)");
+        if std::env::var("BAWLEY_PROFILE").ok().as_deref() != Some("1") {
+            eprintln!("skipping: BAWLEY_PROFILE=1 not set (measurement only)");
             return;
         }
         if !gpu_ready() {
             return;
         }
-        let members: usize = std::env::var("CHINE_BATCH_MEMBERS")
+        let members: usize = std::env::var("BAWLEY_BATCH_MEMBERS")
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(4)
@@ -10913,15 +10913,15 @@ mod lookup_tests {
     use super::*;
     use crate::engine::GgufWeights;
     use crate::qwen35_forward::TensorSource;
-    use chine_manifest::testing::{write_synthetic, SyntheticConfig};
+    use bawley_manifest::testing::{write_synthetic, SyntheticConfig};
 
     fn gpu_or_skip() -> bool {
-        if chine_metal::probe().available {
+        if bawley_metal::probe().available {
             return true;
         }
         assert!(
-            std::env::var("CHINE_REQUIRE_METAL").is_err(),
-            "CHINE_REQUIRE_METAL is set but no Metal device is available"
+            std::env::var("BAWLEY_REQUIRE_METAL").is_err(),
+            "BAWLEY_REQUIRE_METAL is set but no Metal device is available"
         );
         eprintln!("skipping: no Metal device");
         false
@@ -11023,7 +11023,7 @@ mod lookup_tests {
         // Dense graph (gemma3) adds ONLY lookup_verify bytes (zero GDN rollback).
         let g3_path = dir.path().join("g3.gguf");
         write_synthetic(&g3_path, &SyntheticConfig::tiny_gemma3()).unwrap();
-        let g3_insp = chine_manifest::gguf::inspect(&g3_path, &Default::default()).unwrap();
+        let g3_insp = bawley_manifest::gguf::inspect(&g3_path, &Default::default()).unwrap();
         let g3_file = std::fs::File::open(&g3_path).unwrap();
         let g3_src = GgufWeights::with_inspection(&g3_file, &g3_insp).unwrap();
         let g3_graph = crate::engine::adapters::gemma3(&g3_insp).unwrap();
@@ -11262,9 +11262,9 @@ mod lookup_tests {
         // 2. Qwen3 (dense attention).
         let q3_path = dir.path().join("q3.gguf");
         write_synthetic(&q3_path, &SyntheticConfig::tiny_qwen3()).unwrap();
-        let q3_insp = chine_manifest::gguf::inspect(&q3_path, &Default::default()).unwrap();
+        let q3_insp = bawley_manifest::gguf::inspect(&q3_path, &Default::default()).unwrap();
         let q3_file = std::fs::File::open(&q3_path).unwrap();
-        let registry = chine_manifest::adapter::AdapterRegistry::builtin().unwrap();
+        let registry = bawley_manifest::adapter::AdapterRegistry::builtin().unwrap();
         let (q3_cfg, _) = crate::model::resolve(&q3_insp, &registry).unwrap();
         let mut q3_names = crate::model::TensorNames::for_layers(q3_cfg.layers);
         q3_names.resolve(&q3_insp).unwrap();
@@ -11275,7 +11275,7 @@ mod lookup_tests {
         // 3. Gemma 3 (sliding-window + global attention + GeGLU).
         let g3_path = dir.path().join("g3.gguf");
         write_synthetic(&g3_path, &SyntheticConfig::tiny_gemma3()).unwrap();
-        let g3_insp = chine_manifest::gguf::inspect(&g3_path, &Default::default()).unwrap();
+        let g3_insp = bawley_manifest::gguf::inspect(&g3_path, &Default::default()).unwrap();
         let g3_file = std::fs::File::open(&g3_path).unwrap();
         let g3_graph = crate::engine::adapters::gemma3(&g3_insp).unwrap();
         let g3_src = GgufWeights::with_inspection(&g3_file, &g3_insp).unwrap();
@@ -11390,7 +11390,7 @@ mod lookup_tests {
     }
 
     fn bench_real_artifact_lookup(label: &str, path: &std::path::Path) {
-        let insp = chine_manifest::gguf::inspect(path, &Default::default()).unwrap();
+        let insp = bawley_manifest::gguf::inspect(path, &Default::default()).unwrap();
         let file = std::fs::File::open(path).unwrap();
         let vocab = crate::tokenizer::DecodeVocab::from_gguf(&insp).unwrap();
         let arch = insp.arch_id().unwrap_or_default();
@@ -11430,7 +11430,7 @@ mod lookup_tests {
             .unwrap();
             (model, plan)
         } else {
-            let registry = chine_manifest::adapter::AdapterRegistry::builtin().unwrap();
+            let registry = bawley_manifest::adapter::AdapterRegistry::builtin().unwrap();
             let (cfg, _) = crate::model::resolve(&insp, &registry).unwrap();
             let mut names = crate::model::TensorNames::for_layers(cfg.layers);
             names.resolve(&insp).unwrap();
@@ -11560,9 +11560,9 @@ mod lookup_tests {
         }
         let mut ran = 0usize;
         for (env_var, label) in [
-            ("CHINE_QWEN35_GGUF", "qwen35"),
-            ("CHINE_QWEN3_GGUF", "qwen3"),
-            ("CHINE_GEMMA3_GGUF", "gemma3"),
+            ("BAWLEY_QWEN35_GGUF", "qwen35"),
+            ("BAWLEY_QWEN3_GGUF", "qwen3"),
+            ("BAWLEY_GEMMA3_GGUF", "gemma3"),
         ] {
             if let Ok(p) = std::env::var(env_var) {
                 let path = std::path::PathBuf::from(p);
@@ -11573,7 +11573,7 @@ mod lookup_tests {
             }
         }
         if ran == 0 {
-            eprintln!("skipping: set CHINE_QWEN35_GGUF / CHINE_QWEN3_GGUF / CHINE_GEMMA3_GGUF");
+            eprintln!("skipping: set BAWLEY_QWEN35_GGUF / BAWLEY_QWEN3_GGUF / BAWLEY_GEMMA3_GGUF");
         }
     }
 
@@ -11584,11 +11584,11 @@ mod lookup_tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tiny-llama.gguf");
-        let cfg = chine_manifest::testing::SyntheticConfig::tiny_llama();
-        let bytes = chine_manifest::testing::synthetic_qwen3_bytes(&cfg);
+        let cfg = bawley_manifest::testing::SyntheticConfig::tiny_llama();
+        let bytes = bawley_manifest::testing::synthetic_qwen3_bytes(&cfg);
         std::fs::write(&path, &bytes).unwrap();
-        let insp =
-            chine_manifest::gguf::inspect(&path, &chine_manifest::gguf::Limits::default()).unwrap();
+        let insp = bawley_manifest::gguf::inspect(&path, &bawley_manifest::gguf::Limits::default())
+            .unwrap();
         let graph = super::super::adapters::llama(&insp).unwrap();
         assert_eq!(graph.architecture, "llama");
         assert_eq!(graph.layers.len(), 2);
@@ -11675,10 +11675,10 @@ mod lookup_tests {
     fn qwen3moe_graph_matches_cpu_moe_oracle_and_runs_all_kv_precisions() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("qwen3moe.gguf");
-        let cfg = chine_manifest::testing::SyntheticConfig::tiny_qwen3moe();
-        chine_manifest::testing::write_synthetic(&path, &cfg).unwrap();
-        let insp =
-            chine_manifest::gguf::inspect(&path, &chine_manifest::gguf::Limits::default()).unwrap();
+        let cfg = bawley_manifest::testing::SyntheticConfig::tiny_qwen3moe();
+        bawley_manifest::testing::write_synthetic(&path, &cfg).unwrap();
+        let insp = bawley_manifest::gguf::inspect(&path, &bawley_manifest::gguf::Limits::default())
+            .unwrap();
         let file = std::fs::File::open(&path).unwrap();
         let graph = super::super::adapters::qwen3moe(&insp).unwrap();
         assert_eq!(graph.architecture, "qwen3moe");
@@ -11882,8 +11882,8 @@ mod lookup_tests {
     #[test]
     fn partial_residency_and_streaming_match_resident_across_families() {
         let Ok(_) = Qwen35Gpu::open() else {
-            if std::env::var("CHINE_REQUIRE_METAL").is_ok() {
-                panic!("CHINE_REQUIRE_METAL=1 set but Metal is unavailable");
+            if std::env::var("BAWLEY_REQUIRE_METAL").is_ok() {
+                panic!("BAWLEY_REQUIRE_METAL=1 set but Metal is unavailable");
             }
             return;
         };
@@ -11896,7 +11896,7 @@ mod lookup_tests {
             |name: &str,
              path: &std::path::Path,
              graph: ModelGraph,
-             insp: &chine_manifest::gguf::GgufInspection| {
+             insp: &bawley_manifest::gguf::GgufInspection| {
                 let n_layers = graph.layers.len();
                 assert!(
                     n_layers >= 2,
@@ -12065,9 +12065,9 @@ mod lookup_tests {
 
         // 1. qwen3 (dense)
         let p = dir.path().join("q3.gguf");
-        chine_manifest::testing::write_synthetic(&p, &SyntheticConfig::tiny_qwen3()).unwrap();
-        let insp = chine_manifest::gguf::inspect(&p, &Default::default()).unwrap();
-        let reg = chine_manifest::adapter::AdapterRegistry::builtin().unwrap();
+        bawley_manifest::testing::write_synthetic(&p, &SyntheticConfig::tiny_qwen3()).unwrap();
+        let insp = bawley_manifest::gguf::inspect(&p, &Default::default()).unwrap();
+        let reg = bawley_manifest::adapter::AdapterRegistry::builtin().unwrap();
         let (cfg, _) = crate::model::resolve(&insp, &reg).unwrap();
         let mut names = crate::model::TensorNames::for_layers(cfg.layers);
         names.resolve(&insp).unwrap();
@@ -12076,8 +12076,8 @@ mod lookup_tests {
 
         // 2. qwen35 (hybrid GDN + Attention)
         let p = dir.path().join("q35.gguf");
-        chine_manifest::testing::write_synthetic(&p, &SyntheticConfig::tiny_qwen35()).unwrap();
-        let insp = chine_manifest::gguf::inspect(&p, &Default::default()).unwrap();
+        bawley_manifest::testing::write_synthetic(&p, &SyntheticConfig::tiny_qwen35()).unwrap();
+        let insp = bawley_manifest::gguf::inspect(&p, &Default::default()).unwrap();
         let f = std::fs::File::open(&p).unwrap();
         let q35_src =
             crate::qwen35_forward::ArtifactTensorSource::with_inspection(&f, &insp).unwrap();
@@ -12086,22 +12086,22 @@ mod lookup_tests {
 
         // 3. gemma3 (windowed + global attention)
         let p = dir.path().join("g3.gguf");
-        chine_manifest::testing::write_synthetic(&p, &SyntheticConfig::tiny_gemma3()).unwrap();
-        let insp = chine_manifest::gguf::inspect(&p, &Default::default()).unwrap();
+        bawley_manifest::testing::write_synthetic(&p, &SyntheticConfig::tiny_gemma3()).unwrap();
+        let insp = bawley_manifest::gguf::inspect(&p, &Default::default()).unwrap();
         let g = super::super::adapters::gemma3(&insp).unwrap();
         check_family("gemma3", &p, g, &insp);
 
         // 4. llama (interleaved RoPE)
         let p = dir.path().join("ll.gguf");
-        chine_manifest::testing::write_synthetic(&p, &SyntheticConfig::tiny_llama()).unwrap();
-        let insp = chine_manifest::gguf::inspect(&p, &Default::default()).unwrap();
+        bawley_manifest::testing::write_synthetic(&p, &SyntheticConfig::tiny_llama()).unwrap();
+        let insp = bawley_manifest::gguf::inspect(&p, &Default::default()).unwrap();
         let g = super::super::adapters::llama(&insp).unwrap();
         check_family("llama", &p, g, &insp);
 
         // 5. qwen3moe (sparse MoE)
         let p = dir.path().join("moe.gguf");
-        chine_manifest::testing::write_synthetic(&p, &SyntheticConfig::tiny_qwen3moe()).unwrap();
-        let insp = chine_manifest::gguf::inspect(&p, &Default::default()).unwrap();
+        bawley_manifest::testing::write_synthetic(&p, &SyntheticConfig::tiny_qwen3moe()).unwrap();
+        let insp = bawley_manifest::gguf::inspect(&p, &Default::default()).unwrap();
         let g = super::super::adapters::qwen3moe(&insp).unwrap();
         check_family("qwen3moe", &p, g, &insp);
     }
@@ -12109,8 +12109,8 @@ mod lookup_tests {
     #[test]
     fn multi_slot_lru_prefix_cache_preserves_alternating_conversations_across_families() {
         let Ok(_) = Qwen35Gpu::open() else {
-            if std::env::var("CHINE_REQUIRE_METAL").is_ok() {
-                panic!("CHINE_REQUIRE_METAL=1 set but Metal is unavailable");
+            if std::env::var("BAWLEY_REQUIRE_METAL").is_ok() {
+                panic!("BAWLEY_REQUIRE_METAL=1 set but Metal is unavailable");
             }
             return;
         };
@@ -12124,7 +12124,7 @@ mod lookup_tests {
         let check_family = |name: &str,
                             path: &std::path::Path,
                             graph: ModelGraph,
-                            insp: &chine_manifest::gguf::GgufInspection,
+                            insp: &bawley_manifest::gguf::GgufInspection,
                             kv: KvCache| {
             let f = std::fs::File::open(path).unwrap();
             let src = super::super::GgufWeights::with_inspection(&f, insp).unwrap();
@@ -12290,9 +12290,9 @@ mod lookup_tests {
 
         // 1. qwen3 (F16 + Q8_0 KV)
         let p = dir.path().join("q3.gguf");
-        chine_manifest::testing::write_synthetic(&p, &SyntheticConfig::tiny_qwen3()).unwrap();
-        let insp = chine_manifest::gguf::inspect(&p, &Default::default()).unwrap();
-        let reg = chine_manifest::adapter::AdapterRegistry::builtin().unwrap();
+        bawley_manifest::testing::write_synthetic(&p, &SyntheticConfig::tiny_qwen3()).unwrap();
+        let insp = bawley_manifest::gguf::inspect(&p, &Default::default()).unwrap();
+        let reg = bawley_manifest::adapter::AdapterRegistry::builtin().unwrap();
         let (cfg, _) = crate::model::resolve(&insp, &reg).unwrap();
         let mut names = crate::model::TensorNames::for_layers(cfg.layers);
         names.resolve(&insp).unwrap();
@@ -12302,8 +12302,8 @@ mod lookup_tests {
 
         // 2. qwen35 (hybrid GDN + Attention)
         let p = dir.path().join("q35.gguf");
-        chine_manifest::testing::write_synthetic(&p, &SyntheticConfig::tiny_qwen35()).unwrap();
-        let insp = chine_manifest::gguf::inspect(&p, &Default::default()).unwrap();
+        bawley_manifest::testing::write_synthetic(&p, &SyntheticConfig::tiny_qwen35()).unwrap();
+        let insp = bawley_manifest::gguf::inspect(&p, &Default::default()).unwrap();
         let f = std::fs::File::open(&p).unwrap();
         let q35_src =
             crate::qwen35_forward::ArtifactTensorSource::with_inspection(&f, &insp).unwrap();
@@ -12312,22 +12312,22 @@ mod lookup_tests {
 
         // 3. gemma3 (sliding-window + global)
         let p = dir.path().join("g3.gguf");
-        chine_manifest::testing::write_synthetic(&p, &SyntheticConfig::tiny_gemma3()).unwrap();
-        let insp = chine_manifest::gguf::inspect(&p, &Default::default()).unwrap();
+        bawley_manifest::testing::write_synthetic(&p, &SyntheticConfig::tiny_gemma3()).unwrap();
+        let insp = bawley_manifest::gguf::inspect(&p, &Default::default()).unwrap();
         let g = super::super::adapters::gemma3(&insp).unwrap();
         check_family("gemma3", &p, g, &insp, KvCache::F16);
 
         // 4. llama
         let p = dir.path().join("ll.gguf");
-        chine_manifest::testing::write_synthetic(&p, &SyntheticConfig::tiny_llama()).unwrap();
-        let insp = chine_manifest::gguf::inspect(&p, &Default::default()).unwrap();
+        bawley_manifest::testing::write_synthetic(&p, &SyntheticConfig::tiny_llama()).unwrap();
+        let insp = bawley_manifest::gguf::inspect(&p, &Default::default()).unwrap();
         let g = super::super::adapters::llama(&insp).unwrap();
         check_family("llama", &p, g, &insp, KvCache::F16);
 
         // 5. qwen3moe
         let p = dir.path().join("moe.gguf");
-        chine_manifest::testing::write_synthetic(&p, &SyntheticConfig::tiny_qwen3moe()).unwrap();
-        let insp = chine_manifest::gguf::inspect(&p, &Default::default()).unwrap();
+        bawley_manifest::testing::write_synthetic(&p, &SyntheticConfig::tiny_qwen3moe()).unwrap();
+        let insp = bawley_manifest::gguf::inspect(&p, &Default::default()).unwrap();
         let g = super::super::adapters::qwen3moe(&insp).unwrap();
         check_family("qwen3moe", &p, g, &insp, KvCache::F16);
     }
@@ -12335,8 +12335,8 @@ mod lookup_tests {
     #[test]
     fn metal_embed_tokens_matches_cpu_and_works_across_all_five_families() {
         let Ok(_) = Qwen35Gpu::open() else {
-            if std::env::var("CHINE_REQUIRE_METAL").is_ok() {
-                panic!("CHINE_REQUIRE_METAL=1 set but Metal is unavailable");
+            if std::env::var("BAWLEY_REQUIRE_METAL").is_ok() {
+                panic!("BAWLEY_REQUIRE_METAL=1 set but Metal is unavailable");
             }
             return;
         };
@@ -12348,9 +12348,9 @@ mod lookup_tests {
         // 1. qwen3: verify exact agreement against CPU Forward::embed_tokens
         //    (both normalized and raw) and confirm prefix_lru survives intact.
         let p = dir.path().join("q3_embed.gguf");
-        chine_manifest::testing::write_synthetic(&p, &SyntheticConfig::tiny_qwen3()).unwrap();
-        let insp = chine_manifest::gguf::inspect(&p, &Default::default()).unwrap();
-        let reg = chine_manifest::adapter::AdapterRegistry::builtin().unwrap();
+        bawley_manifest::testing::write_synthetic(&p, &SyntheticConfig::tiny_qwen3()).unwrap();
+        let insp = bawley_manifest::gguf::inspect(&p, &Default::default()).unwrap();
+        let reg = bawley_manifest::adapter::AdapterRegistry::builtin().unwrap();
         let (cfg, _) = crate::model::resolve(&insp, &reg).unwrap();
         let mut names = crate::model::TensorNames::for_layers(cfg.layers);
         names.resolve(&insp).unwrap();
@@ -12465,7 +12465,7 @@ mod lookup_tests {
         let check_other = |name: &str,
                            path: &std::path::Path,
                            graph: ModelGraph,
-                           insp: &chine_manifest::gguf::GgufInspection| {
+                           insp: &bawley_manifest::gguf::GgufInspection| {
             let f = std::fs::File::open(path).unwrap();
             let src = super::super::GgufWeights::with_inspection(&f, insp).unwrap();
             let opts = EngineOptions::default();
@@ -12505,8 +12505,8 @@ mod lookup_tests {
         };
 
         let p = dir.path().join("q35_embed.gguf");
-        chine_manifest::testing::write_synthetic(&p, &SyntheticConfig::tiny_qwen35()).unwrap();
-        let insp = chine_manifest::gguf::inspect(&p, &Default::default()).unwrap();
+        bawley_manifest::testing::write_synthetic(&p, &SyntheticConfig::tiny_qwen35()).unwrap();
+        let insp = bawley_manifest::gguf::inspect(&p, &Default::default()).unwrap();
         let f = std::fs::File::open(&p).unwrap();
         let q35_src =
             crate::qwen35_forward::ArtifactTensorSource::with_inspection(&f, &insp).unwrap();
@@ -12518,8 +12518,8 @@ mod lookup_tests {
         );
 
         let p = dir.path().join("g3_embed.gguf");
-        chine_manifest::testing::write_synthetic(&p, &SyntheticConfig::tiny_gemma3()).unwrap();
-        let insp = chine_manifest::gguf::inspect(&p, &Default::default()).unwrap();
+        bawley_manifest::testing::write_synthetic(&p, &SyntheticConfig::tiny_gemma3()).unwrap();
+        let insp = bawley_manifest::gguf::inspect(&p, &Default::default()).unwrap();
         check_other(
             "gemma3",
             &p,
@@ -12528,8 +12528,8 @@ mod lookup_tests {
         );
 
         let p = dir.path().join("ll_embed.gguf");
-        chine_manifest::testing::write_synthetic(&p, &SyntheticConfig::tiny_llama()).unwrap();
-        let insp = chine_manifest::gguf::inspect(&p, &Default::default()).unwrap();
+        bawley_manifest::testing::write_synthetic(&p, &SyntheticConfig::tiny_llama()).unwrap();
+        let insp = bawley_manifest::gguf::inspect(&p, &Default::default()).unwrap();
         check_other(
             "llama",
             &p,
@@ -12544,8 +12544,8 @@ mod lookup_tests {
             hidden: 96,
             ..SyntheticConfig::tiny_qwen3moe()
         };
-        chine_manifest::testing::write_synthetic(&p, &moe_cfg).unwrap();
-        let insp = chine_manifest::gguf::inspect(&p, &Default::default()).unwrap();
+        bawley_manifest::testing::write_synthetic(&p, &moe_cfg).unwrap();
+        let insp = bawley_manifest::gguf::inspect(&p, &Default::default()).unwrap();
         check_other(
             "qwen3moe",
             &p,
@@ -12557,17 +12557,17 @@ mod lookup_tests {
     #[test]
     fn qwen2_with_qkv_bias_matches_cpu_oracle_and_runs_all_paths() {
         let Ok(_) = Qwen35Gpu::open() else {
-            if std::env::var("CHINE_REQUIRE_METAL").is_ok() {
-                panic!("CHINE_REQUIRE_METAL=1 set but Metal is unavailable");
+            if std::env::var("BAWLEY_REQUIRE_METAL").is_ok() {
+                panic!("BAWLEY_REQUIRE_METAL=1 set but Metal is unavailable");
             }
             return;
         };
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("q2.gguf");
         let cfg = SyntheticConfig::tiny_qwen2();
-        chine_manifest::testing::write_synthetic(&p, &cfg).unwrap();
-        let insp = chine_manifest::gguf::inspect(&p, &Default::default()).unwrap();
-        let reg = chine_manifest::adapter::AdapterRegistry::builtin().unwrap();
+        bawley_manifest::testing::write_synthetic(&p, &cfg).unwrap();
+        let insp = bawley_manifest::gguf::inspect(&p, &Default::default()).unwrap();
+        let reg = bawley_manifest::adapter::AdapterRegistry::builtin().unwrap();
         assert!(
             reg.find("qwen2").is_some(),
             "qwen2 adapter must be registered in AdapterRegistry::builtin()"
@@ -12864,10 +12864,10 @@ mod lookup_tests {
         };
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("qwen3moe_streamed.gguf");
-        let cfg = chine_manifest::testing::SyntheticConfig::tiny_qwen3moe();
-        chine_manifest::testing::write_synthetic(&path, &cfg).unwrap();
-        let insp =
-            chine_manifest::gguf::inspect(&path, &chine_manifest::gguf::Limits::default()).unwrap();
+        let cfg = bawley_manifest::testing::SyntheticConfig::tiny_qwen3moe();
+        bawley_manifest::testing::write_synthetic(&path, &cfg).unwrap();
+        let insp = bawley_manifest::gguf::inspect(&path, &bawley_manifest::gguf::Limits::default())
+            .unwrap();
         let file = std::fs::File::open(&path).unwrap();
         let graph = super::super::adapters::qwen3moe(&insp).unwrap();
         let src = super::super::GgufWeights::with_inspection(&file, &insp).unwrap();
@@ -13020,10 +13020,10 @@ mod lookup_tests {
         };
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("qwen35moe.gguf");
-        let cfg = chine_manifest::testing::SyntheticConfig::tiny_qwen35moe();
-        chine_manifest::testing::write_synthetic(&path, &cfg).unwrap();
-        let insp =
-            chine_manifest::gguf::inspect(&path, &chine_manifest::gguf::Limits::default()).unwrap();
+        let cfg = bawley_manifest::testing::SyntheticConfig::tiny_qwen35moe();
+        bawley_manifest::testing::write_synthetic(&path, &cfg).unwrap();
+        let insp = bawley_manifest::gguf::inspect(&path, &bawley_manifest::gguf::Limits::default())
+            .unwrap();
         let file = std::fs::File::open(&path).unwrap();
         let graph = super::super::adapters::qwen35moe(&insp).unwrap();
         assert_eq!(graph.architecture, "qwen35moe");
@@ -13142,12 +13142,12 @@ mod lookup_tests {
             return;
         }
         let cfg = SyntheticConfig::tiny_qwen4exp();
-        let bytes = chine_manifest::testing::synthetic_qwen3_bytes(&cfg);
+        let bytes = bawley_manifest::testing::synthetic_qwen3_bytes(&cfg);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("q4exp.gguf");
         std::fs::write(&path, &bytes).unwrap();
-        let insp =
-            chine_manifest::gguf::inspect(&path, &chine_manifest::gguf::Limits::default()).unwrap();
+        let insp = bawley_manifest::gguf::inspect(&path, &bawley_manifest::gguf::Limits::default())
+            .unwrap();
         let graph = crate::engine::adapters::qwen4exp(&insp).unwrap();
         assert_eq!(graph.architecture, "qwen4exp");
         assert_eq!(graph.hc_count, 2);

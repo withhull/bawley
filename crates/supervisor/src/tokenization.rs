@@ -2,15 +2,15 @@
 //!
 //! Token IDs must match the selected model's intended tokenizer. llama.cpp is
 //! the reference implementation; when its pinned shim is configured
-//! (`CHINE_LLAMA_LIB`), encoding always goes through it (vocab-only load,
-//! cheap). Without it, chine's built-in byte-level BPE is used only when it
+//! (`BAWLEY_LLAMA_LIB`), encoding always goes through it (vocab-only load,
+//! cheap). Without it, bawley's built-in byte-level BPE is used only when it
 //! is exact (GPT-2-style pre-tokenizers, golden-tested); any other declared
 //! pre-tokenizer is refused rather than approximated.
 
 use std::path::Path;
 
-use chine_core::tokenizer::Tokenizer;
-use chine_manifest::error::{ChineError, ErrorCode, Result};
+use bawley_core::tokenizer::Tokenizer;
+use bawley_manifest::error::{BawleyError, ErrorCode, Result};
 
 pub enum ArtifactEncoder {
     Reference(Box<ReferenceArtifactEncoder>),
@@ -18,7 +18,7 @@ pub enum ArtifactEncoder {
 }
 
 pub struct ReferenceArtifactEncoder {
-    tokenizer: chine_llamaref::ReferenceTokenizer,
+    tokenizer: bawley_llamaref::ReferenceTokenizer,
     note: String,
 }
 
@@ -47,11 +47,11 @@ impl ArtifactEncoder {
         match self {
             ArtifactEncoder::Reference(_) => "llama.cpp reference tokenizer (pinned revision)",
             ArtifactEncoder::Native(inner) => match inner.tokenizer.model {
-                chine_core::tokenizer::TokenizerModel::Gpt2 => {
-                    "chine native byte-level BPE (validated against llama.cpp goldens)"
+                bawley_core::tokenizer::TokenizerModel::Gpt2 => {
+                    "bawley native byte-level BPE (validated against llama.cpp goldens)"
                 }
-                chine_core::tokenizer::TokenizerModel::SentencePiece => {
-                    "chine native SentencePiece BPE (validated against llama.cpp goldens)"
+                bawley_core::tokenizer::TokenizerModel::SentencePiece => {
+                    "bawley native SentencePiece BPE (validated against llama.cpp goldens)"
                 }
             },
         }
@@ -68,9 +68,9 @@ impl ArtifactEncoder {
 /// Open the best available encoder for an artifact.
 pub fn open_encoder(model_path: &Path, lib_path: Option<&str>) -> Result<ArtifactEncoder> {
     // Reference-first when the pinned library is configured and loadable.
-    if let Ok(resolved) = chine_llamaref::resolve_lib_path(lib_path) {
+    if let Ok(resolved) = bawley_llamaref::resolve_lib_path(lib_path) {
         if resolved.exists() {
-            match chine_llamaref::ReferenceTokenizer::open(lib_path, model_path) {
+            match bawley_llamaref::ReferenceTokenizer::open(lib_path, model_path) {
                 Ok(tokenizer) => {
                     let vocab = tokenizer.vocab_len().unwrap_or(0);
                     return Ok(ArtifactEncoder::Reference(Box::new(
@@ -78,7 +78,7 @@ pub fn open_encoder(model_path: &Path, lib_path: Option<&str>) -> Result<Artifac
                             tokenizer,
                             note: format!(
                                 "encoding via the llama.cpp reference tokenizer ({}), vocab {}",
-                                chine_llamaref::LLAMA_REVISION,
+                                bawley_llamaref::LLAMA_REVISION,
                                 vocab
                             ),
                         },
@@ -87,14 +87,14 @@ pub fn open_encoder(model_path: &Path, lib_path: Option<&str>) -> Result<Artifac
                 Err(e) => {
                     // Fall through to the native path only when it can be
                     // exact; otherwise surface the reference failure.
-                    let insp = chine_manifest::gguf::inspect(
+                    let insp = bawley_manifest::gguf::inspect(
                         model_path,
-                        &chine_manifest::gguf::Limits::default(),
+                        &bawley_manifest::gguf::Limits::default(),
                     )?;
                     let native = Tokenizer::from_gguf(&insp)?;
                     if native.encode_is_exact() {
                         let note = format!(
-                            "encoding via chine byte-level BPE (reference tokenizer unavailable: {})",
+                            "encoding via bawley byte-level BPE (reference tokenizer unavailable: {})",
                             e.message()
                         );
                         return Ok(ArtifactEncoder::Native(Box::new(NativeArtifactEncoder {
@@ -102,7 +102,7 @@ pub fn open_encoder(model_path: &Path, lib_path: Option<&str>) -> Result<Artifac
                             note,
                         })));
                     }
-                    return Err(ChineError::new(
+                    return Err(BawleyError::new(
                         e.code(),
                         format!(
                             "exact tokenization requires the llama.cpp reference tokenizer, which failed to load: {}",
@@ -110,28 +110,29 @@ pub fn open_encoder(model_path: &Path, lib_path: Option<&str>) -> Result<Artifac
                         ),
                     )
                     .with_action(
-                        "Run scripts/fetch-llama.sh and set CHINE_LLAMA_LIB; this build will not approximate a non-GPT-2 pre-tokenizer.",
+                        "Run scripts/fetch-llama.sh and set BAWLEY_LLAMA_LIB; this build will not approximate a non-GPT-2 pre-tokenizer.",
                     ));
                 }
             }
         }
     }
-    let insp = chine_manifest::gguf::inspect(model_path, &chine_manifest::gguf::Limits::default())?;
+    let insp =
+        bawley_manifest::gguf::inspect(model_path, &bawley_manifest::gguf::Limits::default())?;
     let tokenizer = Tokenizer::from_gguf(&insp)?;
     if !tokenizer.encode_is_exact() {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::UnsupportedArchitecture,
             format!(
-                "artifact declares pre-tokenizer {:?}; chine's built-in tokenizer is exact only for verified pre-tokenizers (gpt2, qwen2, qwen35, llama-bpe, SentencePiece)",
+                "artifact declares pre-tokenizer {:?}; bawley's built-in tokenizer is exact only for verified pre-tokenizers (gpt2, qwen2, qwen35, llama-bpe, SentencePiece)",
                 tokenizer.pretokenizer
             ),
         )
         .with_action(
-            "Run scripts/fetch-llama.sh and set CHINE_LLAMA_LIB so encoding uses the pinned llama.cpp reference tokenizer.",
+            "Run scripts/fetch-llama.sh and set BAWLEY_LLAMA_LIB so encoding uses the pinned llama.cpp reference tokenizer.",
         ));
     }
     let note = format!(
-        "encoding via chine native tokenizer (model={}, pre={}; validated against llama.cpp goldens), vocab {}",
+        "encoding via bawley native tokenizer (model={}, pre={}; validated against llama.cpp goldens), vocab {}",
         tokenizer.model.as_str(),
         tokenizer.pretokenizer,
         insp.vocabulary_len().unwrap_or(0)

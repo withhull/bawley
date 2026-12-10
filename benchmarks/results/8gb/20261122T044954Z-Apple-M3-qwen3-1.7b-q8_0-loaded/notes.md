@@ -14,7 +14,7 @@
   coherent text; the default 2 GiB plan correctly streams and the
   Metal path correctly refuses it — resident-only by design).
 - Conditions: mid-morning, session open, reclaimable only 2.3-3.3 GiB;
-  one ChineCore round discarded for +275 MiB swap growth and re-run ok.
+  one BawleyCore round discarded for +275 MiB swap growth and re-run ok.
   Absolute numbers are load- and memory-contaminated for BOTH engines
   (warm decode 26-34 tok/s, warm TTFT 786-1387 ms, both engines
   swinging round to round). Read the paired ratios, not the absolutes.
@@ -23,14 +23,14 @@
 
 | engine | rounds | warm TTFT | warm decode tok/s | footprint peak |
 | --- | --- | --- | --- | --- |
-| chinecore-metal | 3 | 1225 ms | 28.26 | 2233 MiB |
+| bawleycore-metal | 3 | 1225 ms | 28.26 | 2233 MiB |
 | llama-metal | 3 | 1277 ms | 26.02 | 381 MiB |
 
-- Paired decode: median **1.091** (1.091 / 1.232 / 1.077) — ChineCore
+- Paired decode: median **1.091** (1.091 / 1.232 / 1.077) — BawleyCore
   ahead in every valid round.
 - Paired TTFT: median **0.92** — ahead of llama.cpp on this model even
   under load.
-- Footprint: ChineCore 2233 MiB resident (weights + KV + scratch) vs
+- Footprint: BawleyCore 2233 MiB resident (weights + KV + scratch) vs
   llama.cpp 381 MiB peak (mmap; not like-for-like, as recorded for the
   other models).
 
@@ -44,6 +44,6 @@
   load behavior (llama.cpp's host loop degrades more). The quiet
   acceptance run is the follow-up for the absolute record.
 - New-model caveat recorded: the 1.7B GGUF declares the qwen2
-  pre-tokenizer; text prompts need CHINE_LLAMA_LIB (pinned llama
+  pre-tokenizer; text prompts need BAWLEY_LLAMA_LIB (pinned llama
   tokenizer) — the typed error says so. The bench harness needs no
   tokenizer (frozen synthetic ids).

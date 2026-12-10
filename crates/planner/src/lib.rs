@@ -1,4 +1,4 @@
-//! Chine planner: feasibility, memory admission, and the deterministic
+//! Bawley planner: feasibility, memory admission, and the deterministic
 //! cost model.
 //!
 //! The planner combines artifact metadata, adapter capabilities, device
@@ -112,8 +112,8 @@ impl PlannerPolicy {
 
 /// Test-only construction helpers shared by other crates' test suites.
 pub mod testing {
-    use chine_manifest::records::*;
-    use chine_manifest::Id;
+    use bawley_manifest::records::*;
+    use bawley_manifest::Id;
 
     /// Deterministic mock device for unit tests.
     pub fn mock_device(memory_bytes: u64) -> DeviceProfile {
@@ -179,7 +179,7 @@ pub mod testing {
         if expert_bytes > 0 {
             by_class.insert("moe_expert".to_string(), expert_bytes);
         }
-        let artifact_id = Id::new(chine_manifest::ids::sha256_hex(
+        let artifact_id = Id::new(bawley_manifest::ids::sha256_hex(
             format!("{arch}:{total_bytes}:{expert_bytes}").as_bytes(),
         ))
         .unwrap();

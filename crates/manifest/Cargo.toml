@@ -1,12 +1,12 @@
 [package]
-name = "chine-manifest"
+name = "bawley-manifest"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Chine artifact manifests, model inspection, units, identities, and shared records"
+description = "Bawley artifact manifests, model inspection, units, identities, and shared records"
 
 [dependencies]
 serde.workspace = true

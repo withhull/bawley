@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-use chine_manifest::error::{ChineError, ErrorCode, Result};
-use chine_manifest::gguf::GgufInspection;
+use bawley_manifest::error::{BawleyError, ErrorCode, Result};
+use bawley_manifest::gguf::GgufInspection;
 
 use crate::completion::CompletionTracker;
 use crate::kernels::ResolvedKernels;
@@ -59,7 +59,7 @@ impl ModelWeights {
     pub fn prepare(loader: &BlockLoader, cfg: Qwen3Config, names: TensorNames) -> Result<Self> {
         let need = |name: &str| -> Result<usize> {
             loader.tensor_index(name).ok_or_else(|| {
-                ChineError::new(
+                BawleyError::new(
                     ErrorCode::UnsupportedArchitecture,
                     format!("artifact is missing required tensor {name:?}"),
                 )
@@ -85,7 +85,7 @@ impl ModelWeights {
             (k_norm.first().unwrap_or(&vec![]), cfg.key_length),
         ] {
             if v.len() as u64 != expect {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidArtifact,
                     format!(
                         "norm tensor has {} elements but geometry declares {expect}",
@@ -216,7 +216,7 @@ impl KvState {
     pub fn new(cfg: &Qwen3Config, cap: u64, precision: KvPrecision) -> Result<Self> {
         let total = Self::bytes_for(cfg, cap);
         if total > Self::MAX_KV_BYTES {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::ContextExceedsBudget,
                 format!(
                     "stage-0 KV state for {cap} tokens across {} layers needs {} bytes, beyond the executor's {} bound",
@@ -288,7 +288,7 @@ pub enum NumericalProfile {
     /// Mirrors llama.cpp CPU kernels (pinned b11695): activations are
     /// quantized per weight dtype — q8_0 (amax/127, f16 scale, nearest-even)
     /// for Q8_0 weights, f16 rounding for F16 weights — and dots accumulate
-    /// per block. This is the profile under which ChineCore and llama.cpp can
+    /// per block. This is the profile under which BawleyCore and llama.cpp can
     /// be compared as the same declared numerical contract.
     LlamaCpu,
     /// The declared `metal-f16-act` profile (ADR-010): on the unified
@@ -433,7 +433,7 @@ impl<'a> Forward<'a> {
         cancelled: CancelledFn<'_>,
     ) -> Result<Vec<f32>> {
         if tokens.is_empty() {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "embedding input produced zero tokens",
             ));
@@ -455,7 +455,7 @@ impl<'a> Forward<'a> {
     ) -> Result<Vec<f32>> {
         let cfg = &self.weights.cfg;
         if (token as u64) >= cfg.vocab {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 format!(
                     "token id {token} is outside the vocabulary (0..{})",
@@ -464,7 +464,7 @@ impl<'a> Forward<'a> {
             ));
         }
         if pos >= kv.cap {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::ContextExceedsBudget,
                 format!("position {pos} exceeds KV capacity {}", kv.cap),
             ));
@@ -639,7 +639,7 @@ impl<'a> Forward<'a> {
     ) -> Result<()> {
         let entry: &TensorEntry = self.loader.entry(tensor);
         let row = entry.row.as_ref().ok_or_else(|| {
-            ChineError::new(
+            BawleyError::new(
                 ErrorCode::UnsupportedQuantization,
                 format!(
                     "tensor {:?} cannot be streamed row-wise in this build (rows are not block aligned)",
@@ -648,7 +648,7 @@ impl<'a> Forward<'a> {
             )
         })?;
         if row.elems_per_row as usize != x.len() {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidArtifact,
                 format!(
                     "tensor {:?} expects input width {} but the forward pass produced {}",
@@ -934,7 +934,7 @@ impl<'a> Forward<'a> {
         cancelled: CancelledFn<'_>,
     ) -> Result<Vec<f32>> {
         if tokens.is_empty() || position >= tokens.len() {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "scoring position is outside the token sequence",
             ));
@@ -952,8 +952,8 @@ fn seq_len(old_len: usize, pos: usize) -> usize {
     old_len.max(pos + 1)
 }
 
-fn cancelled_error() -> ChineError {
-    ChineError::new(
+fn cancelled_error() -> BawleyError {
+    BawleyError::new(
         ErrorCode::Cancelled,
         "generation cancelled at a safe boundary",
     )
@@ -968,7 +968,7 @@ fn silu(x: f32) -> f32 {
 /// apply exact f64 L2 normalization (returns zero vector unchanged if norm == 0).
 pub fn finalize_embedding(mut vec: Vec<f32>, normalize: bool) -> Result<Vec<f32>> {
     if vec.is_empty() {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::Internal,
             "embedding vector is empty",
         ));
@@ -976,7 +976,7 @@ pub fn finalize_embedding(mut vec: Vec<f32>, normalize: bool) -> Result<Vec<f32>
     let mut sum_sq = 0.0f64;
     for &v in &vec {
         if !v.is_finite() {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::Internal,
                 "embedding computation produced a non-finite value",
             ));
@@ -1063,8 +1063,8 @@ mod tests {
     use super::*;
     use crate::loader::BlockPolicy;
     use crate::model;
-    use chine_manifest::adapter::AdapterRegistry;
-    use chine_manifest::testing::{write_synthetic, SyntheticConfig};
+    use bawley_manifest::adapter::AdapterRegistry;
+    use bawley_manifest::testing::{write_synthetic, SyntheticConfig};
 
     struct Fixture {
         _dir: tempfile::TempDir,
@@ -1077,8 +1077,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("f.gguf");
         write_synthetic(&path, &SyntheticConfig::tiny_qwen3()).unwrap();
-        let insp =
-            chine_manifest::gguf::inspect(&path, &chine_manifest::gguf::Limits::default()).unwrap();
+        let insp = bawley_manifest::gguf::inspect(&path, &bawley_manifest::gguf::Limits::default())
+            .unwrap();
         let registry = AdapterRegistry::builtin().unwrap();
         let (cfg, _adapter) = model::resolve(&insp, &registry).unwrap();
         let entries = tensor_entries(&insp, policy.block_bytes);

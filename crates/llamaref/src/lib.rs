@@ -1,4 +1,4 @@
-//! Chine reference backend: pinned llama.cpp behind the checked C shim
+//! Bawley reference backend: pinned llama.cpp behind the checked C shim
 //! (ADR-005/ADR-006).
 //!
 //! llama.cpp is the compatibility backend and the numerical oracle. It is
@@ -6,7 +6,7 @@
 //! pinned revision's own headers by `scripts/fetch-llama.sh` — so struct
 //! layouts are compile-time checked and the Rust side only speaks a stable
 //! pointer/integer ABI. The library is discovered at runtime
-//! (`CHINE_LLAMA_LIB` or the `lib_path` load option): the repository never
+//! (`BAWLEY_LLAMA_LIB` or the `lib_path` load option): the repository never
 //! vendors llama.cpp.
 //!
 //! Execution is CPU-only here (`n_gpu_layers = 0`): deterministic across GPU
@@ -19,19 +19,19 @@ use std::os::raw::{c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use chine_backend::{
+use bawley_backend::{
     ArtifactRef, BackendCapabilities, BackendId, BackendStats, FinishReason, GenControl,
     GenOutcome, GenerateRequest, InferenceBackend, RunState,
 };
-use chine_manifest::error::{ChineError, ErrorCode, Result};
-use chine_manifest::plan::{ExecutionMode, ExecutionPlan};
-use chine_manifest::records::EngineIdentity;
-use chine_manifest::{BACKEND_ABI_VERSION, WORKER_PROTOCOL_VERSION};
+use bawley_manifest::error::{BawleyError, ErrorCode, Result};
+use bawley_manifest::plan::{ExecutionMode, ExecutionPlan};
+use bawley_manifest::records::EngineIdentity;
+use bawley_manifest::{BACKEND_ABI_VERSION, WORKER_PROTOCOL_VERSION};
 
 /// llama.cpp revision this shim is compiled against (scripts/fetch-llama.sh).
 pub const LLAMA_REVISION: &str = "b11695";
 pub const SHIM_VERSION: c_int = 4;
-const LIB_FILE_NAME: &str = "libchine_llama.dylib";
+const LIB_FILE_NAME: &str = "libbawley_llama.dylib";
 
 #[repr(C)]
 struct TmHandle {
@@ -108,17 +108,17 @@ impl Shim {
     fn open(lib_path: &Path) -> Result<Shim> {
         let c_path = CString::new(lib_path.as_os_str().to_string_lossy().as_bytes().to_vec())
             .map_err(|_| {
-                ChineError::new(ErrorCode::InvalidConfiguration, "library path contains NUL")
+                BawleyError::new(ErrorCode::InvalidConfiguration, "library path contains NUL")
             })?;
         // SAFETY: dlopen on a caller-provided path; RTLD_NOW resolves all
         // symbols eagerly so a mismatched library fails at open, not mid-run.
         let handle = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
         if handle.is_null() {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::Unavailable,
                 format!("cannot load {}: {}", lib_path.display(), dlerror_string()),
             )
-            .with_action("Run scripts/fetch-llama.sh and set CHINE_LLAMA_LIB."));
+            .with_action("Run scripts/fetch-llama.sh and set BAWLEY_LLAMA_LIB."));
         }
         let dl = Dl { handle };
         let sym = |name: &str| -> Result<*mut c_void> {
@@ -126,7 +126,7 @@ impl Shim {
             // SAFETY: symbol lookup on an open handle.
             let ptr = unsafe { libc::dlsym(dl.handle, c_name.as_ptr()) };
             if ptr.is_null() {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::Unavailable,
                     format!(
                         "llama shim is missing symbol {name}; rebuild it with scripts/fetch-llama.sh (expected shim v{SHIM_VERSION})"
@@ -167,7 +167,7 @@ impl Shim {
         // SAFETY: shim version probe is side-effect free.
         let version = unsafe { (shim.version)() };
         if version != SHIM_VERSION {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::Unavailable,
                 format!("llama shim version {version} is not supported (want {SHIM_VERSION})"),
             ));
@@ -190,7 +190,7 @@ fn dlerror_string() -> String {
 }
 
 /// Resolve the shim library path: the `lib_path` load option, else
-/// `CHINE_LLAMA_LIB` (file or directory).
+/// `BAWLEY_LLAMA_LIB` (file or directory).
 pub fn resolve_lib_path(option: Option<&str>) -> Result<PathBuf> {
     if let Some(value) = option {
         let path = PathBuf::from(value);
@@ -200,7 +200,7 @@ pub fn resolve_lib_path(option: Option<&str>) -> Result<PathBuf> {
             Ok(path)
         };
     }
-    if let Ok(value) = std::env::var("CHINE_LLAMA_LIB") {
+    if let Ok(value) = std::env::var("BAWLEY_LLAMA_LIB") {
         if !value.trim().is_empty() {
             let path = PathBuf::from(value);
             return if path.is_dir() {
@@ -210,12 +210,12 @@ pub fn resolve_lib_path(option: Option<&str>) -> Result<PathBuf> {
             };
         }
     }
-    Err(ChineError::new(
+    Err(BawleyError::new(
         ErrorCode::Unavailable,
-        "the llama.cpp reference backend is not configured (no lib_path option, CHINE_LLAMA_LIB unset)",
+        "the llama.cpp reference backend is not configured (no lib_path option, BAWLEY_LLAMA_LIB unset)",
     )
     .with_action(
-        "Run scripts/fetch-llama.sh, then export CHINE_LLAMA_LIB to the printed libchine_llama.dylib path.",
+        "Run scripts/fetch-llama.sh, then export BAWLEY_LLAMA_LIB to the printed libbawley_llama.dylib path.",
     ))
 }
 
@@ -234,12 +234,12 @@ unsafe impl Send for ReferenceTokenizer {}
 
 impl ReferenceTokenizer {
     /// Open a vocab-only handle for `model_path`. The library resolves from
-    /// the `lib_path` option or `CHINE_LLAMA_LIB`.
+    /// the `lib_path` option or `BAWLEY_LLAMA_LIB`.
     pub fn open(lib_path: Option<&str>, model_path: &std::path::Path) -> Result<Self> {
         let lib = resolve_lib_path(lib_path)?;
         let shim = Shim::open(&lib)?;
         let c_path = CString::new(model_path.as_os_str().to_string_lossy().as_bytes().to_vec())
-            .map_err(|_| ChineError::new(ErrorCode::InvalidConfiguration, "path contains NUL"))?;
+            .map_err(|_| BawleyError::new(ErrorCode::InvalidConfiguration, "path contains NUL"))?;
         let mut err_buf = vec![0u8; 512];
         // SAFETY: shim version-checked; path and error buffer valid;
         // vocab_only=1 skips context creation entirely.
@@ -261,7 +261,7 @@ impl ReferenceTokenizer {
                 .position(|b| *b == 0)
                 .unwrap_or(err_buf.len());
             let msg = String::from_utf8_lossy(&err_buf[..len]).into_owned();
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidArtifact,
                 format!(
                     "llama.cpp could not load the tokenizer of {}: {msg}",
@@ -276,7 +276,7 @@ impl ReferenceTokenizer {
         // SAFETY: handle valid.
         let n = unsafe { (self.shim.vocab_size)(self.handle) };
         if n <= 0 {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::WorkerFailed,
                 "llama.cpp reported no vocabulary",
             ));
@@ -291,7 +291,7 @@ impl ReferenceTokenizer {
 
     pub fn tokenize(&self, text: &str, add_special: bool) -> Result<Vec<u32>> {
         let c_text = CString::new(text)
-            .map_err(|_| ChineError::new(ErrorCode::InvalidRequest, "text contains NUL"))?;
+            .map_err(|_| BawleyError::new(ErrorCode::InvalidRequest, "text contains NUL"))?;
         let mut out = vec![0i32; 4096];
         // SAFETY: pointers valid for the calls; capacities match buffers.
         let n = unsafe {
@@ -317,7 +317,7 @@ impl ReferenceTokenizer {
                 )
             };
             if n2 < 0 {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::WorkerFailed,
                     "llama_tokenize failed twice",
                 ));
@@ -352,7 +352,7 @@ impl ReferenceTokenizer {
                 )
             };
             if n2 < 0 {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::WorkerFailed,
                     "llama_token_to_piece failed twice",
                 ));
@@ -480,7 +480,7 @@ impl LlamaRef {
         gpu_layers: i32,
     ) -> Result<()> {
         if !self.handle.is_null() {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "reference model is already loaded",
             ));
@@ -492,7 +492,7 @@ impl LlamaRef {
             .unwrap_or(4);
         let path_str = model_path.to_string_lossy().into_owned();
         let c_path = CString::new(path_str.clone().into_bytes())
-            .map_err(|_| ChineError::new(ErrorCode::InvalidConfiguration, "path contains NUL"))?;
+            .map_err(|_| BawleyError::new(ErrorCode::InvalidConfiguration, "path contains NUL"))?;
         let mut err_buf = vec![0u8; 512];
         // SAFETY: shim was version-checked at open; path and buffers are valid.
         let handle = unsafe {
@@ -513,7 +513,7 @@ impl LlamaRef {
                 .position(|b| *b == 0)
                 .unwrap_or(err_buf.len());
             let msg = String::from_utf8_lossy(&err_buf[..len]).into_owned();
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidArtifact,
                 format!("llama.cpp failed to load {path_str}: {msg}"),
             ));
@@ -551,13 +551,13 @@ impl LlamaRef {
     /// and the declared precision.
     pub fn teacher_forced_logits(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
         if tokens.is_empty() {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "teacher forcing needs at least one token id",
             ));
         }
         if tokens.len() > self.ctx_tokens as usize {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::ContextExceedsBudget,
                 format!(
                     "{} tokens exceed the reference context {}",
@@ -570,7 +570,7 @@ impl LlamaRef {
         // SAFETY: handle valid.
         let rc = unsafe { (self.shim.reset)(h) };
         if rc != 0 {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::WorkerFailed,
                 format!("llama context reset failed (rc {rc})"),
             ));
@@ -580,7 +580,7 @@ impl LlamaRef {
         // SAFETY: handle valid; buffer sized to the vocabulary.
         let n = unsafe { (self.shim.logits)(h, logits.as_mut_ptr(), logits.len() as i32) };
         if n < 0 {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::WorkerFailed,
                 format!("llama logits unavailable (rc {n})"),
             ));
@@ -600,7 +600,7 @@ impl LlamaRef {
 
     fn h(&self) -> Result<*mut TmHandle> {
         if self.handle.is_null() {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::WorkerFailed,
                 "llama.cpp reference backend has no loaded model",
             ));
@@ -612,7 +612,7 @@ impl LlamaRef {
     pub fn tokenize(&self, text: &str, add_special: bool) -> Result<Vec<u32>> {
         let h = self.h()?;
         let c_text = CString::new(text)
-            .map_err(|_| ChineError::new(ErrorCode::InvalidRequest, "text contains NUL"))?;
+            .map_err(|_| BawleyError::new(ErrorCode::InvalidRequest, "text contains NUL"))?;
         let mut out = vec![0i32; 4096];
         // SAFETY: pointers are valid for the calls; capacities match buffers.
         let n = unsafe {
@@ -640,7 +640,7 @@ impl LlamaRef {
                 )
             };
             if n2 < 0 {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::WorkerFailed,
                     "llama_tokenize failed twice",
                 ));
@@ -680,7 +680,7 @@ impl LlamaRef {
                 )
             };
             if n2 < 0 {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::WorkerFailed,
                     "llama_token_to_piece failed twice",
                 ));
@@ -714,7 +714,7 @@ impl LlamaRef {
             // SAFETY: ids buffer is valid for chunk length.
             let rc = unsafe { (self.shim.decode)(h, c_chunk.as_ptr(), c_chunk.len() as i32) };
             if rc != 0 {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     if rc == -2 {
                         ErrorCode::ContextExceedsBudget
                     } else {
@@ -814,9 +814,9 @@ fn production_timing(
     t0: std::time::Instant,
     first: Option<std::time::Instant>,
     last: Option<std::time::Instant>,
-) -> chine_backend::RequestTiming {
+) -> bawley_backend::RequestTiming {
     let ms = |from: std::time::Instant, to: std::time::Instant| (to - from).as_secs_f64() * 1000.0;
-    chine_backend::RequestTiming {
+    bawley_backend::RequestTiming {
         total_ms: ms(t0, std::time::Instant::now()),
         prefill_ms: None,
         first_token_ms: first.map(|f| ms(t0, f)),
@@ -874,14 +874,14 @@ impl InferenceBackend for LlamaRef {
     ) -> Result<String> {
         plan.validate()?;
         if plan.mode == ExecutionMode::Rejected {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidPlan,
                 "refusing to load a rejected plan",
             ));
         }
         let opts: LlamaRefOptions = match options {
             Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
-                ChineError::new(
+                BawleyError::new(
                     ErrorCode::InvalidRequest,
                     format!("invalid llama backend options: {e}"),
                 )
@@ -892,7 +892,7 @@ impl InferenceBackend for LlamaRef {
             None | Some("f16") => true,
             Some("f32") => false,
             Some(other) => {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidRequest,
                     format!("unknown kv_precision {other:?}; use \"f16\" or \"f32\""),
                 ))
@@ -905,7 +905,7 @@ impl InferenceBackend for LlamaRef {
             .map(|n| (n.get() / 2).max(1) as c_int)
             .unwrap_or(4);
         let c_path = CString::new(artifact.path.as_bytes().to_vec())
-            .map_err(|_| ChineError::new(ErrorCode::InvalidConfiguration, "path contains NUL"))?;
+            .map_err(|_| BawleyError::new(ErrorCode::InvalidConfiguration, "path contains NUL"))?;
         let mut err_buf = vec![0u8; 512];
         // SAFETY: shim was version-checked; path and error buffer are valid.
         let gpu_layers = opts.gpu_layers.unwrap_or(0).max(0);
@@ -927,7 +927,7 @@ impl InferenceBackend for LlamaRef {
                 .position(|b| *b == 0)
                 .unwrap_or(err_buf.len());
             let msg = String::from_utf8_lossy(&err_buf[..len]).into_owned();
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidArtifact,
                 format!("llama.cpp failed to load {}: {msg}", artifact.path),
             ));
@@ -991,7 +991,7 @@ impl InferenceBackend for LlamaRef {
             self.ctx_tokens,
             self.kv_precision,
             self.threads,
-            chine_manifest::units::Bytes(model_bytes)
+            bawley_manifest::units::Bytes(model_bytes)
         );
         Ok(self.note.clone())
     }
@@ -1001,28 +1001,28 @@ impl InferenceBackend for LlamaRef {
         if let Some(fmt) = req.response_format.as_ref() {
             fmt.validate()?;
             if fmt.is_constrained() {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::Unavailable,
-                    "structured JSON/schema enforcement is implemented on ChineCore; the llama.cpp reference backend never drops response_format silently",
+                    "structured JSON/schema enforcement is implemented on BawleyCore; the llama.cpp reference backend never drops response_format silently",
                 )
-                .with_action("Run with --engine chinecore for response_format json_object/json_schema."));
+                .with_action("Run with --engine bawleycore for response_format json_object/json_schema."));
             }
         }
         let prompt_len = req.prompt_tokens.len() as u64;
         if prompt_len == 0 {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "prompt must contain at least one token",
             ));
         }
         if req.max_output_tokens == 0 {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "max_output_tokens must be positive",
             ));
         }
         if prompt_len + req.max_output_tokens > self.ctx_tokens as u64 {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::ContextExceedsBudget,
                 format!(
                     "prompt {prompt_len} + max output {} exceeds the context {}",
@@ -1039,7 +1039,7 @@ impl InferenceBackend for LlamaRef {
             // SAFETY: handle valid; clears KV memory and samples state.
             let rc = unsafe { (self.shim.reset)(h) };
             if rc != 0 {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::WorkerFailed,
                     "llama context reset failed before prefill",
                 ));
@@ -1055,17 +1055,17 @@ impl InferenceBackend for LlamaRef {
         let t0 = Instant::now();
         let mut first_generated_at: Option<Instant> = None;
         let mut last_generated_at: Option<Instant> = None;
-        let mut rng = chine_backend::sampling::Rng::new(req.seed);
-        let sampling_cfg = chine_backend::sampling::SamplingConfig {
+        let mut rng = bawley_backend::sampling::Rng::new(req.seed);
+        let sampling_cfg = bawley_backend::sampling::SamplingConfig {
             temperature: req.sampling.temperature,
             top_k: None,
             top_p: req.sampling.top_p,
         };
-        let mut buffer = chine_backend::output::VisibleOutputBuffer::new(&req.stop);
+        let mut buffer = bawley_backend::output::VisibleOutputBuffer::new(&req.stop);
         let mut release_index: u64 = 0;
         let mut generated_ids: u64 = 0;
         // Incremental UTF-8 assembly with byte-level token provenance.
-        let mut decoder = chine_manifest::utf8::Utf8StreamDecoder::new();
+        let mut decoder = bawley_manifest::utf8::Utf8StreamDecoder::new();
         let emit = |text: &str, release_index: &mut u64, ctl: &mut GenControl<'_>| -> bool {
             if text.is_empty() {
                 return true;
@@ -1090,7 +1090,7 @@ impl InferenceBackend for LlamaRef {
                 // SAFETY: handle valid; out pointer valid.
                 let rc = unsafe { (self.shim.sample_greedy)(h, &mut sampled) };
                 if rc != 0 || sampled < 0 {
-                    return Err(ChineError::new(
+                    return Err(BawleyError::new(
                         ErrorCode::WorkerFailed,
                         format!("llama greedy sampling failed (rc {rc})"),
                     ));
@@ -1103,15 +1103,15 @@ impl InferenceBackend for LlamaRef {
                 // SAFETY: logits buffer sized to the vocabulary.
                 let n = unsafe { (self.shim.logits)(h, logits.as_mut_ptr(), logits.len() as i32) };
                 if n < 0 {
-                    return Err(ChineError::new(
+                    return Err(BawleyError::new(
                         ErrorCode::WorkerFailed,
                         format!("llama logits unavailable (rc {n})"),
                     ));
                 }
                 logits.truncate(n as usize);
-                let Some(t) = chine_backend::sampling::sample(&logits, &sampling_cfg, &mut rng)
+                let Some(t) = bawley_backend::sampling::sample(&logits, &sampling_cfg, &mut rng)
                 else {
-                    return Err(ChineError::new(
+                    return Err(BawleyError::new(
                         ErrorCode::WorkerFailed,
                         "sampling produced no token: every logit was non-finite",
                     ));
@@ -1183,14 +1183,14 @@ impl InferenceBackend for LlamaRef {
         let mut scored = 0u64;
         for position in positions {
             if cancelled() {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::Cancelled,
                     "scoring cancelled at a position boundary",
                 ));
             }
             let pos = *position as usize;
             if pos >= tokens.len() {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidRequest,
                     "scoring position outside the token sequence",
                 ));
@@ -1199,7 +1199,7 @@ impl InferenceBackend for LlamaRef {
             // SAFETY: handle valid.
             let rc = unsafe { (self.shim.reset)(h) };
             if rc != 0 {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::WorkerFailed,
                     "llama_reset failed",
                 ));
@@ -1209,7 +1209,7 @@ impl InferenceBackend for LlamaRef {
             // SAFETY: logits buffer sized to the vocabulary.
             let n = unsafe { (self.shim.logits)(h, logits.as_mut_ptr(), logits.len() as i32) };
             if n < 0 {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::WorkerFailed,
                     format!("llama logits unavailable (rc {n})"),
                 ));
@@ -1252,7 +1252,7 @@ impl Drop for LlamaRef {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chine_manifest::testing::{write_synthetic, SyntheticConfig};
+    use bawley_manifest::testing::{write_synthetic, SyntheticConfig};
 
     fn lib_available() -> Option<PathBuf> {
         resolve_lib_path(None).ok().filter(|p| p.exists())
@@ -1267,12 +1267,12 @@ mod tests {
 
     fn plan_for(ctx: u64) -> ExecutionPlan {
         let mut p = ExecutionPlan::new_skeleton(
-            chine_manifest::Id::new("a".repeat(64)).unwrap(),
-            chine_manifest::Id::new("b".repeat(64)).unwrap(),
+            bawley_manifest::Id::new("a".repeat(64)).unwrap(),
+            bawley_manifest::Id::new("b".repeat(64)).unwrap(),
             "qwen3".into(),
         );
         p.mode = ExecutionMode::Resident;
-        p.context = chine_manifest::plan::PlanContext::new(ctx, 64);
+        p.context = bawley_manifest::plan::PlanContext::new(ctx, 64);
         p.plan_id = p.compute_id().unwrap();
         p
     }
@@ -1280,7 +1280,7 @@ mod tests {
     #[test]
     fn lib_resolution_reports_honestly_when_unset() {
         // Only meaningful when the environment genuinely lacks the library.
-        if std::env::var("CHINE_LLAMA_LIB").is_ok() {
+        if std::env::var("BAWLEY_LLAMA_LIB").is_ok() {
             return;
         }
         let err = resolve_lib_path(None).unwrap_err();
@@ -1291,7 +1291,7 @@ mod tests {
     #[test]
     fn shim_missing_symbols_fail_closed() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("libchine_llama.dylib");
+        let path = dir.path().join("libbawley_llama.dylib");
         std::fs::write(&path, b"not a dylib").unwrap();
         let err = match Shim::open(&path) {
             Err(e) => e,
@@ -1303,14 +1303,14 @@ mod tests {
     #[test]
     fn tokenizer_golden_matches_llama_cpp_when_available() {
         let Some(_lib) = lib_available() else {
-            eprintln!("skipping: CHINE_LLAMA_LIB not set (run scripts/fetch-llama.sh)");
+            eprintln!("skipping: BAWLEY_LLAMA_LIB not set (run scripts/fetch-llama.sh)");
             return;
         };
         let (_dir, fixture) = fixture();
         let insp =
-            chine_manifest::gguf::inspect(&fixture, &chine_manifest::gguf::Limits::default())
+            bawley_manifest::gguf::inspect(&fixture, &bawley_manifest::gguf::Limits::default())
                 .unwrap();
-        let ours = chine_core::tokenizer::Tokenizer::from_gguf(&insp).unwrap();
+        let ours = bawley_core::tokenizer::Tokenizer::from_gguf(&insp).unwrap();
 
         let mut backend = LlamaRef::new();
         let artifact = ArtifactRef {
@@ -1355,14 +1355,14 @@ mod tests {
     #[test]
     fn real_model_reference_tokenizer_goldens_when_available() {
         let (Ok(lib), Ok(real)) = (
-            std::env::var("CHINE_LLAMA_LIB"),
-            std::env::var("CHINE_REAL_GGUF"),
+            std::env::var("BAWLEY_LLAMA_LIB"),
+            std::env::var("BAWLEY_REAL_GGUF"),
         ) else {
-            eprintln!("skipping: set CHINE_LLAMA_LIB and CHINE_REAL_GGUF");
+            eprintln!("skipping: set BAWLEY_LLAMA_LIB and BAWLEY_REAL_GGUF");
             return;
         };
         if !std::path::Path::new(&real).exists() {
-            eprintln!("skipping: CHINE_REAL_GGUF does not exist");
+            eprintln!("skipping: BAWLEY_REAL_GGUF does not exist");
             return;
         }
         let _ = lib;
@@ -1396,19 +1396,19 @@ mod tests {
         }
         // And the built-in tokenizer refuses non-GPT-2 pre-tokenizers rather
         // than approximating them (same-profile honesty).
-        let insp = chine_manifest::gguf::inspect(
+        let insp = bawley_manifest::gguf::inspect(
             std::path::Path::new(&real),
-            &chine_manifest::gguf::Limits::default(),
+            &bawley_manifest::gguf::Limits::default(),
         )
         .unwrap();
-        let native = chine_core::tokenizer::Tokenizer::from_gguf(&insp).unwrap();
+        let native = bawley_core::tokenizer::Tokenizer::from_gguf(&insp).unwrap();
         if !native.encode_is_exact() {
             let err = native.encode("test", false).unwrap_err();
             assert_eq!(
                 err.code(),
-                chine_manifest::ErrorCode::UnsupportedArchitecture
+                bawley_manifest::ErrorCode::UnsupportedArchitecture
             );
-            assert!(err.action().contains("CHINE_LLAMA_LIB"));
+            assert!(err.action().contains("BAWLEY_LLAMA_LIB"));
         } else {
             // Exact native tokenizer must agree token-for-token with pinned
             // llama.cpp across ASCII, contractions, digits, whitespace/CRLF,
@@ -1513,12 +1513,12 @@ mod tests {
     #[test]
     fn reference_backend_scores_and_generates_when_available() {
         let Some(_lib) = lib_available() else {
-            eprintln!("skipping: CHINE_LLAMA_LIB not set (run scripts/fetch-llama.sh)");
+            eprintln!("skipping: BAWLEY_LLAMA_LIB not set (run scripts/fetch-llama.sh)");
             return;
         };
         let (_dir, fixture) = fixture();
         let insp =
-            chine_manifest::gguf::inspect(&fixture, &chine_manifest::gguf::Limits::default())
+            bawley_manifest::gguf::inspect(&fixture, &bawley_manifest::gguf::Limits::default())
                 .unwrap();
         let artifact = ArtifactRef {
             path: fixture.display().to_string(),
@@ -1569,7 +1569,7 @@ mod tests {
             max_output_tokens: 4,
             stop: vec![],
             seed: 0,
-            sampling: chine_backend::SamplingPolicy::default(),
+            sampling: bawley_backend::SamplingPolicy::default(),
             ignore_eos: false,
             response_format: None,
         };
@@ -1615,7 +1615,7 @@ mod tests {
             let mut req = req.clone();
             req.max_output_tokens = 8;
             req.seed = seed;
-            req.sampling = chine_backend::SamplingPolicy {
+            req.sampling = bawley_backend::SamplingPolicy {
                 temperature: 1.0,
                 top_p: Some(0.9),
             };

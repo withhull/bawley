@@ -16,7 +16,7 @@ pub use graph::{
     AttentionSpec, FfnSpec, GatedDeltaNetSpec, LayerSpec, MixerSpec, ModelGraph, MtpSpec, Tensor,
 };
 
-use chine_manifest::error::{ChineError, ErrorCode, Result};
+use bawley_manifest::error::{BawleyError, ErrorCode, Result};
 
 /// Read access to an artifact's tensors by inspection index. Blocks see
 /// weights only through this trait.
@@ -52,18 +52,18 @@ impl GgufWeights {
     /// import record and verifies the handle's content digest first).
     pub fn with_inspection(
         file: &std::fs::File,
-        insp: &chine_manifest::gguf::GgufInspection,
+        insp: &bawley_manifest::gguf::GgufInspection,
     ) -> Result<Self> {
         let mut files = Vec::with_capacity(insp.shard_paths.len().max(1));
         files.push(file.try_clone().map_err(|e| {
-            ChineError::new(
+            BawleyError::new(
                 ErrorCode::StorageLost,
                 format!("cannot clone the verified artifact handle: {e}"),
             )
         })?);
         for shard_path in insp.shard_paths.iter().skip(1) {
             let f = std::fs::File::open(shard_path).map_err(|e| {
-                ChineError::new(
+                BawleyError::new(
                     ErrorCode::StorageLost,
                     format!("cannot open GGUF shard {shard_path}: {e}"),
                 )
@@ -78,7 +78,7 @@ impl GgufWeights {
 
     fn meta_of(&self, tensor_index: usize) -> Result<&crate::qwen35_forward::TensorMeta> {
         self.meta.get(tensor_index).ok_or_else(|| {
-            ChineError::new(
+            BawleyError::new(
                 ErrorCode::Internal,
                 format!("tensor index {tensor_index} is outside the inspected range"),
             )
@@ -108,13 +108,13 @@ impl WeightSource for GgufWeights {
         use std::os::unix::fs::FileExt;
         let m = *self.meta_of(tensor_index)?;
         if offset + dst.len() as u64 > m.byte_size {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::Internal,
                 format!("tensor {tensor_index} read past its {} bytes", m.byte_size),
             ));
         }
         let file = self.files.get(m.shard_index).ok_or_else(|| {
-            ChineError::new(
+            BawleyError::new(
                 ErrorCode::Internal,
                 format!(
                     "tensor {tensor_index} references missing shard {}",
@@ -127,10 +127,10 @@ impl WeightSource for GgufWeights {
             let n = file
                 .read_at(&mut dst[done..], m.offset + offset + done as u64)
                 .map_err(|e| {
-                    ChineError::new(ErrorCode::StorageLost, format!("artifact read failed: {e}"))
+                    BawleyError::new(ErrorCode::StorageLost, format!("artifact read failed: {e}"))
                 })?;
             if n == 0 {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::StorageLost,
                     "artifact ended early while reading a tensor",
                 ));
@@ -237,13 +237,13 @@ mod multi_shard_tests {
         write_min_gguf_shard(&s2, 1, 2, 2, "blk.1.attn_norm.weight", &v2);
 
         // Pointing at shard 2 directly is refused clearly.
-        let err = chine_manifest::gguf::inspect(&s2, &chine_manifest::gguf::Limits::default())
+        let err = bawley_manifest::gguf::inspect(&s2, &bawley_manifest::gguf::Limits::default())
             .unwrap_err();
         assert_eq!(err.code(), ErrorCode::InvalidArtifact);
 
         // Inspecting shard 1 merges both shards cleanly.
         let insp =
-            chine_manifest::gguf::inspect(&s1, &chine_manifest::gguf::Limits::default()).unwrap();
+            bawley_manifest::gguf::inspect(&s1, &bawley_manifest::gguf::Limits::default()).unwrap();
         assert_eq!(insp.shard_paths.len(), 2);
         assert_eq!(insp.tensors.len(), 2);
         assert_eq!(insp.tensors[0].shard_index, 0);

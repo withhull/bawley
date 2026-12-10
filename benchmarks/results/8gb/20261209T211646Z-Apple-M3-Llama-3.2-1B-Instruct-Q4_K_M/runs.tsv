@@ -1,9 +1,9 @@
 round	slot	engine	status	reclaimable_mib_before	swap_delta_mib	record
-1	A	chinecore-metal	discarded-swap	1579	165	r1-A-chinecore-metal.json
-1	A	chinecore-metal	ok	2166	-16	r1-A-chinecore-metal-attempt2.json
+1	A	bawleycore-metal	discarded-swap	1579	165	r1-A-bawleycore-metal.json
+1	A	bawleycore-metal	ok	2166	-16	r1-A-bawleycore-metal-attempt2.json
 1	B	llama-metal	ok	2380	0	r1-B-llama-metal.json
 2	A	llama-metal	ok	2067	-8	r2-A-llama-metal.json
-2	B	chinecore-metal	ok	2125	-32	r2-B-chinecore-metal.json
-3	A	chinecore-metal	discarded-swap	1992	190	r3-A-chinecore-metal.json
-3	A	chinecore-metal	ok	2721	-48	r3-A-chinecore-metal-attempt2.json
+2	B	bawleycore-metal	ok	2125	-32	r2-B-bawleycore-metal.json
+3	A	bawleycore-metal	discarded-swap	1992	190	r3-A-bawleycore-metal.json
+3	A	bawleycore-metal	ok	2721	-48	r3-A-bawleycore-metal-attempt2.json
 3	B	llama-metal	ok	2774	-192	r3-B-llama-metal.json

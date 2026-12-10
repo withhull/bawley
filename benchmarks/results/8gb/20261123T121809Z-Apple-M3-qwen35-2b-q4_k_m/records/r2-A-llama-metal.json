@@ -13,7 +13,7 @@
     "kernels": [
       "llama.cpp:ngl=99:metal"
     ],
-    "build_id": "chine 0.2.0 (release)"
+    "build_id": "bawley 0.2.0 (release)"
   },
   "workload": {
     "suite": "standard-v1",

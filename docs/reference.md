@@ -1,6 +1,6 @@
-# Chine Technical Reference
+# Bawley Technical Reference
 
-Complete CLI, HTTP API, architecture, quantization, and runtime reference for Chine.
+Complete CLI, HTTP API, architecture, quantization, and runtime reference for Bawley.
 
 - Product contract: [ADR-001](adr/ADR-001-product-contract.md)
 - Memory tiers & resident-first execution: [ADR-006](adr/ADR-006-positioning-and-memory-tiers.md)
@@ -12,46 +12,46 @@ Complete CLI, HTTP API, architecture, quantization, and runtime reference for Ch
 
 ## CLI Reference
 
-All commands accept `--json` for machine-readable stdout (diagnostics go to stderr) and `--data-dir <path>` / `CHINE_DATA_DIR` (defaults to `~/Library/Application Support/Chine`).
+All commands accept `--json` for machine-readable stdout (diagnostics go to stderr) and `--data-dir <path>` / `BAWLEY_DATA_DIR` (defaults to `~/Library/Application Support/Bawley`).
 
 | Command | Alias | Purpose |
 | --- | --- | --- |
-| `chine doctor` | — | Report chip, unified memory, OS, Metal status, and optional storage probe (`--probe-storage`). |
-| `chine pull [ref]` | — | Resumable, SHA-256-verified GGUF download from built-in catalog (`--list`), Hugging Face (`org/repo[:file]`), or HTTPS URL. |
-| `chine import <path>` | — | Validate and atomically import a local `.gguf` or `.safetensors` file into the managed store. |
-| `chine list` | `ls` | List installed models, aliases, architectures, quantizations, sizes, and advertised contexts. |
-| `chine info <model>` | `show` | Show manifest metadata, geometry, aliases, tensor breakdown, and recognized chat template / tool support. |
-| `chine alias <src> <dst>` | `cp` | Bind a new alias to an existing installed artifact (zero disk copy). |
-| `chine rm <model>` | — | Remove an installed artifact and its aliases from the local store. |
-| `chine inspect <path>` | — | Inspect raw GGUF/Safetensors headers and tensor layouts without loading weights. |
-| `chine pack <model>` | — | Pack an imported artifact into Chine's bounded, layout-preserving format. |
-| `chine plan <model>` | — | Compute a versioned `ExecutionPlan` (`R + U + H ≤ B`) or typed infeasibility explanation. |
-| `chine run <model>` | — | Execute raw completion (`--prompt` or stdin, `--kv-precision`, `--speculative`, `--speculative-lookup`). |
-| `chine chat <model>` | — | Interactive multi-turn chat REPL (`--message` for one-shot, `--system`, `--temperature`, `--top-p`). |
-| `chine embed <model>` | — | Compute L2-normalized (or `--raw`) embedding vectors from real model weights (`--input` or stdin). |
-| `chine serve` | — | Run the local HTTP server (`--port`, `--no-auth`, `--decode-slots`, `--keep-alive`, `--max-loaded-models`, `--memory-budget`). |
-| `chine ps` | — | List resident models, memory charge, idle time, and expiry on a running local server. |
-| `chine unload [model]` | `stop` | Unload one model or all idle models from a running local server via `POST /control/unload`. |
-| `chine verify <model>` | — | Verify resident vs. streamed execution, or `--reference` teacher-forced logits against pinned `llama.cpp`. |
-| `chine bench <model>` | — | Run the `standard-v1` benchmark and write a labeled JSON record under `bench/`. |
-| `chine stats <model>` | — | Report memory accounting (owned vs. mapped vs. resident) and per-phase execution timings. |
-| `chine cache list\|prune` | — | Inspect or prune managed store artifacts and temporary staging files. |
+| `bawley doctor` | — | Report chip, unified memory, OS, Metal status, and optional storage probe (`--probe-storage`). |
+| `bawley pull [ref]` | — | Resumable, SHA-256-verified GGUF download from built-in catalog (`--list`), Hugging Face (`org/repo[:file]`), or HTTPS URL. |
+| `bawley import <path>` | — | Validate and atomically import a local `.gguf` or `.safetensors` file into the managed store. |
+| `bawley list` | `ls` | List installed models, aliases, architectures, quantizations, sizes, and advertised contexts. |
+| `bawley info <model>` | `show` | Show manifest metadata, geometry, aliases, tensor breakdown, and recognized chat template / tool support. |
+| `bawley alias <src> <dst>` | `cp` | Bind a new alias to an existing installed artifact (zero disk copy). |
+| `bawley rm <model>` | — | Remove an installed artifact and its aliases from the local store. |
+| `bawley inspect <path>` | — | Inspect raw GGUF/Safetensors headers and tensor layouts without loading weights. |
+| `bawley pack <model>` | — | Pack an imported artifact into Bawley's bounded, layout-preserving format. |
+| `bawley plan <model>` | — | Compute a versioned `ExecutionPlan` (`R + U + H ≤ B`) or typed infeasibility explanation. |
+| `bawley run <model>` | — | Execute raw completion (`--prompt` or stdin, `--kv-precision`, `--speculative`, `--speculative-lookup`). |
+| `bawley chat <model>` | — | Interactive multi-turn chat REPL (`--message` for one-shot, `--system`, `--temperature`, `--top-p`). |
+| `bawley embed <model>` | — | Compute L2-normalized (or `--raw`) embedding vectors from real model weights (`--input` or stdin). |
+| `bawley serve` | — | Run the local HTTP server (`--port`, `--no-auth`, `--decode-slots`, `--keep-alive`, `--max-loaded-models`, `--memory-budget`). |
+| `bawley ps` | — | List resident models, memory charge, idle time, and expiry on a running local server. |
+| `bawley unload [model]` | `stop` | Unload one model or all idle models from a running local server via `POST /control/unload`. |
+| `bawley verify <model>` | — | Verify resident vs. streamed execution, or `--reference` teacher-forced logits against pinned `llama.cpp`. |
+| `bawley bench <model>` | — | Run the `standard-v1` benchmark and write a labeled JSON record under `bench/`. |
+| `bawley stats <model>` | — | Report memory accounting (owned vs. mapped vs. resident) and per-phase execution timings. |
+| `bawley cache list\|prune` | — | Inspect or prune managed store artifacts and temporary staging files. |
 
 ---
 
 ## HTTP API Reference
 
-By default, `chine serve` binds loopback (`127.0.0.1:8378`), creates `<data-dir>/control/api-token` (`0600`), and requires `Authorization: Bearer <token>` or `x-api-key: <token>`. Passing `--no-auth` disables token checks on loopback only while keeping `Host` and `Origin` validation active.
+By default, `bawley serve` binds loopback (`127.0.0.1:8378`), creates `<data-dir>/control/api-token` (`0600`), and requires `Authorization: Bearer <token>` or `x-api-key: <token>`. Passing `--no-auth` disables token checks on loopback only while keeping `Host` and `Origin` validation active.
 
 | Compatibility | Method & Route | Notes |
 | --- | --- | --- |
-| OpenAI | `GET /v1/models` | Lists installed artifacts with Chine metadata. |
+| OpenAI | `GET /v1/models` | Lists installed artifacts with Bawley metadata. |
 | OpenAI | `POST /v1/chat/completions` | JSON + SSE streaming, `tools` / `tool_choice`, `response_format` (`json_object` and logit-masked `json_schema`), `keep_alive` / `ttl`. |
 | OpenAI | `POST /v1/completions` | Raw text completions (JSON + SSE). |
 | OpenAI | `POST /v1/embeddings` | Single string or batch array, `encoding_format` (`float` or IEEE-754 `base64`), strict `dimensions` check (refuses silent truncation). |
 | Anthropic | `POST /v1/messages` | JSON + SSE (`message_start`, `content_block_delta`, `tool_use`, `tool_result`, `message_stop`), `x-api-key` auth. |
-| Ollama | `GET /` | Plain-text liveness probe (`"Chine is running"`). |
-| Ollama | `GET /api/version` | Returns Chine version JSON. |
+| Ollama | `GET /` | Plain-text liveness probe (`"Bawley is running"`). |
+| Ollama | `GET /api/version` | Returns Bawley version JSON. |
 | Ollama | `GET /api/tags` | Installed model list in Ollama tag format. |
 | Ollama | `GET /api/ps` | Currently resident workers and memory usage. |
 | Ollama | `POST /api/show` | Artifact metadata and adapter state. |
@@ -142,7 +142,7 @@ Supervisor (crates/supervisor): admission, queue, governor, cancellation, HTTP/S
 Planner (crates/planner): device profile, KV/state math, versioned ExecutionPlan
         │
 InferenceBackend (crates/backend, ADR-005)
-   ├── chinecore         unified Metal engine (ADR-011) + CPU scalar/NEON oracle
+   ├── bawleycore         unified Metal engine (ADR-011) + CPU scalar/NEON oracle
    ├── llama             runtime-loaded pinned llama.cpp reference (never vendored)
    └── reference-test    synthetic pipeline test engine (explicitly disclosed)
 ```
@@ -153,16 +153,16 @@ InferenceBackend (crates/backend, ADR-005)
 | `crates/backend` | Versioned `InferenceBackend` interface, sampling, output stop-buffering, JSON-Schema logit mask |
 | `crates/planner` | Device profiler, admission math, KV/state sizing, cost model |
 | `crates/store` | Managed store layout, resumable atomic import, aliases, lossless packer, GC |
-| `crates/core` | ChineCore executor: unified Metal engine, CPU oracle, block loader, native BPE/SPM tokenizers |
+| `crates/core` | BawleyCore executor: unified Metal engine, CPU oracle, block loader, native BPE/SPM tokenizers |
 | `crates/metal` | Typed Rust handles and allocation ledger over the Metal C ABI |
 | `crates/llamaref` | Runtime-loaded pinned `llama.cpp` reference wrapper |
 | `crates/supervisor` | Worker isolation & protocol (v11), governor, resident pool, HTTP API, `bench`, `verify` |
-| `crates/cli` | The `chine` binary |
-| `native/metal` | Metal C ABI (`ch_metal.h`) and MSL compute kernels ([ADR-007](adr/ADR-007-chinecore-metal-abi.md)) |
+| `crates/cli` | The `bawley` binary |
+| `native/metal` | Metal C ABI (`ch_metal.h`) and MSL compute kernels ([ADR-007](adr/ADR-007-bawleycore-metal-abi.md)) |
 | `native/llamaref` | Narrow C shim for runtime-loaded pinned `llama.cpp` |
 | `adapters/` | Declarative per-family adapter specs |
 | `benchmarks/` | `standard-v1` workload spec and recorded results |
-| `packaging/` | Homebrew formula ([chine.rb](../packaging/chine.rb)) |
+| `packaging/` | Homebrew formula ([bawley.rb](../packaging/bawley.rb)) |
 
 ---
 
@@ -175,5 +175,5 @@ InferenceBackend (crates/backend, ADR-005)
 | `scripts/demo.sh` | End-to-end smoke run on a generated fixture |
 | `scripts/verify-harnesses.sh <model.gguf> [budget]` | Live Metal verification of all CLI commands and OpenAI/Anthropic/Ollama HTTP routes |
 | `scripts/fetch-llama.sh` | Builds pinned `llama.cpp` `b13122` + reference shim into `.deps/` (gitignored) |
-| `scripts/bench-baseline.sh <model.gguf>` | Paired ABBA benchmark comparing ChineCore Metal vs. pinned `llama.cpp` Metal |
+| `scripts/bench-baseline.sh <model.gguf>` | Paired ABBA benchmark comparing BawleyCore Metal vs. pinned `llama.cpp` Metal |
 | `scripts/package-macos.sh` | Builds standalone Apple Silicon macOS release tarball + SHA-256 (`otool -L` system-only check) |

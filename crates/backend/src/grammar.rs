@@ -19,7 +19,7 @@
 
 use serde_json::Value;
 
-use chine_manifest::error::{ChineError, ErrorCode, Result};
+use bawley_manifest::error::{BawleyError, ErrorCode, Result};
 
 use crate::sampling::{self, Rng, SamplingConfig};
 use crate::ResponseFormat;
@@ -97,7 +97,7 @@ impl CompiledSchema {
 
 fn compile_node(val: &Value, nodes: &mut Vec<SchemaNode>, depth: usize) -> Result<usize> {
     if depth > MAX_DEPTH {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::InvalidRequest,
             format!("JSON schema nesting exceeds maximum depth of {MAX_DEPTH}"),
         ));
@@ -109,12 +109,12 @@ fn compile_node(val: &Value, nodes: &mut Vec<SchemaNode>, depth: usize) -> Resul
                 nodes.push(SchemaNode::Any);
                 return Ok(idx);
             }
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "boolean `false` root/sub-schema is unsatisfiable",
             ));
         }
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::InvalidRequest,
             "JSON schema must be an object",
         ));
@@ -136,7 +136,7 @@ fn compile_node(val: &Value, nodes: &mut Vec<SchemaNode>, depth: usize) -> Resul
         "format",
     ] {
         if obj.contains_key(unsupported) {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 format!("JSON schema keyword {unsupported:?} is not supported yet"),
             )
@@ -154,13 +154,13 @@ fn compile_node(val: &Value, nodes: &mut Vec<SchemaNode>, depth: usize) -> Resul
     // `enum`
     if let Some(en) = obj.get("enum") {
         let Some(arr) = en.as_array() else {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "JSON schema `enum` must be a non-empty array",
             ));
         };
         if arr.is_empty() {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "JSON schema `enum` must not be empty",
             ));
@@ -171,13 +171,13 @@ fn compile_node(val: &Value, nodes: &mut Vec<SchemaNode>, depth: usize) -> Resul
     // `anyOf`
     if let Some(any_of) = obj.get("anyOf") {
         let Some(arr) = any_of.as_array() else {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "JSON schema `anyOf` must be a non-empty array",
             ));
         };
         if arr.is_empty() {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "JSON schema `anyOf` must not be empty",
             ));
@@ -208,7 +208,7 @@ fn compile_node(val: &Value, nodes: &mut Vec<SchemaNode>, depth: usize) -> Resul
         Some(Value::String(t)) => compile_typed(t, obj, nodes, depth),
         Some(Value::Array(types)) => {
             if types.is_empty() {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidRequest,
                     "JSON schema `type` array must not be empty",
                 ));
@@ -216,7 +216,7 @@ fn compile_node(val: &Value, nodes: &mut Vec<SchemaNode>, depth: usize) -> Resul
             let mut branches = Vec::with_capacity(types.len());
             for t in types {
                 let Some(ts) = t.as_str() else {
-                    return Err(ChineError::new(
+                    return Err(BawleyError::new(
                         ErrorCode::InvalidRequest,
                         "JSON schema `type` array entries must be strings",
                     ));
@@ -227,7 +227,7 @@ fn compile_node(val: &Value, nodes: &mut Vec<SchemaNode>, depth: usize) -> Resul
             nodes.push(SchemaNode::Union(branches));
             Ok(idx)
         }
-        Some(_) => Err(ChineError::new(
+        Some(_) => Err(BawleyError::new(
             ErrorCode::InvalidRequest,
             "JSON schema `type` must be a string or array of strings",
         )),
@@ -240,7 +240,7 @@ fn compile_const_or_enum(values: &[Value], nodes: &mut Vec<SchemaNode>) -> Resul
         for v in values {
             let s = v.as_str().unwrap();
             if s.len() > MAX_ENUM_STRING_BYTES {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidRequest,
                     format!("enum string exceeds {MAX_ENUM_STRING_BYTES} bytes"),
                 ));
@@ -292,7 +292,7 @@ fn compile_const_or_enum(values: &[Value], nodes: &mut Vec<SchemaNode>) -> Resul
             Value::Bool(false) => has_false = true,
             Value::Null => has_null = true,
             _ => {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidRequest,
                     "JSON schema `enum` / `const` supports string, integer, boolean, and null values",
                 ));
@@ -368,7 +368,7 @@ fn compile_typed(
             nodes.push(SchemaNode::Null);
             Ok(idx)
         }
-        other => Err(ChineError::new(
+        other => Err(BawleyError::new(
             ErrorCode::InvalidRequest,
             format!("unsupported JSON schema type {other:?}"),
         )),
@@ -383,13 +383,13 @@ fn compile_object(
     let mut properties = Vec::new();
     if let Some(props) = obj.get("properties") {
         let Some(map) = props.as_object() else {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "JSON schema `properties` must be an object",
             ));
         };
         if map.len() > MAX_OBJECT_PROPERTIES {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 format!(
                     "JSON schema object has {} properties (limit {MAX_OBJECT_PROPERTIES})",
@@ -399,7 +399,7 @@ fn compile_object(
         }
         for (k, v) in map {
             if k.len() > MAX_KEY_BYTES {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidRequest,
                     format!("JSON schema property name exceeds {MAX_KEY_BYTES} bytes"),
                 ));
@@ -412,14 +412,14 @@ fn compile_object(
     let mut required_mask: u128 = 0;
     if let Some(req) = obj.get("required") {
         let Some(arr) = req.as_array() else {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "JSON schema `required` must be an array of property names",
             ));
         };
         for item in arr {
             let Some(name) = item.as_str() else {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidRequest,
                     "JSON schema `required` entries must be strings",
                 ));
@@ -430,7 +430,7 @@ fn compile_object(
                 // Required property not listed in `properties`: add it as Any
                 // so the constraint enforces its presence cleanly.
                 if properties.len() >= MAX_OBJECT_PROPERTIES {
-                    return Err(ChineError::new(
+                    return Err(BawleyError::new(
                         ErrorCode::InvalidRequest,
                         format!("JSON schema object exceeds {MAX_OBJECT_PROPERTIES} properties"),
                     ));
@@ -483,7 +483,7 @@ fn compile_array(
     let min_items = match obj.get("minItems") {
         None => None,
         Some(v) => Some(v.as_u64().ok_or_else(|| {
-            ChineError::new(
+            BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "JSON schema `minItems` must be a non-negative integer",
             )
@@ -492,7 +492,7 @@ fn compile_array(
     let max_items = match obj.get("maxItems") {
         None => None,
         Some(v) => Some(v.as_u64().ok_or_else(|| {
-            ChineError::new(
+            BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "JSON schema `maxItems` must be a non-negative integer",
             )
@@ -500,7 +500,7 @@ fn compile_array(
     };
     if let (Some(lo), Some(hi)) = (min_items, max_items) {
         if lo > hi {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "JSON schema `minItems` exceeds `maxItems`",
             ));
@@ -1561,7 +1561,7 @@ impl JsonConstraint {
             ResponseFormat::JsonObject => Ok(()),
             ResponseFormat::JsonSchema { name, schema, .. } => {
                 if name.trim().is_empty() {
-                    return Err(ChineError::new(
+                    return Err(BawleyError::new(
                         ErrorCode::InvalidRequest,
                         "response_format json_schema.name must be non-empty",
                     ));
@@ -1584,7 +1584,7 @@ impl JsonConstraint {
             }
             ResponseFormat::JsonSchema { name, schema, .. } => {
                 if name.trim().is_empty() {
-                    return Err(ChineError::new(
+                    return Err(BawleyError::new(
                         ErrorCode::InvalidRequest,
                         "response_format json_schema.name must be non-empty",
                     ));

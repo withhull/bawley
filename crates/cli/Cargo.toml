@@ -1,24 +1,24 @@
 [package]
-name = "chine-cli"
+name = "bawley-cli"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Chine command line interface"
+description = "Bawley command line interface"
 
 [[bin]]
-name = "chine"
+name = "bawley"
 path = "src/main.rs"
 
 [dependencies]
-chine-manifest.workspace = true
-chine-backend.workspace = true
-chine-core.workspace = true
-chine-planner.workspace = true
-chine-store.workspace = true
-chine-supervisor.workspace = true
+bawley-manifest.workspace = true
+bawley-backend.workspace = true
+bawley-core.workspace = true
+bawley-planner.workspace = true
+bawley-store.workspace = true
+bawley-supervisor.workspace = true
 clap = { workspace = true, features = ["derive", "env"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -28,7 +28,7 @@ libc.workspace = true
 [dev-dependencies]
 tempfile = "3"
 serde.workspace = true
-chine-llamaref.workspace = true
+bawley-llamaref.workspace = true
 
 [lints]
 workspace = true

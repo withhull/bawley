@@ -1,4 +1,4 @@
-//! Resumable, hash-verified artifact pull (`chine pull`, ADR-014 item 8).
+//! Resumable, hash-verified artifact pull (`bawley pull`, ADR-014 item 8).
 //!
 //! Fetches GGUF weights from Hugging Face (`hf://org/repo[:file]`,
 //! `org/repo[:file]`, `org/repo/file.gguf`) or explicit `http(s)://`/`file://`
@@ -12,15 +12,15 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use chine_manifest::adapter::AdapterRegistry;
-use chine_manifest::error::{ChineError, ErrorCode, Result};
-use chine_manifest::units::Bytes;
-use chine_store::import::{import_local, ImportOptions};
-use chine_store::layout::StoreLayout;
+use bawley_manifest::adapter::AdapterRegistry;
+use bawley_manifest::error::{BawleyError, ErrorCode, Result};
+use bawley_manifest::units::Bytes;
+use bawley_store::import::{import_local, ImportOptions};
+use bawley_store::layout::StoreLayout;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-/// Options for `chine pull`.
+/// Options for `bawley pull`.
 #[derive(Debug, Clone)]
 pub struct PullArgs<'a> {
     pub reference: &'a str,
@@ -42,7 +42,7 @@ pub struct CatalogEntry {
     pub notes: &'static str,
 }
 
-/// Built-in verified short-name catalog for `chine pull <tag>`. Every pull
+/// Built-in verified short-name catalog for `bawley pull <tag>`. Every pull
 /// still resolves live Hugging Face LFS SHA-256 metadata and verifies the full
 /// file digest before atomic import.
 pub const CATALOG: &[CatalogEntry] = &[
@@ -111,7 +111,7 @@ pub enum PullSource {
 pub fn parse_pull_ref(raw: &str) -> Result<PullSource> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::InvalidRequest,
             "pull reference cannot be empty",
         ));
@@ -125,7 +125,7 @@ pub fn parse_pull_ref(raw: &str) -> Result<PullSource> {
     if let Some(rest) = trimmed.strip_prefix("file://") {
         let p = PathBuf::from(rest);
         if !p.is_file() {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidArtifact,
                 format!("local file does not exist: {}", p.display()),
             ));
@@ -151,7 +151,7 @@ pub fn parse_pull_ref(raw: &str) -> Result<PullSource> {
         validate_hf_repo(repo)?;
         let file = file.trim();
         if file.is_empty() {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 format!("empty file selector after ':' in {raw:?}"),
             ));
@@ -164,7 +164,7 @@ pub fn parse_pull_ref(raw: &str) -> Result<PullSource> {
     // `org/repo` or `org/repo/path/to/file.gguf` form.
     let parts: Vec<&str> = spec.split('/').filter(|s| !s.is_empty()).collect();
     if parts.len() < 2 {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::InvalidRequest,
             format!(
                 "invalid pull reference {raw:?}; use hf://org/repo[:file.gguf], org/repo:file.gguf, or an https:// URL"
@@ -184,7 +184,7 @@ pub fn parse_pull_ref(raw: &str) -> Result<PullSource> {
 fn validate_hf_repo(repo: &str) -> Result<()> {
     let mut parts = repo.split('/');
     let (Some(org), Some(name), None) = (parts.next(), parts.next(), parts.next()) else {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::InvalidRequest,
             format!("expected Hugging Face repo 'org/name', got {repo:?}"),
         ));
@@ -196,7 +196,7 @@ fn validate_hf_repo(repo: &str) -> Result<()> {
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     };
     if !ok_seg(org) || !ok_seg(name) {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::InvalidRequest,
             format!("invalid Hugging Face repo characters in {repo:?}"),
         ));
@@ -233,7 +233,7 @@ fn select_hf_gguf<'a>(
         })
         .collect();
     if ggufs.is_empty() {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::InvalidArtifact,
             format!("repository {repo:?} contains no .gguf files at this revision"),
         ));
@@ -257,12 +257,12 @@ fn select_hf_gguf<'a>(
             return Ok(sub[0]);
         }
         let listing = format_gguf_listing(&ggufs);
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::InvalidArtifact,
             format!("no unique .gguf matched {hint:?} in {repo}; available:\n{listing}"),
         )
         .with_action(
-            "Pass the exact filename via `chine pull org/repo:FILENAME.gguf` or `--file`.",
+            "Pass the exact filename via `bawley pull org/repo:FILENAME.gguf` or `--file`.",
         ));
     }
     if let Some(quant) = quant_hint {
@@ -276,7 +276,7 @@ fn select_hf_gguf<'a>(
             return Ok(matched[0]);
         }
         let listing = format_gguf_listing(&ggufs);
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::InvalidRequest,
             format!(
                 "quant selector {quant:?} matched {} files in {repo}; available:\n{listing}",
@@ -289,7 +289,7 @@ fn select_hf_gguf<'a>(
         return Ok(ggufs[0]);
     }
     let listing = format_gguf_listing(&ggufs);
-    Err(ChineError::new(
+    Err(BawleyError::new(
         ErrorCode::InvalidRequest,
         format!(
             "repository {repo} has {} .gguf files; specify which one to pull:\n{listing}",
@@ -297,7 +297,7 @@ fn select_hf_gguf<'a>(
         ),
     )
     .with_action(
-        "Run `chine pull org/repo:FILENAME.gguf` or pass `--quant Q4_K_M` / `--file ...`.",
+        "Run `bawley pull org/repo:FILENAME.gguf` or pass `--quant Q4_K_M` / `--file ...`.",
     ))
 }
 
@@ -319,7 +319,7 @@ fn format_gguf_listing(ggufs: &[&HfTreeEntry]) -> String {
 }
 
 fn hf_endpoint() -> String {
-    std::env::var("CHINE_HF_ENDPOINT")
+    std::env::var("BAWLEY_HF_ENDPOINT")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "https://huggingface.co".to_string())
@@ -334,14 +334,14 @@ fn curl_fetch_json(url: &str, token: Option<&str>) -> Result<Vec<u8>> {
         cmd.args(["-H", &format!("Authorization: Bearer {tok}")]);
     }
     let out = cmd.output().map_err(|e| {
-        ChineError::new(
+        BawleyError::new(
             ErrorCode::Io,
             format!("failed to invoke /usr/bin/curl: {e}"),
         )
     })?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::Io,
             format!("failed to fetch metadata from {url}: {stderr}"),
         )
@@ -377,27 +377,27 @@ fn curl_download_resumable(url: &str, dest: &Path, token: Option<&str>, quiet: b
     if quiet {
         cmd.stdout(Stdio::null()).stderr(Stdio::piped());
         let out = cmd.output().map_err(|e| {
-            ChineError::new(
+            BawleyError::new(
                 ErrorCode::Io,
                 format!("failed to invoke /usr/bin/curl: {e}"),
             )
         })?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::Io,
                 format!("download failed for {url}: {stderr}"),
             ));
         }
     } else {
         let status = cmd.status().map_err(|e| {
-            ChineError::new(
+            BawleyError::new(
                 ErrorCode::Io,
                 format!("failed to invoke /usr/bin/curl: {e}"),
             )
         })?;
         if !status.success() {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::Io,
                 format!("download failed for {url} (curl exited with {status})"),
             ));
@@ -407,11 +407,11 @@ fn curl_download_resumable(url: &str, dest: &Path, token: Option<&str>, quiet: b
 }
 
 pub fn sha256_file_hex(path: &Path) -> Result<String> {
-    let mut file = File::open(path).map_err(ChineError::from)?;
+    let mut file = File::open(path).map_err(BawleyError::from)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1024 * 1024];
     loop {
-        let n = file.read(&mut buf).map_err(ChineError::from)?;
+        let n = file.read(&mut buf).map_err(BawleyError::from)?;
         if n == 0 {
             break;
         }
@@ -429,7 +429,7 @@ pub fn sha256_file_hex(path: &Path) -> Result<String> {
 fn validate_sha256_hex(s: &str) -> Result<String> {
     let lower = s.trim().to_ascii_lowercase();
     if lower.len() != 64 || !lower.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::InvalidRequest,
             format!("expected a 64-character hex SHA-256 digest, got {s:?}"),
         ));
@@ -485,11 +485,11 @@ pub fn run_pull(layout: &StoreLayout, args: &PullArgs<'_>) -> Result<serde_json:
                 let endpoint = hf_endpoint();
                 let tree_url = format!("{endpoint}/api/models/{repo}/tree/{}", args.revision);
                 if !args.quiet && !args.json {
-                    eprintln!("chine pull: inspecting {repo}@{} ...", args.revision);
+                    eprintln!("bawley pull: inspecting {repo}@{} ...", args.revision);
                 }
                 let raw = curl_fetch_json(&tree_url, token)?;
                 let entries: Vec<HfTreeEntry> = serde_json::from_slice(&raw).map_err(|e| {
-                    ChineError::new(
+                    BawleyError::new(
                         ErrorCode::Io,
                         format!("invalid Hugging Face tree metadata for {repo}: {e}"),
                     )
@@ -514,7 +514,7 @@ pub fn run_pull(layout: &StoreLayout, args: &PullArgs<'_>) -> Result<serde_json:
     } else {
         let url = download_url.expect("non-local source has url");
         let downloads_dir = layout.root().join("downloads");
-        fs::create_dir_all(&downloads_dir).map_err(ChineError::from)?;
+        fs::create_dir_all(&downloads_dir).map_err(BawleyError::from)?;
         let safe = sanitize_download_name(&format!("{source_uri}__{filename}"));
         let part_path = downloads_dir.join(format!("{safe}.part"));
         let final_path = downloads_dir.join(&safe);
@@ -524,14 +524,14 @@ pub fn run_pull(layout: &StoreLayout, args: &PullArgs<'_>) -> Result<serde_json:
                 let sz = expected_size
                     .map(|b| format!(" ({})", Bytes(b)))
                     .unwrap_or_default();
-                eprintln!("chine pull: downloading {filename}{sz} ...");
+                eprintln!("bawley pull: downloading {filename}{sz} ...");
             }
             curl_download_resumable(&url, &part_path, token, args.quiet || args.json)?;
             if let Some(exp_size) = expected_size {
-                let got_size = fs::metadata(&part_path).map_err(ChineError::from)?.len();
+                let got_size = fs::metadata(&part_path).map_err(BawleyError::from)?.len();
                 if got_size != exp_size {
                     let _ = fs::remove_file(&part_path);
-                    return Err(ChineError::new(
+                    return Err(BawleyError::new(
                         ErrorCode::IntegrityFailure,
                         format!(
                             "downloaded file size {got_size} does not match expected {exp_size} bytes; removed partial file"
@@ -541,22 +541,22 @@ pub fn run_pull(layout: &StoreLayout, args: &PullArgs<'_>) -> Result<serde_json:
             }
             if let Some(expected) = &expected_sha256 {
                 if !args.quiet && !args.json {
-                    eprintln!("chine pull: verifying SHA-256 ...");
+                    eprintln!("bawley pull: verifying SHA-256 ...");
                 }
                 let actual = sha256_file_hex(&part_path)?;
                 if &actual != expected {
                     let _ = fs::remove_file(&part_path);
-                    return Err(ChineError::new(
+                    return Err(BawleyError::new(
                         ErrorCode::IntegrityFailure,
                         format!(
                             "SHA-256 mismatch for {filename}: expected {expected}, got {actual}; corrupt download deleted"
                         ),
                     )
-                    .with_action("Re-run `chine pull` or verify the source artifact's digest."));
+                    .with_action("Re-run `bawley pull` or verify the source artifact's digest."));
                 }
             }
             fs::rename(&part_path, &final_path).map_err(|e| {
-                ChineError::from(io::Error::new(
+                BawleyError::from(io::Error::new(
                     e.kind(),
                     format!("failed to finalize download {}: {e}", final_path.display()),
                 ))
@@ -568,7 +568,7 @@ pub fn run_pull(layout: &StoreLayout, args: &PullArgs<'_>) -> Result<serde_json:
     if let Some(expected) = &expected_sha256 {
         let actual = sha256_file_hex(&stage_path)?;
         if &actual != expected {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::IntegrityFailure,
                 format!("SHA-256 mismatch for {filename}: expected {expected}, got {actual}"),
             ));

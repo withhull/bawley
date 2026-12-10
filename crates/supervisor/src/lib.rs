@@ -1,4 +1,4 @@
-//! Chine supervisor: admission, API, worker lifecycle.
+//! Bawley supervisor: admission, API, worker lifecycle.
 //!
 //! The supervisor owns configuration, admission, request queues, local
 //! authentication, cancellation, worker lifecycle, and non-content telemetry.
@@ -6,20 +6,20 @@
 //! here; that is the worker's job.
 
 /// Test-only prerequisite for isolated-worker coverage. With
-/// `CHINE_REQUIRE_ISOLATED_WORKER` set (the repository gate and CI), a
+/// `BAWLEY_REQUIRE_ISOLATED_WORKER` set (the repository gate and CI), a
 /// missing worker binary fails the test instead of silently skipping it.
 /// Real-weight prerequisites (the pinned llama.cpp library and artifacts)
 /// are labeled separately and are never required in CI.
 #[cfg(test)]
 pub(crate) fn test_worker_bin() -> Option<std::path::PathBuf> {
-    match std::env::var("CHINE_TEST_WORKER_BIN") {
+    match std::env::var("BAWLEY_TEST_WORKER_BIN") {
         Ok(p) => Some(std::path::PathBuf::from(p)),
         Err(_) => {
             assert!(
-                std::env::var("CHINE_REQUIRE_ISOLATED_WORKER").is_err(),
-                "CHINE_REQUIRE_ISOLATED_WORKER is set but CHINE_TEST_WORKER_BIN is not: the mandatory isolated-worker tests cannot run"
+                std::env::var("BAWLEY_REQUIRE_ISOLATED_WORKER").is_err(),
+                "BAWLEY_REQUIRE_ISOLATED_WORKER is set but BAWLEY_TEST_WORKER_BIN is not: the mandatory isolated-worker tests cannot run"
             );
-            eprintln!("skipping: CHINE_TEST_WORKER_BIN not set");
+            eprintln!("skipping: BAWLEY_TEST_WORKER_BIN not set");
             None
         }
     }
@@ -43,13 +43,13 @@ pub mod verify;
 pub mod worker;
 pub mod worker_host;
 
-use chine_manifest::ids::now_unix_ms;
+use bawley_manifest::ids::now_unix_ms;
 
 /// Physical footprint of this host process (supervisor side).
 pub fn host_footprint_bytes() -> u64 {
     #[cfg(target_os = "macos")]
     {
-        chine_planner::device::physical_footprint_of(std::process::id() as i32).unwrap_or(0)
+        bawley_planner::device::physical_footprint_of(std::process::id() as i32).unwrap_or(0)
     }
     #[cfg(not(target_os = "macos"))]
     {

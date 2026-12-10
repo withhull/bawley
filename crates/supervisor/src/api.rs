@@ -17,9 +17,9 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use chine_backend::ResponseFormat;
-use chine_manifest::error::{ChineError, ErrorCode};
-use chine_manifest::ids::{now_unix_ms, secure_random_hex};
+use bawley_backend::ResponseFormat;
+use bawley_manifest::error::{BawleyError, ErrorCode};
+use bawley_manifest::ids::{now_unix_ms, secure_random_hex};
 
 use crate::bundle::{
     parse_tool_calls, ChatMessageSpec, ChatRole, RequestMode, RequestSpec, ToolCallSpec, ToolSpec,
@@ -290,7 +290,7 @@ struct AnthropicMessagesRequest {
     ttl: Option<serde_json::Value>,
 }
 
-fn parse_openai_content(content: Option<&OpenAiContent>) -> Result<String, ChineError> {
+fn parse_openai_content(content: Option<&OpenAiContent>) -> Result<String, BawleyError> {
     match content {
         None => Ok(String::new()),
         Some(OpenAiContent::Text(s)) => Ok(s.clone()),
@@ -298,7 +298,7 @@ fn parse_openai_content(content: Option<&OpenAiContent>) -> Result<String, Chine
             let mut out = String::new();
             for p in parts {
                 if p.kind != "text" {
-                    return Err(ChineError::new(
+                    return Err(BawleyError::new(
                         ErrorCode::InvalidRequest,
                         format!(
                             "content part type {:?} is not supported; only \"text\" parts are accepted",
@@ -317,14 +317,14 @@ fn parse_openai_content(content: Option<&OpenAiContent>) -> Result<String, Chine
 
 fn parse_openai_response_format(
     fmt: Option<&OpenAiResponseFormat>,
-) -> Result<Option<ResponseFormat>, ChineError> {
+) -> Result<Option<ResponseFormat>, BawleyError> {
     let Some(fmt) = fmt else {
         return Ok(None);
     };
     let parsed = match fmt.kind.as_str() {
         "text" => {
             if fmt.json_schema.is_some() {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidRequest,
                     "response_format type \"text\" does not accept json_schema",
                 ));
@@ -333,7 +333,7 @@ fn parse_openai_response_format(
         }
         "json_object" => {
             if fmt.json_schema.is_some() {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidRequest,
                     "response_format type \"json_object\" does not accept json_schema",
                 ));
@@ -342,7 +342,7 @@ fn parse_openai_response_format(
         }
         "json_schema" => {
             let Some(js) = fmt.json_schema.as_ref() else {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidRequest,
                     "response_format type \"json_schema\" requires a json_schema object",
                 ));
@@ -354,7 +354,7 @@ fn parse_openai_response_format(
             }
         }
         other => {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 format!(
                     "response_format type {other:?} is not supported; use \"text\", \"json_object\", or \"json_schema\""
@@ -369,18 +369,18 @@ fn parse_openai_response_format(
 fn resolve_openai_tools(
     tools: Option<&[OpenAiTool]>,
     tool_choice: Option<&serde_json::Value>,
-) -> Result<Vec<ToolSpec>, ChineError> {
+) -> Result<Vec<ToolSpec>, BawleyError> {
     let mut specs = Vec::new();
     if let Some(list) = tools {
         for t in list {
             if t.kind != "function" {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidRequest,
                     format!("tool type {:?} is not supported; use \"function\"", t.kind),
                 ));
             }
             if t.function.name.trim().is_empty() {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidRequest,
                     "tool function.name must be non-empty",
                 ));
@@ -404,7 +404,7 @@ fn resolve_openai_tools(
                 }
                 "auto" | "required" => {}
                 other => {
-                    return Err(ChineError::new(
+                    return Err(BawleyError::new(
                         ErrorCode::InvalidRequest,
                         format!(
                             "tool_choice {other:?} is not supported; use \"auto\", \"none\", \"required\", or {{\"type\":\"function\",\"function\":{{\"name\":...}}}}"
@@ -419,7 +419,7 @@ fn resolve_openai_tools(
                     .and_then(|f| f.get("name"))
                     .and_then(|v| v.as_str());
                 if kind != Some("function") || name.is_none() {
-                    return Err(ChineError::new(
+                    return Err(BawleyError::new(
                         ErrorCode::InvalidRequest,
                         "object tool_choice must be {\"type\":\"function\",\"function\":{\"name\":\"...\"}}",
                     ));
@@ -428,7 +428,7 @@ fn resolve_openai_tools(
                 let filtered: Vec<ToolSpec> =
                     specs.into_iter().filter(|t| t.name == wanted).collect();
                 if filtered.is_empty() {
-                    return Err(ChineError::new(
+                    return Err(BawleyError::new(
                         ErrorCode::InvalidRequest,
                         format!("tool_choice names unknown tool {wanted:?}"),
                     ));
@@ -436,7 +436,7 @@ fn resolve_openai_tools(
                 specs = filtered;
             }
             _ => {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidRequest,
                     "tool_choice must be a string or function selector object",
                 ));
@@ -450,16 +450,16 @@ fn resolve_openai_tools(
 fn request_keep_alive(
     keep_alive: Option<&serde_json::Value>,
     ttl: Option<&serde_json::Value>,
-) -> Result<Option<Option<std::time::Duration>>, ChineError> {
+) -> Result<Option<Option<std::time::Duration>>, BawleyError> {
     match (keep_alive, ttl) {
-        (Some(_), Some(_)) => Err(ChineError::new(
+        (Some(_), Some(_)) => Err(BawleyError::new(
             ErrorCode::InvalidRequest,
             "set keep_alive or ttl, not both",
         )),
         (Some(k), None) => crate::runtime::keep_alive_from_json(k).map(Some),
         (None, Some(t)) => match t.as_f64() {
             Some(secs) if secs >= 0.0 => crate::runtime::keep_alive_from_json(t).map(Some),
-            _ => Err(ChineError::new(
+            _ => Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "ttl must be a non-negative number of seconds",
             )),
@@ -480,9 +480,9 @@ struct ModelControlRequest {
     ttl: Option<serde_json::Value>,
 }
 
-fn validate_chat_request(req: &ChatCompletionRequest) -> Result<(), ChineError> {
+fn validate_chat_request(req: &ChatCompletionRequest) -> Result<(), BawleyError> {
     if req.messages.is_empty() {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::InvalidRequest,
             "messages must contain at least one message",
         ));
@@ -491,7 +491,7 @@ fn validate_chat_request(req: &ChatCompletionRequest) -> Result<(), ChineError> 
         match m.role.as_str() {
             "system" | "user" | "assistant" | "tool" => {}
             other => {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidRequest,
                     format!(
                         "role {other:?} is not supported; supported roles: system, user, assistant, tool"
@@ -503,7 +503,7 @@ fn validate_chat_request(req: &ChatCompletionRequest) -> Result<(), ChineError> 
         if let Some(calls) = &m.tool_calls {
             for tc in calls {
                 if tc.kind != "function" {
-                    return Err(ChineError::new(
+                    return Err(BawleyError::new(
                         ErrorCode::InvalidRequest,
                         format!(
                             "tool_call type {:?} is not supported; use \"function\"",
@@ -516,7 +516,7 @@ fn validate_chat_request(req: &ChatCompletionRequest) -> Result<(), ChineError> 
     }
     if let Some(t) = req.temperature {
         if !(0.0..=2.0).contains(&t) {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "temperature must be within 0.0..=2.0",
             ));
@@ -524,7 +524,7 @@ fn validate_chat_request(req: &ChatCompletionRequest) -> Result<(), ChineError> 
     }
     if let Some(p) = req.top_p {
         if !(0.0..=1.0).contains(&p) {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "top_p must be within 0.0..=1.0",
             ));
@@ -536,13 +536,13 @@ fn validate_chat_request(req: &ChatCompletionRequest) -> Result<(), ChineError> 
             OpenAiStop::Many(v) => v.iter().map(|s| s.as_str()).collect(),
         };
         if stops.len() > 4 {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "at most 4 stop sequences are supported",
             ));
         }
         if stops.iter().any(|s| s.is_empty()) {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "stop sequences must be non-empty",
             ));
@@ -550,14 +550,14 @@ fn validate_chat_request(req: &ChatCompletionRequest) -> Result<(), ChineError> 
     }
     if let (Some(a), Some(b)) = (req.max_tokens, req.max_completion_tokens) {
         if a != b {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "set max_tokens or max_completion_tokens, not conflicting values",
             ));
         }
     }
     if let Some(0) = req.max_tokens.or(req.max_completion_tokens) {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::InvalidRequest,
             "max_tokens must be positive",
         ));
@@ -576,26 +576,26 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
-fn read_request(stream: &mut BufReader<TcpStream>) -> Result<Option<HttpRequest>, ChineError> {
+fn read_request(stream: &mut BufReader<TcpStream>) -> Result<Option<HttpRequest>, BawleyError> {
     let mut request_line = String::new();
     match stream.read_line(&mut request_line) {
         Ok(0) => return Ok(None),
         Ok(_) => {}
-        Err(e) => return Err(ChineError::from(e)),
+        Err(e) => return Err(BawleyError::from(e)),
     }
     let request_line = request_line.trim_end();
     let mut parts = request_line.split(' ');
     let (method, path) = match (parts.next(), parts.next(), parts.next()) {
         (Some(m), Some(p), Some(v)) if v.starts_with("HTTP/1.") => (m.to_string(), p.to_string()),
         _ => {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "malformed request line",
             ))
         }
     };
     if path.len() > 2048 {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::InvalidRequest,
             "request path is too long",
         ));
@@ -604,10 +604,10 @@ fn read_request(stream: &mut BufReader<TcpStream>) -> Result<Option<HttpRequest>
     let mut header_bytes = request_line.len();
     loop {
         let mut line = String::new();
-        stream.read_line(&mut line).map_err(ChineError::from)?;
+        stream.read_line(&mut line).map_err(BawleyError::from)?;
         header_bytes += line.len();
         if header_bytes > MAX_HEADER_BYTES {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "request headers exceed the size cap",
             ));
@@ -623,7 +623,7 @@ fn read_request(stream: &mut BufReader<TcpStream>) -> Result<Option<HttpRequest>
     // Body: Content-Length only; chunked transfer is not part of the subset.
     let mut body = Vec::new();
     if let Some(te) = headers.get("transfer-encoding") {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::InvalidRequest,
             format!("transfer-encoding {te:?} is not supported; use content-length"),
         ));
@@ -631,15 +631,15 @@ fn read_request(stream: &mut BufReader<TcpStream>) -> Result<Option<HttpRequest>
     if let Some(len) = headers.get("content-length") {
         let len: usize = len
             .parse()
-            .map_err(|_| ChineError::new(ErrorCode::InvalidRequest, "invalid content-length"))?;
+            .map_err(|_| BawleyError::new(ErrorCode::InvalidRequest, "invalid content-length"))?;
         if len > MAX_BODY_BYTES {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 format!("request body exceeds {MAX_BODY_BYTES} bytes"),
             ));
         }
         body.resize(len, 0);
-        stream.read_exact(&mut body).map_err(ChineError::from)?;
+        stream.read_exact(&mut body).map_err(BawleyError::from)?;
     }
     Ok(Some(HttpRequest {
         method,
@@ -665,7 +665,7 @@ fn respond_json(
     stream.flush()
 }
 
-fn respond_error(stream: &mut TcpStream, err: &ChineError) {
+fn respond_error(stream: &mut TcpStream, err: &BawleyError) {
     let status = match err.code() {
         ErrorCode::InvalidRequest => 400,
         ErrorCode::QueueFull => 429,
@@ -684,11 +684,11 @@ fn respond_error(stream: &mut TcpStream, err: &ChineError) {
 
 /// Load or create the local API credential. The file lives in the store's
 /// control directory with user-only permissions and is never logged.
-pub fn load_or_create_token(control_dir: &std::path::Path) -> Result<String, ChineError> {
-    std::fs::create_dir_all(control_dir).map_err(ChineError::from)?;
+pub fn load_or_create_token(control_dir: &std::path::Path) -> Result<String, BawleyError> {
+    std::fs::create_dir_all(control_dir).map_err(BawleyError::from)?;
     let path = control_dir.join("api-token");
     if path.exists() {
-        let token = std::fs::read_to_string(&path).map_err(ChineError::from)?;
+        let token = std::fs::read_to_string(&path).map_err(BawleyError::from)?;
         let token = token.trim().to_string();
         if !token.is_empty() {
             return Ok(token);
@@ -696,14 +696,14 @@ pub fn load_or_create_token(control_dir: &std::path::Path) -> Result<String, Chi
     }
     let token = secure_random_hex(32)?;
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, &token).map_err(ChineError::from)?;
+    std::fs::write(&tmp, &token).map_err(BawleyError::from)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
-            .map_err(ChineError::from)?;
+            .map_err(BawleyError::from)?;
     }
-    std::fs::rename(&tmp, &path).map_err(ChineError::from)?;
+    std::fs::rename(&tmp, &path).map_err(BawleyError::from)?;
     Ok(token)
 }
 
@@ -733,12 +733,12 @@ impl ApiServer {
         runtime: Arc<Runtime>,
         port: u16,
         token: Option<String>,
-    ) -> Result<Self, ChineError> {
+    ) -> Result<Self, BawleyError> {
         Self::bind_with_auth(runtime, port, token, true)
     }
 
     /// Bind on `127.0.0.1:port` (always loopback-only). When `require_auth` is
-    /// `false` (explicit user opt-in via `chine serve --no-auth`), local
+    /// `false` (explicit user opt-in via `bawley serve --no-auth`), local
     /// harnesses such as Ollama clients or Open WebUI can connect without
     /// presenting a bearer credential while Host/Origin checks remain enforced.
     pub fn bind_with_auth(
@@ -746,14 +746,14 @@ impl ApiServer {
         port: u16,
         token: Option<String>,
         require_auth: bool,
-    ) -> Result<Self, ChineError> {
+    ) -> Result<Self, BawleyError> {
         let token = match token {
             Some(t) => t,
             None => load_or_create_token(&runtime.layout.control_dir())?,
         };
         // Loopback only, by construction (PRD §16).
         let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| {
-            ChineError::new(
+            BawleyError::new(
                 ErrorCode::InvalidConfiguration,
                 format!("cannot bind 127.0.0.1:{port}: {e}"),
             )
@@ -776,10 +776,10 @@ impl ApiServer {
 
     /// Serve until `shutdown` is set. One accept loop plus bounded
     /// per-connection threads.
-    pub fn serve(self, shutdown: Arc<AtomicBool>) -> Result<(), ChineError> {
+    pub fn serve(self, shutdown: Arc<AtomicBool>) -> Result<(), BawleyError> {
         self.listener
             .set_nonblocking(true)
-            .map_err(ChineError::from)?;
+            .map_err(BawleyError::from)?;
         while !shutdown.load(Ordering::Relaxed) {
             match self.listener.accept() {
                 Ok((stream, _)) => {
@@ -788,11 +788,11 @@ impl ApiServer {
                     // a client's bytes arrive after the headers. Connection
                     // threads use blocking I/O bounded by read timeouts.
                     if let Err(e) = stream.set_nonblocking(false) {
-                        return Err(ChineError::from(e));
+                        return Err(BawleyError::from(e));
                     }
                     if self.conn_count.load(Ordering::Relaxed) >= MAX_CONNECTIONS as u64 {
                         let mut s = stream;
-                        let err = ChineError::new(
+                        let err = BawleyError::new(
                             ErrorCode::QueueFull,
                             "too many concurrent connections",
                         );
@@ -805,12 +805,12 @@ impl ApiServer {
                     let count = self.conn_count.clone();
                     count.fetch_add(1, Ordering::Relaxed);
                     std::thread::Builder::new()
-                        .name("chine-http".into())
+                        .name("bawley-http".into())
                         .spawn(move || {
                             let _guard = ConnGuard(count);
                             let _ = handle_connection(runtime, token, require_auth, stream);
                         })
-                        .map_err(ChineError::from)?;
+                        .map_err(BawleyError::from)?;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     use std::os::unix::io::AsRawFd;
@@ -826,7 +826,7 @@ impl ApiServer {
                         libc::poll(&mut pfd, 1, 50);
                     }
                 }
-                Err(e) => return Err(ChineError::from(e)),
+                Err(e) => return Err(BawleyError::from(e)),
             }
         }
         Ok(())
@@ -846,11 +846,11 @@ fn handle_connection(
     token: String,
     require_auth: bool,
     stream: TcpStream,
-) -> Result<(), ChineError> {
+) -> Result<(), BawleyError> {
     stream
         .set_read_timeout(Some(Duration::from_secs(30)))
-        .map_err(ChineError::from)?;
-    let mut reader = BufReader::new(stream.try_clone().map_err(ChineError::from)?);
+        .map_err(BawleyError::from)?;
+    let mut reader = BufReader::new(stream.try_clone().map_err(BawleyError::from)?);
     let mut stream = stream;
     let request = match read_request(&mut reader) {
         Ok(Some(r)) => r,
@@ -870,7 +870,7 @@ fn handle_connection(
         if !host_ok {
             respond_error(
                 &mut stream,
-                &ChineError::new(
+                &BawleyError::new(
                     ErrorCode::InvalidRequest,
                     format!("Host {host:?} is not accepted; bind is loopback-only"),
                 ),
@@ -880,7 +880,7 @@ fn handle_connection(
     } else {
         respond_error(
             &mut stream,
-            &ChineError::new(ErrorCode::InvalidRequest, "Host header is required"),
+            &BawleyError::new(ErrorCode::InvalidRequest, "Host header is required"),
         );
         return Ok(());
     }
@@ -889,7 +889,7 @@ fn handle_connection(
         if origin != "null" {
             respond_error(
                 &mut stream,
-                &ChineError::new(
+                &BawleyError::new(
                     ErrorCode::InvalidRequest,
                     "cross-origin requests are not enabled",
                 ),
@@ -901,13 +901,13 @@ fn handle_connection(
     let path = request.path.split('?').next().unwrap_or("").to_string();
 
     // Public health probes (no auth, no data). `GET /` matches Ollama's
-    // liveness probe (`"Chine is running"`).
+    // liveness probe (`"Bawley is running"`).
     if request.method == "GET" && path == "/healthz" {
         let _ = respond_json(&mut stream, 200, "OK", &serde_json::json!({"status":"ok"}));
         return Ok(());
     }
     if request.method == "GET" && path == "/" {
-        let body = b"Chine is running";
+        let body = b"Bawley is running";
         let head = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
             body.len()
@@ -1067,7 +1067,7 @@ fn handle_connection(
                 }
                 None => respond_error(
                     &mut stream,
-                    &ChineError::new(
+                    &BawleyError::new(
                         ErrorCode::QueueFull,
                         "a generation is running; its model is not idle",
                     )
@@ -1098,7 +1098,7 @@ fn handle_connection(
         _ => {
             respond_error(
                 &mut stream,
-                &ChineError::new(
+                &BawleyError::new(
                     ErrorCode::InvalidRequest,
                     format!("no route for {} {path}", request.method),
                 ),
@@ -1108,12 +1108,12 @@ fn handle_connection(
     }
 }
 
-fn parse_control(body: &[u8]) -> Result<ModelControlRequest, ChineError> {
+fn parse_control(body: &[u8]) -> Result<ModelControlRequest, BawleyError> {
     if body.iter().all(u8::is_ascii_whitespace) {
         return Ok(ModelControlRequest::default());
     }
     serde_json::from_slice(body).map_err(|e| {
-        ChineError::new(
+        BawleyError::new(
             ErrorCode::InvalidRequest,
             format!("control body must be {{\"model\", \"keep_alive\" | \"ttl\"}}: {e}"),
         )
@@ -1122,11 +1122,11 @@ fn parse_control(body: &[u8]) -> Result<ModelControlRequest, ChineError> {
 
 /// `POST /control/load {"model", "keep_alive"?}`: load (or keep) a model
 /// under the same admission as a request, and set its keep-alive.
-fn control_load(runtime: &Arc<Runtime>, body: &[u8]) -> Result<serde_json::Value, ChineError> {
+fn control_load(runtime: &Arc<Runtime>, body: &[u8]) -> Result<serde_json::Value, BawleyError> {
     let c = parse_control(body)?;
     let model = c
         .model
-        .ok_or_else(|| ChineError::new(ErrorCode::InvalidRequest, "load needs a model"))?;
+        .ok_or_else(|| BawleyError::new(ErrorCode::InvalidRequest, "load needs a model"))?;
     let keep_alive = request_keep_alive(c.keep_alive.as_ref(), c.ttl.as_ref())?;
     let (artifact, adapter) = runtime.resolve_artifact(&model)?;
     let plan = runtime.plan_for(
@@ -1138,7 +1138,7 @@ fn control_load(runtime: &Arc<Runtime>, body: &[u8]) -> Result<serde_json::Value
     )?;
     runtime.plan_admitted(&plan)?;
     runtime.admit_engine(&plan)?;
-    let artifact_ref = chine_backend::ArtifactRef::from_record(
+    let artifact_ref = bawley_backend::ArtifactRef::from_record(
         &artifact,
         &runtime.layout.artifact_payload_path(&artifact.artifact_id),
     );
@@ -1153,21 +1153,21 @@ fn control_load(runtime: &Arc<Runtime>, body: &[u8]) -> Result<serde_json::Value
 
 fn list_models(runtime: &Runtime) -> serde_json::Value {
     let mut data = Vec::new();
-    let aliases = chine_store::aliases::AliasRegistry::load(&runtime.layout).unwrap_or_default();
+    let aliases = bawley_store::aliases::AliasRegistry::load(&runtime.layout).unwrap_or_default();
     let reverse: BTreeMap<&str, &String> = aliases
         .aliases
         .iter()
         .map(|(a, id)| (id.as_str(), a))
         .collect();
-    if let Ok(manifests) = chine_store::aliases::list_manifests(&runtime.layout) {
+    if let Ok(manifests) = bawley_store::aliases::list_manifests(&runtime.layout) {
         for m in manifests {
             let id = m.artifact_id.as_str();
             data.push(serde_json::json!({
                 "id": id,
                 "object": "model",
                 "created": m.created_unix_ms / 1000,
-                "owned_by": "chine",
-                "chine": {
+                "owned_by": "bawley",
+                "bawley": {
                     "alias": reverse.get(id).map(|a| a.as_str()),
                     "arch_id": m.arch_id,
                     "quant_label": m.quant_label,
@@ -1182,7 +1182,7 @@ fn list_models(runtime: &Runtime) -> serde_json::Value {
     serde_json::json!({"object": "list", "data": data})
 }
 
-fn latest_bench(runtime: &Runtime) -> Result<serde_json::Value, ChineError> {
+fn latest_bench(runtime: &Runtime) -> Result<serde_json::Value, BawleyError> {
     let dir = runtime.layout.bench_dir();
     let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
     if let Ok(entries) = std::fs::read_dir(&dir) {
@@ -1200,16 +1200,16 @@ fn latest_bench(runtime: &Runtime) -> Result<serde_json::Value, ChineError> {
     }
     match newest {
         Some((_, path)) => {
-            let bytes = std::fs::read(&path).map_err(ChineError::from)?;
+            let bytes = std::fs::read(&path).map_err(BawleyError::from)?;
             serde_json::from_slice(&bytes).map_err(|e| {
-                chine_manifest::error::json_error(
+                bawley_manifest::error::json_error(
                     e,
                     ErrorCode::IntegrityFailure,
                     "benchmark record",
                 )
             })
         }
-        None => Err(ChineError::new(
+        None => Err(BawleyError::new(
             ErrorCode::InvalidRequest,
             "no benchmark runs recorded yet",
         )),
@@ -1222,7 +1222,7 @@ fn handle_chat_completions(runtime: Arc<Runtime>, mut stream: TcpStream, body: &
         Err(e) => {
             // Strict schemas: unknown/unsupported fields are rejected
             // explicitly, with the supported subset stated.
-            let err = ChineError::new(
+            let err = BawleyError::new(
                 ErrorCode::InvalidRequest,
                 format!("request does not match the supported chat-completions subset: {e}"),
             )
@@ -1281,7 +1281,7 @@ fn handle_chat_completions(runtime: Arc<Runtime>, mut stream: TcpStream, body: &
         .max_tokens
         .or(request.max_completion_tokens)
         .unwrap_or(runtime.default_max_output);
-    let sampling = chine_backend::SamplingPolicy {
+    let sampling = bawley_backend::SamplingPolicy {
         temperature: request.temperature.unwrap_or(0.0) as f32,
         top_p: request.top_p.map(|p| p as f32),
     };
@@ -1378,7 +1378,7 @@ fn handle_chat_completions(runtime: Arc<Runtime>, mut stream: TcpStream, body: &
             return;
         }
     };
-    let artifact_ref = chine_backend::ArtifactRef::from_record(
+    let artifact_ref = bawley_backend::ArtifactRef::from_record(
         &artifact,
         &runtime.layout.artifact_payload_path(&artifact.artifact_id),
     );
@@ -1424,12 +1424,12 @@ struct CompletionMeta {
     completion_id: String,
     created: u64,
     model: String,
-    plan: chine_manifest::plan::ExecutionPlan,
+    plan: bawley_manifest::plan::ExecutionPlan,
     spec: RequestSpec,
 }
 
-fn chine_extension(
-    identity: &chine_manifest::records::EngineIdentity,
+fn bawley_extension(
+    identity: &bawley_manifest::records::EngineIdentity,
     meta: &CompletionMeta,
     run: &crate::runtime::ActiveRun,
 ) -> serde_json::Value {
@@ -1450,7 +1450,7 @@ fn chine_extension(
         "certified": identity.certified,
         "confidence": meta.plan.confidence,
         "performance_class": meta.plan.performance_class,
-        "synthetic_output": chine_backend::is_synthetic_engine(&identity.engine),
+        "synthetic_output": bawley_backend::is_synthetic_engine(&identity.engine),
         "tokenizer": meta.spec.tokenizer_label,
         "prompt": mode,
         "prompt_tokens": meta.spec.prompt_tokens.len(),
@@ -1549,10 +1549,10 @@ fn collect_json(
                         "completion_tokens": committed,
                         "total_tokens": prompt_tokens + committed,
                     },
-                    "chine": chine_extension(&identity, meta, run),
+                    "bawley": bawley_extension(&identity, meta, run),
                 });
                 let mut body = body;
-                body["chine"]["generated_tokens"] = serde_json::json!(generated);
+                body["bawley"]["generated_tokens"] = serde_json::json!(generated);
                 let _ = respond_json(stream, 200, "OK", &body);
                 return;
             }
@@ -1561,7 +1561,7 @@ fn collect_json(
                 message,
                 action,
             }) => {
-                let err = ChineError::new(
+                let err = BawleyError::new(
                     serde_json::from_value::<ErrorCode>(serde_json::Value::String(code))
                         .unwrap_or(ErrorCode::WorkerFailed),
                     message,
@@ -1571,7 +1571,7 @@ fn collect_json(
                 return;
             }
             Err(_) => {
-                let err = ChineError::new(
+                let err = BawleyError::new(
                     ErrorCode::WorkerFailed,
                     "run event stream closed unexpectedly",
                 );
@@ -1606,7 +1606,7 @@ fn stream_sse(
     let mut first = true;
     // The engine identity is read from the run-scoped snapshot exactly
     // once, at the first content chunk.
-    let mut identity: Option<chine_manifest::records::EngineIdentity> = None;
+    let mut identity: Option<bawley_manifest::records::EngineIdentity> = None;
     let mut role_sent = false;
     // When tools are enabled, buffer at most `<tool_call>` lookahead (10 bytes)
     // until `<tool_call>` appears, then hold the remainder so raw XML tags
@@ -1614,7 +1614,7 @@ fn stream_sse(
     let mut tool_pending = String::new();
     let mut buffering_tools = false;
     let emit_text_chunk = |stream: &mut TcpStream,
-                           identity: &mut Option<chine_manifest::records::EngineIdentity>,
+                           identity: &mut Option<bawley_manifest::records::EngineIdentity>,
                            role_sent: &mut bool,
                            piece: &str|
      -> bool {
@@ -1642,10 +1642,10 @@ fn stream_sse(
                 },
                 "finish_reason": serde_json::Value::Null,
             }],
-            "chine": {
+            "bawley": {
                 "request_id": run.request_id,
                 "backend": id.engine,
-                "synthetic_output": chine_backend::is_synthetic_engine(&id.engine),
+                "synthetic_output": bawley_backend::is_synthetic_engine(&id.engine),
             },
         });
         write_sse(stream, &chunk.to_string()).is_ok()
@@ -1756,7 +1756,7 @@ fn stream_sse(
                         "completion_tokens": committed,
                         "total_tokens": prompt_tokens + committed,
                     },
-                    "chine": {
+                    "bawley": {
                         "request_id": run.request_id,
                         "plan_id": meta.plan.plan_id.as_str(),
                         "committed_tokens": committed,
@@ -1779,7 +1779,7 @@ fn stream_sse(
                 message,
                 action,
             }) => {
-                let err = ChineError::new(
+                let err = BawleyError::new(
                     serde_json::from_value::<ErrorCode>(serde_json::Value::String(code))
                         .unwrap_or(ErrorCode::WorkerFailed),
                     message,
@@ -1826,7 +1826,7 @@ fn safe_tool_tag_prefix_len(s: &str) -> usize {
 
 // ---- Anthropic /v1/messages handler (Claude Code & Anthropic SDKs) ----
 
-fn respond_anthropic_error(stream: &mut TcpStream, err: &ChineError) {
+fn respond_anthropic_error(stream: &mut TcpStream, err: &BawleyError) {
     let (status, err_type) = match err.code() {
         ErrorCode::InvalidRequest => (400, "invalid_request_error"),
         ErrorCode::QueueFull => (429, "rate_limit_error"),
@@ -1851,22 +1851,22 @@ fn respond_anthropic_error(stream: &mut TcpStream, err: &ChineError) {
 
 fn parse_anthropic_messages(
     req: &AnthropicMessagesRequest,
-) -> Result<(Vec<ChatMessageSpec>, Vec<ToolSpec>), ChineError> {
+) -> Result<(Vec<ChatMessageSpec>, Vec<ToolSpec>), BawleyError> {
     if req.max_tokens == 0 {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::InvalidRequest,
             "max_tokens must be positive",
         ));
     }
     if req.messages.is_empty() {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::InvalidRequest,
             "messages must contain at least one message",
         ));
     }
     if let Some(t) = req.temperature {
         if !(0.0..=2.0).contains(&t) {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "temperature must be within 0.0..=2.0",
             ));
@@ -1874,7 +1874,7 @@ fn parse_anthropic_messages(
     }
     if let Some(p) = req.top_p {
         if !(0.0..=1.0).contains(&p) {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "top_p must be within 0.0..=1.0",
             ));
@@ -1882,13 +1882,13 @@ fn parse_anthropic_messages(
     }
     if let Some(stops) = &req.stop_sequences {
         if stops.len() > 4 {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "at most 4 stop_sequences are supported",
             ));
         }
         if stops.iter().any(|s| s.is_empty()) {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "stop_sequences must be non-empty",
             ));
@@ -1903,7 +1903,7 @@ fn parse_anthropic_messages(
                 let mut joined = String::new();
                 for b in blocks {
                     if b.kind != "text" {
-                        return Err(ChineError::new(
+                        return Err(BawleyError::new(
                             ErrorCode::InvalidRequest,
                             format!(
                                 "system block type {:?} is not supported; only \"text\" is accepted",
@@ -1929,7 +1929,7 @@ fn parse_anthropic_messages(
             "user" => ChatRole::User,
             "assistant" => ChatRole::Assistant,
             other => {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidRequest,
                     format!("Anthropic message role {other:?} is not supported; use \"user\" or \"assistant\""),
                 ));
@@ -2011,7 +2011,7 @@ fn parse_anthropic_messages(
         .iter()
         .map(|t| {
             if t.name.trim().is_empty() {
-                Err(ChineError::new(
+                Err(BawleyError::new(
                     ErrorCode::InvalidRequest,
                     "Anthropic tool name must be non-empty",
                 ))
@@ -2032,7 +2032,7 @@ fn parse_anthropic_messages(
             Some("auto") | Some("any") => {}
             Some("tool") => {
                 let wanted = tc.get("name").and_then(|v| v.as_str()).ok_or_else(|| {
-                    ChineError::new(
+                    BawleyError::new(
                         ErrorCode::InvalidRequest,
                         "tool_choice type \"tool\" requires a tool name",
                     )
@@ -2040,7 +2040,7 @@ fn parse_anthropic_messages(
                 let filtered: Vec<ToolSpec> =
                     tools.into_iter().filter(|t| t.name == wanted).collect();
                 if filtered.is_empty() {
-                    return Err(ChineError::new(
+                    return Err(BawleyError::new(
                         ErrorCode::InvalidRequest,
                         format!("tool_choice names unknown tool {wanted:?}"),
                     ));
@@ -2048,7 +2048,7 @@ fn parse_anthropic_messages(
                 tools = filtered;
             }
             _ => {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidRequest,
                     "Anthropic tool_choice.type must be \"auto\", \"any\", \"none\", or \"tool\"",
                 ));
@@ -2063,7 +2063,7 @@ fn handle_anthropic_messages(runtime: Arc<Runtime>, mut stream: TcpStream, body:
     let request: AnthropicMessagesRequest = match serde_json::from_slice(body) {
         Ok(r) => r,
         Err(e) => {
-            let err = ChineError::new(
+            let err = BawleyError::new(
                 ErrorCode::InvalidRequest,
                 format!("request does not match the supported Anthropic /v1/messages subset: {e}"),
             )
@@ -2103,7 +2103,7 @@ fn handle_anthropic_messages(runtime: Arc<Runtime>, mut stream: TcpStream, body:
             return;
         }
     };
-    let sampling = chine_backend::SamplingPolicy {
+    let sampling = bawley_backend::SamplingPolicy {
         temperature: request.temperature.unwrap_or(0.0) as f32,
         top_p: request.top_p.map(|p| p as f32),
     };
@@ -2159,7 +2159,7 @@ fn handle_anthropic_messages(runtime: Arc<Runtime>, mut stream: TcpStream, body:
             return;
         }
     };
-    let artifact_ref = chine_backend::ArtifactRef::from_record(
+    let artifact_ref = bawley_backend::ArtifactRef::from_record(
         &artifact,
         &runtime.layout.artifact_payload_path(&artifact.artifact_id),
     );
@@ -2271,9 +2271,9 @@ fn collect_anthropic_json(
                         "input_tokens": prompt_tokens,
                         "output_tokens": committed,
                     },
-                    "chine": chine_extension(&identity, meta, run),
+                    "bawley": bawley_extension(&identity, meta, run),
                 });
-                body["chine"]["generated_tokens"] = serde_json::json!(generated);
+                body["bawley"]["generated_tokens"] = serde_json::json!(generated);
                 let _ = respond_json(stream, 200, "OK", &body);
                 return;
             }
@@ -2282,7 +2282,7 @@ fn collect_anthropic_json(
                 message,
                 action,
             }) => {
-                let err = ChineError::new(
+                let err = BawleyError::new(
                     serde_json::from_value::<ErrorCode>(serde_json::Value::String(code))
                         .unwrap_or(ErrorCode::WorkerFailed),
                     message,
@@ -2292,7 +2292,7 @@ fn collect_anthropic_json(
                 return;
             }
             Err(_) => {
-                let err = ChineError::new(
+                let err = BawleyError::new(
                     ErrorCode::WorkerFailed,
                     "run event stream closed unexpectedly",
                 );
@@ -2556,7 +2556,7 @@ fn handle_openai_completions(runtime: Arc<Runtime>, mut stream: TcpStream, body:
         Err(e) => {
             respond_error(
                 &mut stream,
-                &ChineError::new(
+                &BawleyError::new(
                     ErrorCode::InvalidRequest,
                     format!("request does not match the supported /v1/completions subset: {e}"),
                 )
@@ -2570,7 +2570,7 @@ fn handle_openai_completions(runtime: Arc<Runtime>, mut stream: TcpStream, body:
     if request.prompt.is_empty() {
         respond_error(
             &mut stream,
-            &ChineError::new(ErrorCode::InvalidRequest, "prompt must be non-empty"),
+            &BawleyError::new(ErrorCode::InvalidRequest, "prompt must be non-empty"),
         );
         return;
     }
@@ -2596,7 +2596,7 @@ fn handle_openai_completions(runtime: Arc<Runtime>, mut stream: TcpStream, body:
         }
     };
     let max_tokens = request.max_tokens.unwrap_or(runtime.default_max_output);
-    let sampling = chine_backend::SamplingPolicy {
+    let sampling = bawley_backend::SamplingPolicy {
         temperature: request.temperature.unwrap_or(0.0) as f32,
         top_p: request.top_p.map(|p| p as f32),
     };
@@ -2652,7 +2652,7 @@ fn handle_openai_completions(runtime: Arc<Runtime>, mut stream: TcpStream, body:
             return;
         }
     };
-    let artifact_ref = chine_backend::ArtifactRef::from_record(
+    let artifact_ref = bawley_backend::ArtifactRef::from_record(
         &artifact,
         &runtime.layout.artifact_payload_path(&artifact.artifact_id),
     );
@@ -2767,7 +2767,7 @@ fn handle_openai_completions(runtime: Arc<Runtime>, mut stream: TcpStream, body:
                     message,
                     action,
                 }) => {
-                    let err = ChineError::new(
+                    let err = BawleyError::new(
                         serde_json::from_value::<ErrorCode>(serde_json::Value::String(code))
                             .unwrap_or(ErrorCode::WorkerFailed),
                         message,
@@ -2779,7 +2779,7 @@ fn handle_openai_completions(runtime: Arc<Runtime>, mut stream: TcpStream, body:
                 Err(_) => {
                     respond_error(
                         &mut stream,
-                        &ChineError::new(
+                        &BawleyError::new(
                             ErrorCode::WorkerFailed,
                             "run event stream closed unexpectedly",
                         ),
@@ -2816,13 +2816,13 @@ fn ollama_timestamp(unix_ms: u64) -> String {
 }
 
 fn ollama_tags(runtime: &Runtime) -> serde_json::Value {
-    let aliases = chine_store::aliases::AliasRegistry::load(&runtime.layout).unwrap_or_default();
+    let aliases = bawley_store::aliases::AliasRegistry::load(&runtime.layout).unwrap_or_default();
     let mut reverse: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for (alias, id) in &aliases.aliases {
         reverse.entry(id.as_str()).or_default().push(alias.as_str());
     }
     let mut models = Vec::new();
-    if let Ok(manifests) = chine_store::aliases::list_manifests(&runtime.layout) {
+    if let Ok(manifests) = bawley_store::aliases::list_manifests(&runtime.layout) {
         for m in manifests {
             let id = m.artifact_id.as_str();
             let names: Vec<String> = match reverse.get(id) {
@@ -2855,7 +2855,7 @@ fn ollama_tags(runtime: &Runtime) -> serde_json::Value {
 }
 
 fn ollama_ps(runtime: &Runtime) -> serde_json::Value {
-    let aliases = chine_store::aliases::AliasRegistry::load(&runtime.layout).unwrap_or_default();
+    let aliases = bawley_store::aliases::AliasRegistry::load(&runtime.layout).unwrap_or_default();
     let reverse: BTreeMap<&str, &str> = aliases
         .aliases
         .iter()
@@ -2895,9 +2895,9 @@ struct OllamaShowRequest {
     name: Option<String>,
 }
 
-fn ollama_show(runtime: &Runtime, body: &[u8]) -> Result<serde_json::Value, ChineError> {
+fn ollama_show(runtime: &Runtime, body: &[u8]) -> Result<serde_json::Value, BawleyError> {
     let req: OllamaShowRequest = serde_json::from_slice(body).map_err(|e| {
-        ChineError::new(
+        BawleyError::new(
             ErrorCode::InvalidRequest,
             format!("invalid /api/show request: {e}"),
         )
@@ -2906,7 +2906,7 @@ fn ollama_show(runtime: &Runtime, body: &[u8]) -> Result<serde_json::Value, Chin
         .model
         .or(req.name)
         .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| ChineError::new(ErrorCode::InvalidRequest, "/api/show requires 'model'"))?;
+        .ok_or_else(|| BawleyError::new(ErrorCode::InvalidRequest, "/api/show requires 'model'"))?;
     let (artifact, adapter) = runtime.resolve_artifact(&target)?;
     let family = artifact.arch_id.clone().unwrap_or_else(|| "unknown".into());
     let quant = artifact
@@ -2924,10 +2924,10 @@ fn ollama_show(runtime: &Runtime, body: &[u8]) -> Result<serde_json::Value, Chin
         },
         "model_info": {
             "general.architecture": family,
-            "chine.artifact_id": artifact.artifact_id.as_str(),
-            "chine.file_bytes": artifact.file_bytes,
-            "chine.context_length": artifact.advertised_context_length,
-            "chine.adapter_certification": adapter.certification_state(),
+            "bawley.artifact_id": artifact.artifact_id.as_str(),
+            "bawley.file_bytes": artifact.file_bytes,
+            "bawley.context_length": artifact.advertised_context_length,
+            "bawley.adapter_certification": adapter.certification_state(),
         },
     }))
 }
@@ -2948,7 +2948,7 @@ struct OllamaOptions {
 
 fn parse_ollama_format(
     format: Option<&serde_json::Value>,
-) -> Result<Option<ResponseFormat>, ChineError> {
+) -> Result<Option<ResponseFormat>, BawleyError> {
     match format {
         None | Some(serde_json::Value::Null) => Ok(None),
         Some(serde_json::Value::String(s)) if s.is_empty() => Ok(None),
@@ -2958,7 +2958,7 @@ fn parse_ollama_format(
             schema: format.unwrap().clone(),
             strict: true,
         })),
-        Some(other) => Err(ChineError::new(
+        Some(other) => Err(BawleyError::new(
             ErrorCode::InvalidRequest,
             format!("unsupported Ollama format {other}; expected \"json\" or a JSON Schema object"),
         )),
@@ -3028,7 +3028,7 @@ fn handle_ollama_generate(runtime: Arc<Runtime>, mut stream: TcpStream, body: &[
         Err(e) => {
             respond_error(
                 &mut stream,
-                &ChineError::new(
+                &BawleyError::new(
                     ErrorCode::InvalidRequest,
                     format!("invalid /api/generate request: {e}"),
                 ),
@@ -3039,7 +3039,7 @@ fn handle_ollama_generate(runtime: Arc<Runtime>, mut stream: TcpStream, body: &[
     if req.prompt.is_empty() {
         respond_error(
             &mut stream,
-            &ChineError::new(ErrorCode::InvalidRequest, "prompt must be non-empty"),
+            &BawleyError::new(ErrorCode::InvalidRequest, "prompt must be non-empty"),
         );
         return;
     }
@@ -3062,7 +3062,7 @@ fn handle_ollama_generate(runtime: Arc<Runtime>, mut stream: TcpStream, body: &[
         Some(n) if n > 0 => n as u64,
         _ => runtime.default_max_output,
     };
-    let sampling = chine_backend::SamplingPolicy {
+    let sampling = bawley_backend::SamplingPolicy {
         temperature: opts.temperature.unwrap_or(0.0) as f32,
         top_p: opts.top_p.map(|p| p as f32),
     };
@@ -3133,7 +3133,7 @@ fn handle_ollama_generate(runtime: Arc<Runtime>, mut stream: TcpStream, body: &[
             return;
         }
     };
-    let artifact_ref = chine_backend::ArtifactRef::from_record(
+    let artifact_ref = bawley_backend::ArtifactRef::from_record(
         &artifact,
         &runtime.layout.artifact_payload_path(&artifact.artifact_id),
     );
@@ -3239,7 +3239,7 @@ fn handle_ollama_generate(runtime: Arc<Runtime>, mut stream: TcpStream, body: &[
                     message,
                     action,
                 }) => {
-                    let err = ChineError::new(
+                    let err = BawleyError::new(
                         serde_json::from_value::<ErrorCode>(serde_json::Value::String(code))
                             .unwrap_or(ErrorCode::WorkerFailed),
                         message,
@@ -3251,7 +3251,7 @@ fn handle_ollama_generate(runtime: Arc<Runtime>, mut stream: TcpStream, body: &[
                 Err(_) => {
                     respond_error(
                         &mut stream,
-                        &ChineError::new(
+                        &BawleyError::new(
                             ErrorCode::WorkerFailed,
                             "run event stream closed unexpectedly",
                         ),
@@ -3269,7 +3269,7 @@ fn handle_ollama_chat(runtime: Arc<Runtime>, mut stream: TcpStream, body: &[u8])
         Err(e) => {
             respond_error(
                 &mut stream,
-                &ChineError::new(
+                &BawleyError::new(
                     ErrorCode::InvalidRequest,
                     format!("invalid /api/chat request: {e}"),
                 ),
@@ -3280,7 +3280,7 @@ fn handle_ollama_chat(runtime: Arc<Runtime>, mut stream: TcpStream, body: &[u8])
     if req.messages.is_empty() {
         respond_error(
             &mut stream,
-            &ChineError::new(ErrorCode::InvalidRequest, "messages must be non-empty"),
+            &BawleyError::new(ErrorCode::InvalidRequest, "messages must be non-empty"),
         );
         return;
     }
@@ -3310,7 +3310,7 @@ fn handle_ollama_chat(runtime: Arc<Runtime>, mut stream: TcpStream, body: &[u8])
         Some(n) if n > 0 => n as u64,
         _ => runtime.default_max_output,
     };
-    let sampling = chine_backend::SamplingPolicy {
+    let sampling = bawley_backend::SamplingPolicy {
         temperature: opts.temperature.unwrap_or(0.0) as f32,
         top_p: opts.top_p.map(|p| p as f32),
     };
@@ -3325,7 +3325,7 @@ fn handle_ollama_chat(runtime: Arc<Runtime>, mut stream: TcpStream, body: &[u8])
         let Some(role) = ChatRole::parse(&m.role) else {
             respond_error(
                 &mut stream,
-                &ChineError::new(
+                &BawleyError::new(
                     ErrorCode::InvalidRequest,
                     format!("unsupported message role {:?}", m.role),
                 ),
@@ -3414,7 +3414,7 @@ fn handle_ollama_chat(runtime: Arc<Runtime>, mut stream: TcpStream, body: &[u8])
             return;
         }
     };
-    let artifact_ref = chine_backend::ArtifactRef::from_record(
+    let artifact_ref = bawley_backend::ArtifactRef::from_record(
         &artifact,
         &runtime.layout.artifact_payload_path(&artifact.artifact_id),
     );
@@ -3577,7 +3577,7 @@ fn handle_ollama_chat(runtime: Arc<Runtime>, mut stream: TcpStream, body: &[u8])
                     message,
                     action,
                 }) => {
-                    let err = ChineError::new(
+                    let err = BawleyError::new(
                         serde_json::from_value::<ErrorCode>(serde_json::Value::String(code))
                             .unwrap_or(ErrorCode::WorkerFailed),
                         message,
@@ -3589,7 +3589,7 @@ fn handle_ollama_chat(runtime: Arc<Runtime>, mut stream: TcpStream, body: &[u8])
                 Err(_) => {
                     respond_error(
                         &mut stream,
-                        &ChineError::new(
+                        &BawleyError::new(
                             ErrorCode::WorkerFailed,
                             "run event stream closed unexpectedly",
                         ),
@@ -3613,19 +3613,19 @@ enum EmbedInput {
 }
 
 impl EmbedInput {
-    fn into_vec(self) -> Result<Vec<String>, ChineError> {
+    fn into_vec(self) -> Result<Vec<String>, BawleyError> {
         let items = match self {
             Self::One(s) => vec![s],
             Self::Many(v) => v,
         };
         if items.is_empty() {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "embedding input must be non-empty",
             ));
         }
         if items.len() > MAX_EMBED_BATCH {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 format!(
                     "embedding batch of {} inputs exceeds cap {MAX_EMBED_BATCH}",
@@ -3634,7 +3634,7 @@ impl EmbedInput {
             ));
         }
         if items.iter().any(|s| s.is_empty()) {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "embedding inputs must be non-empty strings",
             ));
@@ -3713,7 +3713,7 @@ fn compute_embeddings_batch(
     model: &str,
     inputs: &[String],
     keep_alive: Option<Option<Duration>>,
-) -> Result<(Vec<Vec<f32>>, u64, chine_manifest::records::EngineIdentity), ChineError> {
+) -> Result<(Vec<Vec<f32>>, u64, bawley_manifest::records::EngineIdentity), BawleyError> {
     let (artifact, adapter) = runtime.resolve_artifact(model)?;
     let bundle = runtime.open_bundle(&artifact)?;
     let mut tokenized = Vec::with_capacity(inputs.len());
@@ -3723,13 +3723,13 @@ fn compute_embeddings_batch(
         for text in inputs {
             let toks = guard.encode(text, false)?;
             if toks.is_empty() {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidRequest,
                     "embedding input produced zero tokens",
                 ));
             }
             if toks.len() as u64 > runtime.default_context {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::ContextExceedsBudget,
                     format!(
                         "embedding input of {} tokens exceeds admitted context {} (inputs are never silently truncated)",
@@ -3751,7 +3751,7 @@ fn compute_embeddings_batch(
     )?;
     runtime.plan_admitted(&plan)?;
     runtime.admit_engine(&plan)?;
-    let artifact_ref = chine_backend::ArtifactRef::from_record(
+    let artifact_ref = bawley_backend::ArtifactRef::from_record(
         &artifact,
         &runtime.layout.artifact_payload_path(&artifact.artifact_id),
     );
@@ -3771,7 +3771,7 @@ fn handle_openai_embeddings(runtime: Arc<Runtime>, mut stream: TcpStream, body: 
         Err(e) => {
             respond_error(
                 &mut stream,
-                &ChineError::new(
+                &BawleyError::new(
                     ErrorCode::InvalidRequest,
                     format!("invalid /v1/embeddings request: {e}"),
                 )
@@ -3784,7 +3784,7 @@ fn handle_openai_embeddings(runtime: Arc<Runtime>, mut stream: TcpStream, body: 
     if !matches!(encoding, "float" | "base64") {
         respond_error(
             &mut stream,
-            &ChineError::new(
+            &BawleyError::new(
                 ErrorCode::InvalidRequest,
                 format!("unsupported encoding_format {encoding:?}; use \"float\" or \"base64\""),
             ),
@@ -3818,7 +3818,7 @@ fn handle_openai_embeddings(runtime: Arc<Runtime>, mut stream: TcpStream, body: 
         if requested_dims != dims {
             respond_error(
                 &mut stream,
-                &ChineError::new(
+                &BawleyError::new(
                     ErrorCode::InvalidRequest,
                     format!(
                         "requested dimensions {requested_dims} do not match the model's native hidden dimension {dims}; embeddings are never silently truncated"
@@ -3852,12 +3852,12 @@ fn handle_openai_embeddings(runtime: Arc<Runtime>, mut stream: TcpStream, body: 
             "prompt_tokens": total_tokens,
             "total_tokens": total_tokens,
         },
-        "chine": {
+        "bawley": {
             "backend": identity.engine,
             "certified": identity.certified,
             "pooling": "last-token-l2",
             "dimensions": dims,
-            "synthetic_output": chine_backend::is_synthetic_engine(&identity.engine),
+            "synthetic_output": bawley_backend::is_synthetic_engine(&identity.engine),
         }
     });
     let _ = respond_json(&mut stream, 200, "OK", &resp);
@@ -3869,7 +3869,7 @@ fn handle_ollama_embed(runtime: Arc<Runtime>, mut stream: TcpStream, body: &[u8]
         Err(e) => {
             respond_error(
                 &mut stream,
-                &ChineError::new(
+                &BawleyError::new(
                     ErrorCode::InvalidRequest,
                     format!("invalid /api/embed request: {e}"),
                 ),
@@ -3915,7 +3915,7 @@ fn handle_ollama_embeddings_legacy(runtime: Arc<Runtime>, mut stream: TcpStream,
         Err(e) => {
             respond_error(
                 &mut stream,
-                &ChineError::new(
+                &BawleyError::new(
                     ErrorCode::InvalidRequest,
                     format!("invalid /api/embeddings request: {e}"),
                 ),
@@ -3926,7 +3926,7 @@ fn handle_ollama_embeddings_legacy(runtime: Arc<Runtime>, mut stream: TcpStream,
     if req.prompt.is_empty() {
         respond_error(
             &mut stream,
-            &ChineError::new(ErrorCode::InvalidRequest, "prompt must be non-empty"),
+            &BawleyError::new(ErrorCode::InvalidRequest, "prompt must be non-empty"),
         );
         return;
     }
@@ -3995,21 +3995,21 @@ mod tests {
 
     use super::*;
     use crate::runtime::RuntimeOptions;
-    use chine_manifest::testing::{write_synthetic, SyntheticConfig};
-    use chine_manifest::units::Bytes;
-    use chine_store::layout::StoreLayout;
+    use bawley_manifest::testing::{write_synthetic, SyntheticConfig};
+    use bawley_manifest::units::Bytes;
+    use bawley_store::layout::StoreLayout;
 
     fn test_server() -> (tempfile::TempDir, Arc<Runtime>, ApiServer, String) {
         let dir = tempfile::tempdir().unwrap();
         let layout = StoreLayout::open(dir.path().join("store"));
         let src = dir.path().join("m.gguf");
         write_synthetic(&src, &SyntheticConfig::tiny_qwen3()).unwrap();
-        let registry = chine_manifest::adapter::AdapterRegistry::builtin().unwrap();
-        chine_store::import::import_local(
+        let registry = bawley_manifest::adapter::AdapterRegistry::builtin().unwrap();
+        bawley_store::import::import_local(
             &layout,
             &registry,
             &src,
-            &chine_store::import::ImportOptions {
+            &bawley_store::import::ImportOptions {
                 alias: Some("local".into()),
                 ..Default::default()
             },
@@ -4293,10 +4293,10 @@ mod tests {
         );
         // The request is reported as a chat with the recognized template,
         // and greedy by default.
-        assert_eq!(body["chine"]["prompt"]["kind"], "chat");
-        assert_eq!(body["chine"]["prompt"]["chat_template"], "qwen3-chatml");
-        assert_eq!(body["chine"]["sampling"]["greedy"], true);
-        assert_eq!(body["chine"]["generated_tokens"], 3);
+        assert_eq!(body["bawley"]["prompt"]["kind"], "chat");
+        assert_eq!(body["bawley"]["prompt"]["chat_template"], "qwen3-chatml");
+        assert_eq!(body["bawley"]["sampling"]["greedy"], true);
+        assert_eq!(body["bawley"]["generated_tokens"], 3);
 
         // Nonzero temperature is refused by the synthetic engine instead of
         // silently generating greedily.
@@ -4391,7 +4391,7 @@ mod tests {
         assert_eq!(body["usage"]["completion_tokens"], 2);
         // The stop token was generated (and billed honestly as generated),
         // but only visible tokens count as completion tokens.
-        assert!(body["chine"]["generated_tokens"].as_u64().unwrap() >= 2);
+        assert!(body["bawley"]["generated_tokens"].as_u64().unwrap() >= 2);
 
         shutdown.store(true, Ordering::Relaxed);
         let _ = handle.join();
@@ -4447,12 +4447,12 @@ mod tests {
         let layout = StoreLayout::open(dir.path().join("store"));
         let src = dir.path().join("m.gguf");
         write_synthetic(&src, &SyntheticConfig::tiny_qwen3()).unwrap();
-        let registry = chine_manifest::adapter::AdapterRegistry::builtin().unwrap();
-        chine_store::import::import_local(
+        let registry = bawley_manifest::adapter::AdapterRegistry::builtin().unwrap();
+        bawley_store::import::import_local(
             &layout,
             &registry,
             &src,
-            &chine_store::import::ImportOptions {
+            &bawley_store::import::ImportOptions {
                 alias: Some("local".into()),
                 ..Default::default()
             },
@@ -4915,7 +4915,7 @@ mod tests {
         // Public liveness probe (`GET /`) matches Ollama readiness check without auth.
         let root = send("GET", "/", false, None);
         assert!(root.starts_with("HTTP/1.1 200"), "{root}");
-        assert!(root.ends_with("Chine is running"), "{root}");
+        assert!(root.ends_with("Bawley is running"), "{root}");
 
         // Ollama /api/version, /api/tags, /api/ps, /api/show.
         let ver = send("GET", "/api/version", true, None);

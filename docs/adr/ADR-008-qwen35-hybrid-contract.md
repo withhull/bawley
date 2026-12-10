@@ -4,7 +4,7 @@ Status: accepted (Q35-0)
 
 ## Context
 
-Gate C4.0 (`e73196d`) is accepted; ChineCore is still a dense-Qwen3 executor.
+Gate C4.0 (`e73196d`) is accepted; BawleyCore is still a dense-Qwen3 executor.
 The next target family is Qwen3.5-0.8B: a 3:1 hybrid of Gated DeltaNet and
 full-attention layers. Its GGUF architecture id is `qwen35` (not `qwen3.5`),
 and the adapter that shipped earlier was speculative — wrong namespace, an
@@ -53,7 +53,7 @@ never accepted by any real artifact.
 - The adapter is no longer speculative: `adapters/qwen3.5-hybrid.json`
   declares the verified `qwen35` namespace; portable contract tests use a
   synthetic hybrid fixture; the real-artifact gate is a machine-local e2e
-  test (`CHINE_QWEN35_GGUF`) that pins the store identity and size.
+  test (`BAWLEY_QWEN35_GGUF`) that pins the store identity and size.
 - Adapter schema v2 is a compatible extension of v1's field set, but the
   version check is strict: every builtin adapter now declares v2 (migration
   note: bump `schema_version`; no field changes for non-hybrid adapters).
@@ -213,8 +213,8 @@ never accepted by any real artifact.
   scratch bound from inspected geometry before anything allocates; the
   model's actual allocations equal it (fixture and pinned numbers:
   25,165,824 B KV at ctx 2048 f16, 20,201,472 B state). The supervisor's
-  KV width is now resolved by backend AND model family: dense ChineCore
-  stays 4 B/element (f32 store), hybrid ChineCore prices the declared
+  KV width is now resolved by backend AND model family: dense BawleyCore
+  stays 4 B/element (f32 store), hybrid BawleyCore prices the declared
   packed precision (2 default, 4 for f32), llama.cpp unchanged.
 
 ## Addendum 8 (Q35-2A: Gated DeltaNet Metal operators)
@@ -332,7 +332,7 @@ never accepted by any real artifact.
 
 ## Addendum 13 (Q35-1E.2: supervised worker wiring)
 
-- **Served path.** `ChineCore` declares `qwen35` and routes it, after the
+- **Served path.** `BawleyCore` declares `qwen35` and routes it, after the
   shared identity prologue (metadata/tensor-index hashes, full content
   digest through the one opened handle), to `Qwen35GpuModel` on the
   resident Metal path. The CPU forward stays the oracle: any other
@@ -346,7 +346,7 @@ never accepted by any real artifact.
   load the device ledger must equal the preflight total. On the pinned
   artifact at context 2048 the plan's kv_state reservation (45,367,296 B)
   equals the preflighted state exactly.
-- **Session state is held, so reuse re-checks it.** Unlike dense ChineCore
+- **Session state is held, so reuse re-checks it.** Unlike dense BawleyCore
   (KV per request), the hybrid model allocates its KV and recurrent state
   once at load. The worker reports it as `retained_state_bytes`, and the
   supervisor's reuse gate now requires it to fit the current plan's KV
@@ -378,7 +378,7 @@ never accepted by any real artifact.
   every completed command buffer (`ch_metal_gpu_nanos_total`) and, opt-in,
   per operator label (`ch_metal_profile_set` / `_read`; grouped buffers
   count as "group"). A machine-local harness
-  (`profile_pinned_decode_when_requested`, `CHINE_PROFILE=1`) prints
+  (`profile_pinned_decode_when_requested`, `BAWLEY_PROFILE=1`) prints
   per-token wall time, GPU busy time, command buffers, and GPU time per
   operator on the pinned 0.8B.
 - **Finding.** The decode was GPU-bound, not dispatch-bound: wall 178.8

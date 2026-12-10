@@ -1,4 +1,4 @@
-//! ChineCore executor: the `InferenceBackend` implementation.
+//! BawleyCore executor: the `InferenceBackend` implementation.
 //!
 //! Stage 0 executes dense Qwen3 GGUF artifacts with scalar f32 reference
 //! kernels and bounded weight streaming. It is uncertified by construction:
@@ -10,18 +10,18 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use chine_backend::output::VisibleOutputBuffer;
-use chine_backend::{
+use bawley_backend::output::VisibleOutputBuffer;
+use bawley_backend::{
     ArtifactRef, BackendCapabilities, BackendId, BackendStats, BatchControl, BatchEvent,
     FinishReason, GenControl, GenOutcome, GenerateRequest, InferenceBackend, RequestTiming,
     RunState, StorageStats,
 };
-use chine_manifest::adapter::AdapterRegistry;
-use chine_manifest::error::{ChineError, ErrorCode, Result};
-use chine_manifest::plan::{ExecutionMode, ExecutionPlan};
-use chine_manifest::records::EngineIdentity;
-use chine_manifest::units::Bytes;
-use chine_manifest::{BACKEND_ABI_VERSION, WORKER_PROTOCOL_VERSION};
+use bawley_manifest::adapter::AdapterRegistry;
+use bawley_manifest::error::{BawleyError, ErrorCode, Result};
+use bawley_manifest::plan::{ExecutionMode, ExecutionPlan};
+use bawley_manifest::records::EngineIdentity;
+use bawley_manifest::units::Bytes;
+use bawley_manifest::{BACKEND_ABI_VERSION, WORKER_PROTOCOL_VERSION};
 
 use crate::completion::CompletionTracker;
 use crate::engine::metal::{
@@ -45,7 +45,7 @@ pub const DEFAULT_BLOCK_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
-struct ChineCoreOptions {
+struct BawleyCoreOptions {
     weight_cache_bytes: Option<u64>,
     block_bytes: Option<u64>,
     /// "oracle-f32" (default) or "llama-cpu" (mirrors pinned llama.cpp CPU
@@ -59,7 +59,7 @@ struct ChineCoreOptions {
     /// (default true; a bounded single streaming pass). Disabling is an
     /// explicit, recorded choice.
     verify_content_hash: Option<bool>,
-    /// Enable phase profiling counters (also via CHINE_TUCKORE_PROFILE=1).
+    /// Enable phase profiling counters (also via BAWLEY_TUCKORE_PROFILE=1).
     profile: Option<bool>,
     /// Kernel implementation: "auto" (default; NEON where the target has
     /// it), "scalar" (force the portable reference kernels), or "neon"
@@ -156,7 +156,7 @@ struct EngineLoaded {
 }
 
 /// The experimental custom native executor.
-pub struct ChineCore {
+pub struct BawleyCore {
     loaded: Option<Loaded>,
     /// A model served by the unified engine on Metal (qwen35, and dense
     /// qwen3 with `--kernels metal`).
@@ -170,13 +170,13 @@ pub struct ChineCore {
     applied_trim_epoch: Arc<std::sync::atomic::AtomicU64>,
 }
 
-impl Default for ChineCore {
+impl Default for BawleyCore {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl ChineCore {
+impl BawleyCore {
     pub fn new() -> Self {
         Self {
             loaded: None,
@@ -229,7 +229,7 @@ impl ChineCore {
     /// package without claiming an implementation.
     pub fn identity(&self) -> EngineIdentity {
         EngineIdentity {
-            engine: BackendId::ChineCore.as_str().to_string(),
+            engine: BackendId::BawleyCore.as_str().to_string(),
             certified: false,
             backend_abi_version: BACKEND_ABI_VERSION,
             worker_protocol_version: WORKER_PROTOCOL_VERSION,
@@ -243,9 +243,9 @@ impl ChineCore {
     }
 }
 
-impl InferenceBackend for ChineCore {
+impl InferenceBackend for BawleyCore {
     fn backend_id(&self) -> BackendId {
-        BackendId::ChineCore
+        BackendId::BawleyCore
     }
 
     fn capabilities(&self) -> BackendCapabilities {
@@ -287,19 +287,19 @@ impl InferenceBackend for ChineCore {
     ) -> Result<String> {
         plan.validate()?;
         if plan.mode == ExecutionMode::Rejected {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidPlan,
                 "refusing to load a rejected plan",
             ));
         }
-        let opts: ChineCoreOptions = match options {
+        let opts: BawleyCoreOptions = match options {
             Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
-                ChineError::new(
+                BawleyError::new(
                     ErrorCode::InvalidRequest,
-                    format!("invalid chinecore options: {e}"),
+                    format!("invalid bawleycore options: {e}"),
                 )
             })?,
-            None => ChineCoreOptions::default(),
+            None => BawleyCoreOptions::default(),
         };
         let policy = BlockPolicy {
             block_bytes: opts.block_bytes.unwrap_or(DEFAULT_BLOCK_BYTES),
@@ -325,7 +325,7 @@ impl InferenceBackend for ChineCore {
             Some("llama-cpu") => NumericalProfile::LlamaCpu,
             Some("metal-f16-act") => NumericalProfile::MetalF16Act,
             Some(other) => {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidRequest,
                     format!(
                         "unknown numerical profile {other:?}; use \"oracle-f32\", \"llama-cpu\" or \"metal-f16-act\""
@@ -335,7 +335,7 @@ impl InferenceBackend for ChineCore {
         };
         let verify_content_hash = opts.verify_content_hash.unwrap_or(true);
         let profile_enabled = opts.profile.unwrap_or(false)
-            || std::env::var("CHINE_TUCKORE_PROFILE")
+            || std::env::var("BAWLEY_TUCKORE_PROFILE")
                 .map(|v| v == "1")
                 .unwrap_or(false);
         let counters = ProfileCounters {
@@ -344,31 +344,31 @@ impl InferenceBackend for ChineCore {
         };
         let storage_selection = opts.storage.unwrap_or(StorageSelection::Auto);
         if !metal_mode && opts.prefill_batch.is_some() {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "prefill_batch applies only to the Metal kernel path; the resolved CPU kernels execute single-token steps and must not silently ignore it",
             ));
         }
         if !metal_mode && opts.speculative_lookup == Some(true) {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "speculative_lookup applies only to the Metal kernel path; the resolved CPU kernels execute single-token steps and must not silently ignore it",
             ));
         }
         if !metal_mode && opts.decode_slots.is_some_and(|s| s > 1) {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "decode_slots > 1 applies only to the Metal kernel path; the resolved CPU kernels execute single-session steps and must not silently ignore it",
             ));
         }
         if opts.speculative == Some(true) && opts.speculative_lookup == Some(true) {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "speculative (MTP) and speculative_lookup cannot be enabled together",
             ));
         }
         if metal_mode && storage_selection != StorageSelection::Auto {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "storage selection applies to CPU weight streaming; the Metal path keeps weights resident on the GPU",
             ));
@@ -379,14 +379,14 @@ impl InferenceBackend for ChineCore {
                 NumericalProfile::OracleF32 | NumericalProfile::MetalF16Act
             )
         {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::UnsupportedArchitecture,
                 "the Metal path implements the oracle-f32 and metal-f16-act numerical profiles; the llama-cpu activation-quantization profile is CPU-only",
             )
             .with_action("Select --numerical-profile metal-f16-act (the default) or oracle-f32 for --kernels metal."));
         }
         if !metal_mode && profile == NumericalProfile::MetalF16Act {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::UnsupportedArchitecture,
                 "metal-f16-act is the unified engine's Metal GEMM profile; the CPU kernels execute oracle-f32 or llama-cpu",
             )
@@ -395,7 +395,7 @@ impl InferenceBackend for ChineCore {
         let load_start = Instant::now();
         if let Some(other) = opts.kv_precision.as_deref() {
             if !matches!(other, "f32" | "f16" | "q8_0") {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidRequest,
                     format!("unknown kv_precision {other:?}; use \"f32\", \"f16\", or \"q8_0\""),
                 ));
@@ -404,9 +404,9 @@ impl InferenceBackend for ChineCore {
 
         // ---- identity verification before anything executes ----
         let path = std::path::Path::new(&artifact.path);
-        let insp = chine_manifest::gguf::inspect(path, &chine_manifest::gguf::Limits::default())?;
+        let insp = bawley_manifest::gguf::inspect(path, &bawley_manifest::gguf::Limits::default())?;
         if insp.file_len != artifact.file_bytes {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::IntegrityFailure,
                 format!(
                     "artifact file is {} bytes but the recorded identity says {}",
@@ -419,7 +419,7 @@ impl InferenceBackend for ChineCore {
         if metadata_hash.as_str() != artifact.metadata_hash
             || tensor_index_hash.as_str() != artifact.tensor_index_hash
         {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::IntegrityFailure,
                 "artifact hashes do not match the recorded identity; refusing to execute",
             )
@@ -429,7 +429,7 @@ impl InferenceBackend for ChineCore {
             (&artifact.tokenizer_hash, insp.tokenizer_hash())
         {
             if actual.as_str() != expected.as_str() {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::IntegrityFailure,
                     "tokenizer hash does not match the recorded identity",
                 ));
@@ -441,15 +441,15 @@ impl InferenceBackend for ChineCore {
         // identity that executes. Store replacement is atomic (rename or
         // unlink; see docs), and the length is re-checked after the
         // verification pass to catch truncation during the window.
-        let artifact_file = std::fs::File::open(path).map_err(ChineError::from)?;
-        let opened_len = artifact_file.metadata().map_err(ChineError::from)?.len();
+        let artifact_file = std::fs::File::open(path).map_err(BawleyError::from)?;
+        let opened_len = artifact_file.metadata().map_err(BawleyError::from)?.len();
         let expected_primary_len = insp
             .shard_extents
             .first()
             .map(|&(_, len)| len)
             .unwrap_or(artifact.file_bytes);
         if opened_len != expected_primary_len {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::IntegrityFailure,
                 format!(
                     "artifact file opened at {opened_len} bytes but the recorded identity says {expected_primary_len}; refusing to execute"
@@ -465,9 +465,9 @@ impl InferenceBackend for ChineCore {
                 .zip(insp.shard_extents.iter())
                 .skip(1)
             {
-                let got = std::fs::metadata(s_path).map_err(ChineError::from)?.len();
+                let got = std::fs::metadata(s_path).map_err(BawleyError::from)?.len();
                 if got != s_len {
-                    return Err(ChineError::new(
+                    return Err(BawleyError::new(
                         ErrorCode::IntegrityFailure,
                         format!(
                             "multi-shard sibling {s_path} is {got} bytes, expected {s_len}; refusing to execute"
@@ -477,7 +477,7 @@ impl InferenceBackend for ChineCore {
                 sum = sum.saturating_add(got);
             }
             if sum != artifact.file_bytes {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::IntegrityFailure,
                     format!(
                         "combined multi-shard length is {sum} bytes, expected {}",
@@ -495,14 +495,14 @@ impl InferenceBackend for ChineCore {
         let content_verified = if verify_content_hash {
             match &artifact.content_hash {
                 Some(expected) => {
-                    let (actual, _) = chine_manifest::digest::digest_file(
+                    let (actual, _) = bawley_manifest::digest::digest_file(
                         &artifact_file,
                         opened_len,
-                        chine_manifest::digest::DEFAULT_CHUNK_BYTES,
+                        bawley_manifest::digest::DEFAULT_CHUNK_BYTES,
                     )
-                    .map_err(ChineError::from)?;
+                    .map_err(BawleyError::from)?;
                     if &actual != expected {
-                        return Err(ChineError::new(
+                        return Err(BawleyError::new(
                             ErrorCode::IntegrityFailure,
                             "artifact content digest does not match the recorded identity; refusing to execute drifted weights",
                         ));
@@ -514,9 +514,9 @@ impl InferenceBackend for ChineCore {
         } else {
             false
         };
-        let post_len = artifact_file.metadata().map_err(ChineError::from)?.len();
+        let post_len = artifact_file.metadata().map_err(BawleyError::from)?.len();
         if post_len != artifact.file_bytes {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::IntegrityFailure,
                 format!(
                     "artifact changed size during verification ({post_len} bytes now); refusing to execute"
@@ -528,10 +528,10 @@ impl InferenceBackend for ChineCore {
         // ---- configuration and type checks ----
         for t in &insp.tensors {
             if !tensor::is_supported(t.type_id) {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::UnsupportedQuantization,
                     format!(
-                        "tensor {:?} uses {}, which chinecore Stage 0 does not execute (supported: {})",
+                        "tensor {:?} uses {}, which bawleycore Stage 0 does not execute (supported: {})",
                         t.name,
                         t.type_name,
                         tensor::supported_type_names()
@@ -676,14 +676,14 @@ impl InferenceBackend for ChineCore {
             None | Some("f32") => KvPrecision::F32,
             Some("f16") => KvPrecision::F16,
             Some("q8_0") => {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::UnsupportedArchitecture,
                     "q8_0 KV cache is implemented on the Metal path; CPU execution never substitutes a different KV representation",
                 )
                 .with_action("Select --kernels metal for --kv-precision q8_0, or use f16/f32 on CPU."))
             }
             Some(other) => {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidRequest,
                     format!("unknown kv_precision {other:?}; use \"f32\", \"f16\", or \"q8_0\""),
                 ))
@@ -691,12 +691,12 @@ impl InferenceBackend for ChineCore {
         };
         let kv_bound = KvState::bytes_for(&cfg, plan.context.total_context);
         if kv_bound > KvState::MAX_KV_BYTES {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::ContextExceedsBudget,
                 format!(
                     "KV state for context {} needs {} bytes, beyond the stage-0 executor bound",
                     plan.context.total_context,
-                    chine_manifest::units::Bytes(kv_bound)
+                    bawley_manifest::units::Bytes(kv_bound)
                 ),
             ));
         }
@@ -706,7 +706,7 @@ impl InferenceBackend for ChineCore {
         // understated or foreign plan is refused before anything allocates.
         let kv_reserved = plan.budget.reservation_breakdown.kv_state.bytes();
         if kv_bound > kv_reserved {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::ContextExceedsBudget,
                 format!(
                     "the plan reserves {} for KV state but this executor allocates {} for the admitted context {} in its f32 store; refusing to allocate beyond the acknowledged plan",
@@ -730,7 +730,7 @@ impl InferenceBackend for ChineCore {
         let effective_cache = policy.cache_bytes.min(payload);
         let cache_wanted = effective_cache.saturating_add(policy.block_bytes);
         if cache_wanted > weight_allowance {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidPlan,
                 format!(
                     "the plan reserves {} for weights + I/O but this load requests up to {} (cache {} clamped to payload {} plus one block of {}); refusing an unacknowledged weight-cache allocation",
@@ -764,7 +764,7 @@ impl InferenceBackend for ChineCore {
         let weights = forward::prepare(&loader, cfg.clone(), names)?;
 
         let mut note = format!(
-            "chinecore (experimental, uncertified): dense Qwen3, {} layers, vocab {}, byte-level BPE tokenizer, kernels {} [{}] (K01 scope: Q8_0/F16 CPU fused dot; Q4 and Metal unbuilt), weights {}; kv {}; real weights from {} ({} payload), weight cache {}, block {}",
+            "bawleycore (experimental, uncertified): dense Qwen3, {} layers, vocab {}, byte-level BPE tokenizer, kernels {} [{}] (K01 scope: Q8_0/F16 CPU fused dot; Q4 and Metal unbuilt), weights {}; kv {}; real weights from {} ({} payload), weight cache {}, block {}",
             cfg.layers,
             cfg.vocab,
             kernels.as_str(),
@@ -772,9 +772,9 @@ impl InferenceBackend for ChineCore {
             loader.storage_mode().as_str(),
             kv_precision.as_str(),
             artifact.path,
-            chine_manifest::units::Bytes(payload),
-            chine_manifest::units::Bytes(policy.cache_bytes),
-            chine_manifest::units::Bytes(policy.block_bytes)
+            bawley_manifest::units::Bytes(payload),
+            bawley_manifest::units::Bytes(policy.cache_bytes),
+            bawley_manifest::units::Bytes(policy.block_bytes)
         );
         note.push_str(&format!(
             "; payload content hash {}",
@@ -812,27 +812,27 @@ impl InferenceBackend for ChineCore {
             (Some(l), _) => l.context_total,
             (None, Some(h)) => h.context_total,
             (None, None) => {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::WorkerFailed,
-                    "chinecore has no loaded artifact",
+                    "bawleycore has no loaded artifact",
                 ))
             }
         };
         let prompt_len = req.prompt_tokens.len() as u64;
         if prompt_len == 0 {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "prompt must contain at least one token",
             ));
         }
         if req.max_output_tokens == 0 {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "max_output_tokens must be positive",
             ));
         }
         if prompt_len + req.max_output_tokens > context_total {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::ContextExceedsBudget,
                 format!(
                     "prompt {prompt_len} + max output {} exceeds admitted context {context_total}",
@@ -866,9 +866,9 @@ impl InferenceBackend for ChineCore {
             return run_session(&mut engine, &spec, req, ctl);
         }
         let Some(loaded) = self.loaded.as_ref() else {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::WorkerFailed,
-                "chinecore has no loaded artifact",
+                "bawleycore has no loaded artifact",
             ));
         };
         // Control closure for the forward loops: services external input
@@ -929,13 +929,13 @@ impl InferenceBackend for ChineCore {
         ctl: &mut BatchControl<'_>,
     ) -> Result<()> {
         if requests.is_empty() {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "generate_batch requires at least one member",
             ));
         }
         if ctl.cancels.len() != requests.len() {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::Internal,
                 "generate_batch cancel slice length does not match requests",
             ));
@@ -981,13 +981,13 @@ impl InferenceBackend for ChineCore {
             return Ok(());
         }
         let Some(hybrid) = &self.engine else {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "batched generation requires the unified Metal engine loaded with decode_slots > 1",
             ));
         };
         if requests.len() > hybrid.decode_slots as usize {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 format!(
                     "batch of {} members exceeds the {} prepared decode slots on this load",
@@ -999,19 +999,19 @@ impl InferenceBackend for ChineCore {
         for req in requests {
             let prompt_len = req.prompt_tokens.len() as u64;
             if prompt_len == 0 {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidRequest,
                     "prompt must contain at least one token",
                 ));
             }
             if req.max_output_tokens == 0 {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidRequest,
                     "max_output_tokens must be positive",
                 ));
             }
             if prompt_len + req.max_output_tokens > hybrid.context_total {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::ContextExceedsBudget,
                     format!(
                         "prompt {prompt_len} + max output {} exceeds admitted context {}",
@@ -1038,7 +1038,7 @@ impl InferenceBackend for ChineCore {
             return Self::score_engine(hybrid, tokens, positions, cancelled, sink);
         }
         let loaded = self.loaded.as_ref().ok_or_else(|| {
-            ChineError::new(ErrorCode::WorkerFailed, "chinecore has no loaded artifact")
+            BawleyError::new(ErrorCode::WorkerFailed, "bawleycore has no loaded artifact")
         })?;
         let control = || {
             let _ = self.apply_pending_trim();
@@ -1060,7 +1060,7 @@ impl InferenceBackend for ChineCore {
         let mut scored = 0u64;
         for position in positions {
             if cancelled() {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::Cancelled,
                     "scoring cancelled at a position boundary",
                 ));
@@ -1080,7 +1080,7 @@ impl InferenceBackend for ChineCore {
             return hybrid.model.embed_tokens(tokens, normalize);
         }
         let loaded = self.loaded.as_ref().ok_or_else(|| {
-            ChineError::new(ErrorCode::WorkerFailed, "chinecore has no loaded artifact")
+            BawleyError::new(ErrorCode::WorkerFailed, "bawleycore has no loaded artifact")
         })?;
         let control = || {
             let _ = self.apply_pending_trim();
@@ -1241,7 +1241,7 @@ fn run_session(
     // steps. Vocabulary logits are computed for the final chunk only.
     let prefill_batch = spec.prefill_batch;
     let mut constraint = match req.response_format.as_ref() {
-        Some(fmt) => chine_backend::grammar::JsonConstraint::from_format(fmt)?,
+        Some(fmt) => bawley_backend::grammar::JsonConstraint::from_format(fmt)?,
         None => None,
     };
     let mut logits: Vec<f32> = Vec::new();
@@ -1362,7 +1362,7 @@ fn run_session(
                 sampling::sample(&logits, &sampling_cfg, &mut rng)
             };
             let Some(token) = choice else {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::WorkerFailed,
                     "sampling produced no token: every logit was non-finite",
                 ));
@@ -1436,7 +1436,7 @@ fn run_session(
                     // encoding overlaps the GPU's work.
                     (true, Some(model)) => (|| -> Result<()> {
                         if cancelled() {
-                            return Err(ChineError::new(
+                            return Err(BawleyError::new(
                                 ErrorCode::Cancelled,
                                 "generation cancelled at a token boundary",
                             ));
@@ -1551,7 +1551,7 @@ fn run_batch_session(
         req: &'a GenerateRequest,
         sampling_cfg: SamplingConfig,
         rng: Rng,
-        constraint: Option<chine_backend::grammar::JsonConstraint>,
+        constraint: Option<bawley_backend::grammar::JsonConstraint>,
         decoder: Utf8StreamDecoder,
         buffer: VisibleOutputBuffer,
         t0: Instant,
@@ -1572,7 +1572,7 @@ fn run_batch_session(
     let mut members: Vec<Member<'_>> = Vec::with_capacity(requests.len());
     for (idx, req) in requests.iter().enumerate() {
         let constraint = match req.response_format.as_ref() {
-            Some(fmt) => chine_backend::grammar::JsonConstraint::from_format(fmt)?,
+            Some(fmt) => bawley_backend::grammar::JsonConstraint::from_format(fmt)?,
             None => None,
         };
         members.push(Member {
@@ -1780,7 +1780,7 @@ fn run_batch_session(
                 m.finished = true;
                 let _ = (ctl.on_event)(BatchEvent::Error {
                     member: idx,
-                    error: ChineError::new(
+                    error: BawleyError::new(
                         ErrorCode::WorkerFailed,
                         "sampling produced no token: every logit was non-finite",
                     ),
@@ -2021,8 +2021,8 @@ impl<'a> StepEngine<'a> {
 /// One in-order hybrid step. Cancellation is honored at every token
 /// boundary; a position that disagrees with the model's own counter is an
 /// internal fault, never silently re-aligned.
-fn device_greedy_unsupported() -> ChineError {
-    ChineError::new(
+fn device_greedy_unsupported() -> BawleyError {
+    BawleyError::new(
         ErrorCode::Internal,
         "device greedy selection requested on an engine without it",
     )
@@ -2035,13 +2035,13 @@ fn engine_chunk_preamble(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<()> {
     if cancelled() {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::Cancelled,
             "prefill cancelled at a chunk boundary",
         ));
     }
     if model.positions() != start {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::Internal,
             format!(
                 "engine prefill at position {start} but the session holds {} positions",
@@ -2055,13 +2055,13 @@ fn engine_chunk_preamble(
 /// Token-boundary checks shared by the hybrid decode paths.
 fn engine_preamble(model: &EngineModel, pos: usize, cancelled: &dyn Fn() -> bool) -> Result<()> {
     if cancelled() {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::Cancelled,
             "generation cancelled at a token boundary",
         ));
     }
     if model.positions() != pos {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::Internal,
             format!(
                 "engine step at position {pos} but the session holds {} positions",
@@ -2087,24 +2087,24 @@ fn engine_step(
 /// implementation "metal". The quant segment is derived from the
 /// artifact's dominant weight bytes (records must not claim a quant the
 /// artifact does not carry).
-fn hybrid_kernel_id(insp: &chine_manifest::gguf::GgufInspection) -> String {
+fn hybrid_kernel_id(insp: &bawley_manifest::gguf::GgufInspection) -> String {
     format!("Q35-2C:qwen35-{}+f16:metal", dominant_weight_quant(insp))
 }
 
 /// Identity of dense Qwen3 on the unified engine (ADR-011 step 2),
 /// resolved implementation "metal".
-fn qwen3_engine_kernel_id(insp: &chine_manifest::gguf::GgufInspection) -> String {
+fn qwen3_engine_kernel_id(insp: &bawley_manifest::gguf::GgufInspection) -> String {
     format!("ADR011:qwen3-{}+f16:metal", dominant_weight_quant(insp))
 }
 
 /// Kernel identity of Gemma 3 on the unified engine (ADR-013).
-fn gemma3_engine_kernel_id(insp: &chine_manifest::gguf::GgufInspection) -> String {
+fn gemma3_engine_kernel_id(insp: &bawley_manifest::gguf::GgufInspection) -> String {
     format!("ADR013:gemma3-{}+f16:metal", dominant_weight_quant(insp))
 }
 
 /// The quant label for the kernel identity: the weight format carrying
 /// the most bytes in the artifact (Q8_0 vs Q4_0 today).
-fn dominant_weight_quant(insp: &chine_manifest::gguf::GgufInspection) -> &'static str {
+fn dominant_weight_quant(insp: &bawley_manifest::gguf::GgufInspection) -> &'static str {
     let stats = insp.tensor_stats();
     // The label names the type carrying the most weight bytes; ties and
     // all smaller types fold into the dominant one, so the record can
@@ -2125,11 +2125,11 @@ fn dominant_weight_quant(insp: &chine_manifest::gguf::GgufInspection) -> &'stati
 /// Resolved GEMM operand profile for engine (Metal) loads: true is the
 /// declared metal-f16-act default; "oracle-f32" restores f32 operands.
 /// Unknown or CPU-only values were already refused at load entry.
-fn engine_gemm_f16_operands(opts: &ChineCoreOptions) -> Result<bool> {
+fn engine_gemm_f16_operands(opts: &BawleyCoreOptions) -> Result<bool> {
     match opts.numerical_profile.as_deref() {
         None | Some("metal-f16-act") => Ok(true),
         Some("oracle-f32") => Ok(false),
-        Some(other) => Err(ChineError::new(
+        Some(other) => Err(BawleyError::new(
             ErrorCode::InvalidRequest,
             format!(
                 "the unified engine's GEMM operand profile is metal-f16-act (default) or oracle-f32; got {other:?}"
@@ -2139,15 +2139,15 @@ fn engine_gemm_f16_operands(opts: &ChineCoreOptions) -> Result<bool> {
 }
 
 /// Resolved drafts per speculative cycle: the measured engine default,
-/// overridable for acceptance experiments (CHINE_MTP_DRAFTS). Served
+/// overridable for acceptance experiments (BAWLEY_MTP_DRAFTS). Served
 /// tokens never depend on it — only cycle length and accept rate do.
 fn engine_mtp_drafts() -> Result<usize> {
-    let drafts = std::env::var("CHINE_MTP_DRAFTS")
+    let drafts = std::env::var("BAWLEY_MTP_DRAFTS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(engine_metal::MTP_DRAFTS);
     if !(1..=4).contains(&drafts) {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::InvalidRequest,
             "speculative drafts per cycle must be 1..=4",
         ));
@@ -2156,21 +2156,21 @@ fn engine_mtp_drafts() -> Result<usize> {
 }
 
 /// Explicit override for universal n-gram lookup verify drafts
-/// (`CHINE_LOOKUP_DRAFTS` in `1..=4`). When unset, `load_engine` picks the
+/// (`BAWLEY_LOOKUP_DRAFTS` in `1..=4`). When unset, `load_engine` picks the
 /// largest draft count in `1..=LOOKUP_DRAFTS` whose exact preflight fits the
 /// admitted `workspaces` reservation (greedy tokens never depend on it).
 fn engine_lookup_drafts_override() -> Result<Option<usize>> {
-    let Ok(raw) = std::env::var("CHINE_LOOKUP_DRAFTS") else {
+    let Ok(raw) = std::env::var("BAWLEY_LOOKUP_DRAFTS") else {
         return Ok(None);
     };
     let drafts = raw.parse::<usize>().map_err(|_| {
-        ChineError::new(
+        BawleyError::new(
             ErrorCode::InvalidRequest,
-            format!("CHINE_LOOKUP_DRAFTS={raw:?} is not a valid integer in 1..=4"),
+            format!("BAWLEY_LOOKUP_DRAFTS={raw:?} is not a valid integer in 1..=4"),
         )
     })?;
     if !(1..=4).contains(&drafts) {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::InvalidRequest,
             "lookup speculative drafts per cycle must be 1..=4",
         ));
@@ -2178,12 +2178,12 @@ fn engine_lookup_drafts_override() -> Result<Option<usize>> {
     Ok(Some(drafts))
 }
 
-fn check_engine_options(plan: &ExecutionPlan, opts: &ChineCoreOptions) -> Result<()> {
+fn check_engine_options(plan: &ExecutionPlan, opts: &BawleyCoreOptions) -> Result<()> {
     if !matches!(
         plan.mode,
         ExecutionMode::Resident | ExecutionMode::StreamedDense | ExecutionMode::StreamedMoe
     ) {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::InvalidPlan,
             format!(
                 "the Metal engine supports Resident, StreamedDense, and StreamedMoe plans, but the plan mode is {}",
@@ -2193,7 +2193,7 @@ fn check_engine_options(plan: &ExecutionPlan, opts: &ChineCoreOptions) -> Result
         .with_action("Raise --memory-budget or lower --context so the plan admits Resident, StreamedDense, or StreamedMoe."));
     }
     if opts.prefill_batch.is_some() {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::InvalidRequest,
             format!(
                 "the unified engine chooses its prefill chunk size from the plan (up to {} tokens); prefill_batch must not be set",
@@ -2202,7 +2202,7 @@ fn check_engine_options(plan: &ExecutionPlan, opts: &ChineCoreOptions) -> Result
         ));
     }
     if opts.weight_cache_bytes.is_some() || opts.block_bytes.is_some() {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::InvalidRequest,
             "weight-cache and block options apply to CPU weight streaming; the Metal path sizes residency from the admitted plan",
         ));
@@ -2219,7 +2219,7 @@ struct EngineLoadContext {
     load_start: Instant,
 }
 
-impl ChineCore {
+impl BawleyCore {
     /// Q35-1E.2: load a verified `qwen35` artifact onto the resident Metal
     /// path. Every option that does not apply is refused rather than
     /// ignored, and every GPU allocation class is checked against its plan
@@ -2229,14 +2229,14 @@ impl ChineCore {
         &mut self,
         plan: &ExecutionPlan,
         artifact: &ArtifactRef,
-        opts: &ChineCoreOptions,
+        opts: &BawleyCoreOptions,
         kernels: ResolvedKernels,
-        insp: &chine_manifest::gguf::GgufInspection,
+        insp: &bawley_manifest::gguf::GgufInspection,
         artifact_file: &std::fs::File,
         ctx: EngineLoadContext,
     ) -> Result<String> {
         if kernels != ResolvedKernels::Metal {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::UnsupportedArchitecture,
                 format!(
                     "qwen35 executes on the Metal path only in this build (resolved kernels: {}); the CPU forward is the test oracle, not a served path",
@@ -2250,14 +2250,14 @@ impl ChineCore {
             None | Some("f16") => KvCache::F16,
             Some("q8_0") => KvCache::Q8_0,
             Some("f32") => {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::UnsupportedArchitecture,
                     "the qwen35 GPU KV cache stores packed f16 or q8_0; f32 KV is not implemented on this path and is never substituted",
                 )
                 .with_action("Use f16 (default) or q8_0 KV precision for qwen35."))
             }
             Some(other) => {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidRequest,
                     format!("unknown kv_precision {other:?}; use \"f32\", \"f16\", or \"q8_0\""),
                 ))
@@ -2297,9 +2297,9 @@ impl ChineCore {
         &mut self,
         plan: &ExecutionPlan,
         artifact: &ArtifactRef,
-        opts: &ChineCoreOptions,
+        opts: &BawleyCoreOptions,
         cfg: &model::Qwen3Config,
-        insp: &chine_manifest::gguf::GgufInspection,
+        insp: &bawley_manifest::gguf::GgufInspection,
         artifact_file: &std::fs::File,
         ctx: EngineLoadContext,
     ) -> Result<String> {
@@ -2313,7 +2313,7 @@ impl ChineCore {
             Some("f16") => KvCache::F16,
             Some("q8_0") => KvCache::Q8_0,
             Some(other) => {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidRequest,
                     format!("unknown kv_precision {other:?}; use \"f32\", \"f16\", or \"q8_0\""),
                 ))
@@ -2345,14 +2345,14 @@ impl ChineCore {
         &mut self,
         plan: &ExecutionPlan,
         artifact: &ArtifactRef,
-        opts: &ChineCoreOptions,
+        opts: &BawleyCoreOptions,
         metal_mode: bool,
-        insp: &chine_manifest::gguf::GgufInspection,
+        insp: &bawley_manifest::gguf::GgufInspection,
         artifact_file: &std::fs::File,
         ctx: EngineLoadContext,
     ) -> Result<String> {
         if !metal_mode {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::UnsupportedArchitecture,
                 "gemma3 runs on the unified engine's Metal path only; there is no CPU path for it",
             )
@@ -2364,7 +2364,7 @@ impl ChineCore {
             Some("f32") => KvCache::F32,
             Some("q8_0") => KvCache::Q8_0,
             Some(other) => {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidRequest,
                     format!("unknown kv_precision {other:?}; use \"f32\", \"f16\", or \"q8_0\""),
                 ))
@@ -2398,14 +2398,14 @@ impl ChineCore {
         &mut self,
         plan: &ExecutionPlan,
         artifact: &ArtifactRef,
-        opts: &ChineCoreOptions,
+        opts: &BawleyCoreOptions,
         metal_mode: bool,
-        insp: &chine_manifest::gguf::GgufInspection,
+        insp: &bawley_manifest::gguf::GgufInspection,
         artifact_file: &std::fs::File,
         ctx: EngineLoadContext,
     ) -> Result<String> {
         if !metal_mode {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::UnsupportedArchitecture,
                 "qwen2 runs on the unified engine's Metal path only; there is no CPU path for it",
             )
@@ -2417,7 +2417,7 @@ impl ChineCore {
             Some("f32") => KvCache::F32,
             Some("q8_0") => KvCache::Q8_0,
             Some(other) => {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidRequest,
                     format!("unknown kv_precision {other:?}; use \"f32\", \"f16\", or \"q8_0\""),
                 ))
@@ -2450,14 +2450,14 @@ impl ChineCore {
         &mut self,
         plan: &ExecutionPlan,
         artifact: &ArtifactRef,
-        opts: &ChineCoreOptions,
+        opts: &BawleyCoreOptions,
         metal_mode: bool,
-        insp: &chine_manifest::gguf::GgufInspection,
+        insp: &bawley_manifest::gguf::GgufInspection,
         artifact_file: &std::fs::File,
         ctx: EngineLoadContext,
     ) -> Result<String> {
         if !metal_mode {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::UnsupportedArchitecture,
                 "llama runs on the unified engine's Metal path only; there is no CPU path for it",
             )
@@ -2469,7 +2469,7 @@ impl ChineCore {
             Some("f32") => KvCache::F32,
             Some("q8_0") => KvCache::Q8_0,
             Some(other) => {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidRequest,
                     format!("unknown kv_precision {other:?}; use \"f32\", \"f16\", or \"q8_0\""),
                 ))
@@ -2504,14 +2504,14 @@ impl ChineCore {
         &mut self,
         plan: &ExecutionPlan,
         artifact: &ArtifactRef,
-        opts: &ChineCoreOptions,
+        opts: &BawleyCoreOptions,
         metal_mode: bool,
-        insp: &chine_manifest::gguf::GgufInspection,
+        insp: &bawley_manifest::gguf::GgufInspection,
         artifact_file: &std::fs::File,
         ctx: EngineLoadContext,
     ) -> Result<String> {
         if !metal_mode {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::UnsupportedArchitecture,
                 "qwen3moe runs on the unified engine's Metal path only; there is no CPU path for it",
             )
@@ -2523,7 +2523,7 @@ impl ChineCore {
             Some("f32") => KvCache::F32,
             Some("q8_0") => KvCache::Q8_0,
             Some(other) => {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidRequest,
                     format!("unknown kv_precision {other:?}; use \"f32\", \"f16\", or \"q8_0\""),
                 ))
@@ -2559,14 +2559,14 @@ impl ChineCore {
         &mut self,
         plan: &ExecutionPlan,
         artifact: &ArtifactRef,
-        opts: &ChineCoreOptions,
+        opts: &BawleyCoreOptions,
         metal_mode: bool,
-        insp: &chine_manifest::gguf::GgufInspection,
+        insp: &bawley_manifest::gguf::GgufInspection,
         artifact_file: &std::fs::File,
         ctx: EngineLoadContext,
     ) -> Result<String> {
         if !metal_mode {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::UnsupportedArchitecture,
                 "qwen35moe runs on the unified engine's Metal path only; there is no CPU path for it",
             )
@@ -2578,7 +2578,7 @@ impl ChineCore {
             Some("f32") => KvCache::F32,
             Some("q8_0") => KvCache::Q8_0,
             Some(other) => {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidRequest,
                     format!("unknown kv_precision {other:?}; use \"f32\", \"f16\", or \"q8_0\""),
                 ))
@@ -2615,14 +2615,14 @@ impl ChineCore {
         &mut self,
         plan: &ExecutionPlan,
         artifact: &ArtifactRef,
-        opts: &ChineCoreOptions,
+        opts: &BawleyCoreOptions,
         metal_mode: bool,
-        insp: &chine_manifest::gguf::GgufInspection,
+        insp: &bawley_manifest::gguf::GgufInspection,
         artifact_file: &std::fs::File,
         ctx: EngineLoadContext,
     ) -> Result<String> {
         if !metal_mode {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::UnsupportedArchitecture,
                 "qwen4exp runs on the unified engine's Metal path only; there is no CPU path for it",
             )
@@ -2634,7 +2634,7 @@ impl ChineCore {
             Some("f32") => KvCache::F32,
             Some("q8_0") => KvCache::Q8_0,
             Some(other) => {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidRequest,
                     format!("unknown kv_precision {other:?}; use \"f32\", \"f16\", or \"q8_0\""),
                 ))
@@ -2670,7 +2670,7 @@ impl ChineCore {
         &mut self,
         plan: &ExecutionPlan,
         artifact: &ArtifactRef,
-        insp: &chine_manifest::gguf::GgufInspection,
+        insp: &bawley_manifest::gguf::GgufInspection,
         graph: crate::engine::ModelGraph,
         source: Box<dyn crate::engine::WeightSource + Send>,
         kv: KvCache,
@@ -2683,7 +2683,7 @@ impl ChineCore {
         ctx: EngineLoadContext,
     ) -> Result<String> {
         let capacity = usize::try_from(plan.context.total_context).map_err(|_| {
-            ChineError::new(
+            BawleyError::new(
                 ErrorCode::ContextExceedsBudget,
                 "admitted context does not fit this platform's address space",
             )
@@ -2714,14 +2714,14 @@ impl ChineCore {
         };
         let (engine_opts, alloc) = if streamed_moe {
             if speculative || speculative_lookup {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidPlan,
                     "speculative decoding requires a Resident Metal plan; it cannot run on StreamedMoe",
                 )
                 .with_action("Remove --speculative / --speculative-lookup or raise --memory-budget."));
             }
             if decode_slots > 1 {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidPlan,
                     "concurrent decode batching requires a Resident Metal plan; it cannot run on StreamedMoe",
                 )
@@ -2751,14 +2751,14 @@ impl ChineCore {
             (opts, alloc)
         } else if streamed_dense {
             if speculative || speculative_lookup {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidPlan,
                     "speculative decoding requires a Resident Metal plan; it cannot run on StreamedDense",
                 )
                 .with_action("Remove --speculative / --speculative-lookup or raise --memory-budget."));
             }
             if decode_slots > 1 {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidPlan,
                     "concurrent decode batching requires a Resident Metal plan; it cannot run on StreamedDense",
                 )
@@ -2848,7 +2848,7 @@ impl ChineCore {
             ("workspaces", alloc.scratch, reserved.workspaces.bytes()),
         ] {
             if need > have {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidPlan,
                     format!(
                         "the plan reserves {} for {class} but the {arch} GPU model needs {} at context {}; refusing before any GPU allocation",
@@ -2869,7 +2869,7 @@ impl ChineCore {
             engine_opts,
         )?;
         if model.allocated_bytes() != alloc.total() {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::Internal,
                 format!(
                     "{arch} GPU ledger holds {} but the preflight priced {}; refusing an unaccounted allocation",
@@ -2885,7 +2885,7 @@ impl ChineCore {
             KvCache::Q8_0 => "kv q8_0 packed",
         };
         let mut note = format!(
-            "chinecore (experimental, uncertified): unified engine (ADR-011), graph {} with {} layers, vocab {}, kernels metal [oracle-f32], {kv_note}, batched prefill x{}; real weights from {} ({} payload), GPU ledger {} = weights {} + expert_cache {} + state {} + scratch {}",
+            "bawleycore (experimental, uncertified): unified engine (ADR-011), graph {} with {} layers, vocab {}, kernels metal [oracle-f32], {kv_note}, batched prefill x{}; real weights from {} ({} payload), GPU ledger {} = weights {} + expert_cache {} + state {} + scratch {}",
             model.graph().architecture,
             model.graph().layers.len(),
             model.graph().vocab,
@@ -2982,7 +2982,7 @@ impl ChineCore {
         for position in positions {
             let pos = usize::try_from(*position).unwrap_or(usize::MAX);
             if tokens.is_empty() || pos >= tokens.len() {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidRequest,
                     "scoring position is outside the token sequence",
                 ));
@@ -2992,7 +2992,7 @@ impl ChineCore {
             }
             while model.positions() <= pos {
                 if cancelled() {
-                    return Err(ChineError::new(
+                    return Err(BawleyError::new(
                         ErrorCode::Cancelled,
                         "scoring cancelled at a position boundary",
                     ));
@@ -3098,21 +3098,21 @@ fn pause_loop(ctl: &mut GenControl<'_>, mut remaining: Duration) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chine_backend::SamplingPolicy;
-    use chine_manifest::ids::Id;
-    use chine_manifest::plan::PlanContext;
-    use chine_manifest::testing::{write_synthetic, SyntheticConfig};
+    use bawley_backend::SamplingPolicy;
+    use bawley_manifest::ids::Id;
+    use bawley_manifest::plan::PlanContext;
+    use bawley_manifest::testing::{write_synthetic, SyntheticConfig};
     use std::sync::atomic::AtomicBool;
 
     // Local alias to avoid importing the full plan module in every test.
-    use chine_manifest::plan::ExecutionPlan as Plan;
+    use bawley_manifest::plan::ExecutionPlan as Plan;
 
     fn fixture() -> (tempfile::TempDir, ArtifactRef, Plan) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("f.gguf");
         write_synthetic(&path, &SyntheticConfig::tiny_qwen3()).unwrap();
-        let insp =
-            chine_manifest::gguf::inspect(&path, &chine_manifest::gguf::Limits::default()).unwrap();
+        let insp = bawley_manifest::gguf::inspect(&path, &bawley_manifest::gguf::Limits::default())
+            .unwrap();
         let artifact = ArtifactRef {
             path: path.display().to_string(),
             file_bytes: insp.file_len,
@@ -3135,21 +3135,21 @@ mod tests {
         // Arena reservations the executor acknowledges at load: KV priced at
         // the actual f32 representation, plus generous weights/IO for the
         // tiny fixture. Understated plans are exercised separately.
-        plan.budget.requested_budget = chine_manifest::units::Bytes::parse("2GiB").unwrap();
+        plan.budget.requested_budget = bawley_manifest::units::Bytes::parse("2GiB").unwrap();
         plan.budget.add_reservation(
-            chine_manifest::records::ReserveClass::KvState,
+            bawley_manifest::records::ReserveClass::KvState,
             Bytes(64 * 1024 * 1024),
         );
         plan.budget.add_reservation(
-            chine_manifest::records::ReserveClass::Weights,
+            bawley_manifest::records::ReserveClass::Weights,
             Bytes(64 * 1024 * 1024),
         );
         plan.budget.add_reservation(
-            chine_manifest::records::ReserveClass::IoBuffers,
+            bawley_manifest::records::ReserveClass::IoBuffers,
             Bytes(16 * 1024 * 1024),
         );
         plan.budget.add_reservation(
-            chine_manifest::records::ReserveClass::Workspaces,
+            bawley_manifest::records::ReserveClass::Workspaces,
             Bytes(64 * 1024 * 1024),
         );
         plan.plan_id = plan.compute_id().unwrap();
@@ -3157,7 +3157,7 @@ mod tests {
     }
 
     fn run_generate(
-        engine: &mut ChineCore,
+        engine: &mut BawleyCore,
         prompt: Vec<u32>,
         max_out: u64,
     ) -> (GenOutcome, Vec<String>) {
@@ -3172,7 +3172,7 @@ mod tests {
     }
 
     fn run_generate_with(
-        engine: &mut ChineCore,
+        engine: &mut BawleyCore,
         prompt: Vec<u32>,
         max_out: u64,
         stop: Vec<String>,
@@ -3205,7 +3205,7 @@ mod tests {
     #[test]
     fn load_verifies_identity_and_reports_honestly() {
         let (_dir, artifact, plan) = fixture();
-        let mut engine = ChineCore::new();
+        let mut engine = BawleyCore::new();
         let note = engine
             .load(
                 &plan,
@@ -3220,7 +3220,7 @@ mod tests {
         );
         assert!(note.contains("K01 scope: Q8_0/F16 CPU fused dot"));
         let identity = engine.identity();
-        assert_eq!(identity.engine, "chinecore");
+        assert_eq!(identity.engine, "bawleycore");
         assert!(!identity.certified);
         assert!(engine.is_loaded());
 
@@ -3234,7 +3234,7 @@ mod tests {
     #[test]
     fn unknown_options_are_rejected_not_ignored() {
         let (_dir, artifact, plan) = fixture();
-        let mut engine = ChineCore::new();
+        let mut engine = BawleyCore::new();
         let err = engine
             .load(
                 &plan,
@@ -3248,7 +3248,7 @@ mod tests {
     #[test]
     fn generate_is_deterministic_and_bounded() {
         let (_dir, artifact, plan) = fixture();
-        let mut engine = ChineCore::new();
+        let mut engine = BawleyCore::new();
         engine.load(&plan, &artifact, None).unwrap();
         let (a, ta) = run_generate(&mut engine, vec![1, 2, 3], 6);
         let (_b, tb) = run_generate(&mut engine, vec![1, 2, 3], 6);
@@ -3270,7 +3270,7 @@ mod tests {
                 max_output_tokens: 200,
                 stop: vec![],
                 seed: 0,
-                sampling: chine_backend::SamplingPolicy::default(),
+                sampling: bawley_backend::SamplingPolicy::default(),
                 ignore_eos: false,
                 response_format: None,
             };
@@ -3282,7 +3282,7 @@ mod tests {
     #[test]
     fn understated_plan_reservations_are_refused_before_allocation() {
         let (_dir, artifact, plan) = fixture();
-        let mut engine = ChineCore::new();
+        let mut engine = BawleyCore::new();
 
         // KV understated (the pre-Gate-B "2 bytes per element" mistake).
         let mut understated = plan.clone();
@@ -3313,9 +3313,9 @@ mod tests {
                 256
             ))
         );
-        let payload: u64 = chine_manifest::gguf::inspect(
+        let payload: u64 = bawley_manifest::gguf::inspect(
             std::path::Path::new(&artifact.path),
-            &chine_manifest::gguf::Limits::default(),
+            &bawley_manifest::gguf::Limits::default(),
         )
         .unwrap()
         .tensors
@@ -3341,8 +3341,8 @@ mod tests {
         let (dir, mut artifact, plan) = fixture();
         let path = dir.path().join("q35.gguf");
         write_synthetic(&path, &SyntheticConfig::tiny_qwen35()).unwrap();
-        let insp =
-            chine_manifest::gguf::inspect(&path, &chine_manifest::gguf::Limits::default()).unwrap();
+        let insp = bawley_manifest::gguf::inspect(&path, &bawley_manifest::gguf::Limits::default())
+            .unwrap();
         artifact.path = path.display().to_string();
         artifact.file_bytes = insp.file_len;
         artifact.metadata_hash = insp.metadata_hash().unwrap().as_str().to_string();
@@ -3356,12 +3356,12 @@ mod tests {
     }
 
     fn metal_or_skip() -> bool {
-        if chine_metal::probe().available {
+        if bawley_metal::probe().available {
             return true;
         }
         assert!(
-            std::env::var("CHINE_REQUIRE_METAL").is_err(),
-            "CHINE_REQUIRE_METAL is set but no Metal device is available"
+            std::env::var("BAWLEY_REQUIRE_METAL").is_err(),
+            "BAWLEY_REQUIRE_METAL is set but no Metal device is available"
         );
         eprintln!("skipping: no Metal device");
         false
@@ -3370,7 +3370,7 @@ mod tests {
     #[test]
     fn hybrid_load_refuses_every_option_it_cannot_honor() {
         let (_dir, artifact, plan) = hybrid_fixture();
-        assert!(ChineCore::new().capabilities().supports_arch("qwen35"));
+        assert!(BawleyCore::new().capabilities().supports_arch("qwen35"));
         for (opts, code) in [
             (
                 serde_json::json!({"kernels": "scalar"}),
@@ -3389,7 +3389,7 @@ mod tests {
                 ErrorCode::InvalidRequest,
             ),
         ] {
-            let mut engine = ChineCore::new();
+            let mut engine = BawleyCore::new();
             let err = engine.load(&plan, &artifact, Some(&opts)).unwrap_err();
             assert_eq!(err.code(), code, "{opts}: {err}");
             assert!(!engine.is_loaded(), "{opts}: nothing is loaded on refusal");
@@ -3404,7 +3404,7 @@ mod tests {
         let (_dir, artifact, mut plan) = hybrid_fixture();
         plan.budget.reservation_breakdown.kv_state = Bytes(1);
         plan.plan_id = plan.compute_id().unwrap();
-        let mut engine = ChineCore::new();
+        let mut engine = BawleyCore::new();
         let err = engine
             .load(
                 &plan,
@@ -3423,12 +3423,12 @@ mod tests {
             return;
         }
         let (dir, artifact, plan) = hybrid_fixture();
-        let insp = chine_manifest::gguf::inspect(
+        let insp = bawley_manifest::gguf::inspect(
             &dir.path().join("q35.gguf"),
-            &chine_manifest::gguf::Limits::default(),
+            &bawley_manifest::gguf::Limits::default(),
         )
         .unwrap();
-        let mut engine = ChineCore::new();
+        let mut engine = BawleyCore::new();
         let note = engine
             .load(
                 &plan,
@@ -3504,23 +3504,23 @@ mod tests {
 
     #[test]
     fn metal_forward_matches_scalar_on_fixture() {
-        if !chine_metal::probe().available {
+        if !bawley_metal::probe().available {
             assert!(
-                std::env::var("CHINE_REQUIRE_METAL").is_err(),
-                "CHINE_REQUIRE_METAL is set but no Metal device is available"
+                std::env::var("BAWLEY_REQUIRE_METAL").is_err(),
+                "BAWLEY_REQUIRE_METAL is set but no Metal device is available"
             );
             eprintln!("skipping: no Metal device");
             return;
         }
         let (_dir, artifact, plan) = fixture();
-        let mut cpu = ChineCore::new();
+        let mut cpu = BawleyCore::new();
         cpu.load(
             &plan,
             &artifact,
             Some(&serde_json::json!({"kernels": "scalar"})),
         )
         .unwrap();
-        let mut gpu = ChineCore::new();
+        let mut gpu = BawleyCore::new();
         let note = gpu
             .load(
                 &plan,
@@ -3538,7 +3538,7 @@ mod tests {
         // Teacher-forced logits on a fixed sequence (held positions).
         let tokens: Vec<u32> = vec![1, 9, 4, 17, 5, 23];
         let positions = [0u64, 2, 4];
-        let collect = |engine: &mut ChineCore| -> Vec<(u64, Vec<f32>)> {
+        let collect = |engine: &mut BawleyCore| -> Vec<(u64, Vec<f32>)> {
             let mut out = Vec::new();
             {
                 let mut sink = |pos: u64, logits: &[f32]| {
@@ -3612,14 +3612,14 @@ mod tests {
             return;
         }
         let (_dir, artifact, plan) = fixture();
-        let mut cpu = ChineCore::new();
+        let mut cpu = BawleyCore::new();
         cpu.load(
             &plan,
             &artifact,
             Some(&serde_json::json!({"kernels": "scalar", "kv_precision": "f16"})),
         )
         .unwrap();
-        let mut gpu = ChineCore::new();
+        let mut gpu = BawleyCore::new();
         let note = gpu
             .load(
                 &plan,
@@ -3631,7 +3631,7 @@ mod tests {
         assert_eq!(gpu.stats().kv_precision.as_deref(), Some("f16"));
         let tokens: Vec<u32> = vec![1, 9, 4, 17, 5, 23];
         let positions = [1u64, 3, 5];
-        let collect = |engine: &mut ChineCore| -> Vec<Vec<f32>> {
+        let collect = |engine: &mut BawleyCore| -> Vec<Vec<f32>> {
             let mut out = Vec::new();
             {
                 let mut sink = |_: u64, logits: &[f32]| {
@@ -3676,7 +3676,7 @@ mod tests {
             serde_json::json!({"kernels": "metal", "prefill_batch": 4}),
             serde_json::json!({"kernels": "metal", "weight_cache_bytes": 65536}),
         ] {
-            let mut engine = ChineCore::new();
+            let mut engine = BawleyCore::new();
             let err = engine.load(&plan, &artifact, Some(&opts)).unwrap_err();
             assert_eq!(err.code(), ErrorCode::InvalidRequest, "{opts}: {err}");
             assert!(!engine.is_loaded(), "{opts}: nothing is loaded on refusal");
@@ -3688,26 +3688,26 @@ mod tests {
     /// Q8_0 artifact — teacher-forced logits at held positions and greedy
     /// generation — within a registered f32 reduction-order policy.
     /// Debug builds skip it (the CPU oracle is ~10x slower there); run with
-    /// `cargo test --release -p chine-core real_model_metal` and
-    /// CHINE_REAL_GGUF pointing at the pinned artifact.
+    /// `cargo test --release -p bawley-core real_model_metal` and
+    /// BAWLEY_REAL_GGUF pointing at the pinned artifact.
     #[cfg(not(debug_assertions))]
     #[test]
     fn real_model_metal_matches_the_cpu_oracle() {
-        let Ok(gguf) = std::env::var("CHINE_REAL_GGUF") else {
-            eprintln!("skipping: CHINE_REAL_GGUF not set (real-weight label)");
+        let Ok(gguf) = std::env::var("BAWLEY_REAL_GGUF") else {
+            eprintln!("skipping: BAWLEY_REAL_GGUF not set (real-weight label)");
             return;
         };
-        if !chine_metal::probe().available {
+        if !bawley_metal::probe().available {
             assert!(
-                std::env::var("CHINE_REQUIRE_METAL").is_err(),
-                "CHINE_REQUIRE_METAL is set but no Metal device is available"
+                std::env::var("BAWLEY_REQUIRE_METAL").is_err(),
+                "BAWLEY_REQUIRE_METAL is set but no Metal device is available"
             );
             eprintln!("skipping: no Metal device");
             return;
         }
         let path = std::path::PathBuf::from(&gguf);
-        let insp =
-            chine_manifest::gguf::inspect(&path, &chine_manifest::gguf::Limits::default()).unwrap();
+        let insp = bawley_manifest::gguf::inspect(&path, &bawley_manifest::gguf::Limits::default())
+            .unwrap();
         let registry = AdapterRegistry::builtin().unwrap();
         let (cfg, _) = crate::model::resolve(&insp, &registry).unwrap();
         // Fixed in-vocabulary token sequence: the comparison is about
@@ -3721,7 +3721,7 @@ mod tests {
         let artifact = {
             let meta = insp.metadata_hash().unwrap();
             let index = insp.tensor_index_hash().unwrap();
-            chine_backend::ArtifactRef {
+            bawley_backend::ArtifactRef {
                 path: path.display().to_string(),
                 file_bytes: insp.file_len,
                 metadata_hash: meta.as_str().to_string(),
@@ -3734,43 +3734,43 @@ mod tests {
         let payload: u64 = insp.tensors.iter().map(|t| t.byte_size).sum();
         let context = 2048u64;
         let plan = {
-            let mut p = chine_manifest::plan::ExecutionPlan::new_skeleton(
+            let mut p = bawley_manifest::plan::ExecutionPlan::new_skeleton(
                 artifact_artifact_id(),
-                chine_manifest::ids::Id::new("d".repeat(64)).unwrap(),
+                bawley_manifest::ids::Id::new("d".repeat(64)).unwrap(),
                 "qwen3".into(),
             );
-            p.mode = chine_manifest::plan::ExecutionMode::Resident;
-            p.context = chine_manifest::plan::PlanContext::new(context, 64);
-            p.budget.requested_budget = chine_manifest::units::Bytes::parse("2GiB").unwrap();
+            p.mode = bawley_manifest::plan::ExecutionMode::Resident;
+            p.context = bawley_manifest::plan::PlanContext::new(context, 64);
+            p.budget.requested_budget = bawley_manifest::units::Bytes::parse("2GiB").unwrap();
             p.budget.add_reservation(
-                chine_manifest::records::ReserveClass::Weights,
-                chine_manifest::units::Bytes(payload),
+                bawley_manifest::records::ReserveClass::Weights,
+                bawley_manifest::units::Bytes(payload),
             );
             p.budget.add_reservation(
-                chine_manifest::records::ReserveClass::KvState,
-                chine_manifest::units::Bytes(KvState::bytes_for(&cfg, context)),
+                bawley_manifest::records::ReserveClass::KvState,
+                bawley_manifest::units::Bytes(KvState::bytes_for(&cfg, context)),
             );
             p.budget.add_reservation(
-                chine_manifest::records::ReserveClass::Workspaces,
-                chine_manifest::units::Bytes(64 * 1024 * 1024),
+                bawley_manifest::records::ReserveClass::Workspaces,
+                bawley_manifest::units::Bytes(64 * 1024 * 1024),
             );
             p.budget.add_reservation(
-                chine_manifest::records::ReserveClass::IoBuffers,
-                chine_manifest::units::Bytes(16 * 1024 * 1024),
+                bawley_manifest::records::ReserveClass::IoBuffers,
+                bawley_manifest::units::Bytes(16 * 1024 * 1024),
             );
             p.budget.reservation = p.budget.reservation_breakdown.total();
             p.plan_id = p.compute_id().unwrap();
             p
         };
 
-        let mut cpu = ChineCore::new();
+        let mut cpu = BawleyCore::new();
         cpu.load(
             &plan,
             &artifact,
             Some(&serde_json::json!({"kernels": "scalar", "verify_content_hash": false})),
         )
         .unwrap();
-        let mut gpu = ChineCore::new();
+        let mut gpu = BawleyCore::new();
         gpu.load(
             &plan,
             &artifact,
@@ -3780,7 +3780,7 @@ mod tests {
 
         // Teacher-forced logits at held positions.
         let positions: Vec<u64> = vec![(tokens.len() - 1) as u64];
-        let collect = |engine: &mut ChineCore| -> Vec<(u64, Vec<f32>)> {
+        let collect = |engine: &mut BawleyCore| -> Vec<(u64, Vec<f32>)> {
             let mut out = Vec::new();
             {
                 let mut sink = |pos: u64, logits: &[f32]| {
@@ -3837,8 +3837,8 @@ mod tests {
     }
 
     #[cfg(not(debug_assertions))]
-    fn artifact_artifact_id() -> chine_manifest::ids::Id {
-        chine_manifest::ids::Id::new("a".repeat(64)).unwrap()
+    fn artifact_artifact_id() -> bawley_manifest::ids::Id {
+        bawley_manifest::ids::Id::new("a".repeat(64)).unwrap()
     }
 
     #[test]
@@ -3847,7 +3847,7 @@ mod tests {
         // already prepared, a smaller request's KV session is allocated for
         // its own prompt+output need — never for the prepared capacity.
         let (_dir, artifact, plan) = fixture();
-        let mut engine = ChineCore::new();
+        let mut engine = BawleyCore::new();
         engine.load(&plan, &artifact, None).unwrap();
         // Snapshot the geometry so the closure does not hold the engine.
         let cfg = engine.loaded.as_ref().unwrap().weights.cfg.clone();
@@ -3880,7 +3880,7 @@ mod tests {
     #[test]
     fn stop_markers_never_reach_the_visible_stream() {
         let (_dir, artifact, plan) = fixture();
-        let mut engine = ChineCore::new();
+        let mut engine = BawleyCore::new();
         engine.load(&plan, &artifact, None).unwrap();
 
         // Learn the deterministic greedy continuation, then use its own
@@ -3927,7 +3927,7 @@ mod tests {
     #[test]
     fn sampling_policy_from_the_request_is_honored() {
         let (_dir, artifact, plan) = fixture();
-        let mut engine = ChineCore::new();
+        let mut engine = BawleyCore::new();
         engine.load(&plan, &artifact, None).unwrap();
 
         // Greedy stays deterministic regardless of seed.
@@ -3993,7 +3993,7 @@ mod tests {
     #[test]
     fn generation_cancels_at_a_boundary() {
         let (_dir, artifact, plan) = fixture();
-        let mut engine = ChineCore::new();
+        let mut engine = BawleyCore::new();
         engine.load(&plan, &artifact, None).unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
@@ -4014,7 +4014,7 @@ mod tests {
             max_output_tokens: 200,
             stop: vec![],
             seed: 0,
-            sampling: chine_backend::SamplingPolicy::default(),
+            sampling: bawley_backend::SamplingPolicy::default(),
             ignore_eos: false,
             response_format: None,
         };
@@ -4027,7 +4027,7 @@ mod tests {
     #[test]
     fn scoring_returns_vocab_logits_per_position() {
         let (_dir, artifact, plan) = fixture();
-        let mut engine = ChineCore::new();
+        let mut engine = BawleyCore::new();
         engine.load(&plan, &artifact, None).unwrap();
         let tokens = [2u32, 4, 6, 8];
         let mut seen = Vec::new();
@@ -4062,7 +4062,7 @@ mod tests {
     fn streaming_config_changes_evidence_not_numbers() {
         let (_dir, artifact, plan) = fixture();
         let tokens = [3u32, 1, 4, 1, 5];
-        let mut resident = ChineCore::new();
+        let mut resident = BawleyCore::new();
         resident
             .load(
                 &plan,
@@ -4070,7 +4070,7 @@ mod tests {
                 Some(&serde_json::json!({"weight_cache_bytes": 33554432, "block_bytes": 1048576})),
             )
             .unwrap();
-        let mut streamed = ChineCore::new();
+        let mut streamed = BawleyCore::new();
         streamed
             .load(
                 &plan,
@@ -4101,7 +4101,7 @@ mod tests {
     #[test]
     fn governor_trim_epoch_evicts_caches_during_generation() {
         let (_dir, artifact, plan) = fixture();
-        let mut engine = ChineCore::new();
+        let mut engine = BawleyCore::new();
         engine
             .load(
                 &plan,
@@ -4131,7 +4131,7 @@ mod tests {
             max_output_tokens: 8,
             stop: vec![],
             seed: 0,
-            sampling: chine_backend::SamplingPolicy::default(),
+            sampling: bawley_backend::SamplingPolicy::default(),
             ignore_eos: false,
             response_format: None,
         };
@@ -4153,7 +4153,7 @@ mod tests {
     #[test]
     fn shutdown_releases_everything() {
         let (_dir, artifact, plan) = fixture();
-        let mut engine = ChineCore::new();
+        let mut engine = BawleyCore::new();
         engine.load(&plan, &artifact, None).unwrap();
         let _ = run_generate(&mut engine, vec![1], 2);
         engine.shutdown();
@@ -4164,7 +4164,7 @@ mod tests {
     #[test]
     fn structured_json_schema_constraint_produces_valid_conforming_json() {
         let (_dir, artifact, plan) = fixture();
-        let mut engine = ChineCore::new();
+        let mut engine = BawleyCore::new();
         engine.load(&plan, &artifact, None).unwrap();
         let schema = serde_json::json!({
             "type": "object",
@@ -4190,9 +4190,9 @@ mod tests {
             max_output_tokens: 96,
             stop: vec![],
             seed: 42,
-            sampling: chine_backend::SamplingPolicy::default(),
+            sampling: bawley_backend::SamplingPolicy::default(),
             ignore_eos: false,
-            response_format: Some(chine_backend::ResponseFormat::JsonSchema {
+            response_format: Some(bawley_backend::ResponseFormat::JsonSchema {
                 name: "status".into(),
                 schema,
                 strict: true,
@@ -4217,11 +4217,11 @@ mod tests {
 
     #[test]
     fn streamed_moe_executor_loads_and_matches_resident_for_qwen3moe_and_qwen35moe() {
-        if !chine_metal::probe().available {
+        if !bawley_metal::probe().available {
             return;
         }
-        use chine_manifest::records::{ReservationBreakdown, ReserveClass};
-        use chine_manifest::units::MIB;
+        use bawley_manifest::records::{ReservationBreakdown, ReserveClass};
+        use bawley_manifest::units::MIB;
 
         for (arch, cfg) in [
             ("qwen3moe", SyntheticConfig::tiny_qwen3moe()),
@@ -4232,7 +4232,7 @@ mod tests {
             let path = dir.path().join(format!("{arch}.gguf"));
             write_synthetic(&path, &cfg).unwrap();
             let insp =
-                chine_manifest::gguf::inspect(&path, &chine_manifest::gguf::Limits::default())
+                bawley_manifest::gguf::inspect(&path, &bawley_manifest::gguf::Limits::default())
                     .unwrap();
             let artifact = ArtifactRef {
                 path: path.display().to_string(),
@@ -4289,7 +4289,7 @@ mod tests {
                 "kv_precision": "f16",
                 "prefix_cache": false
             });
-            let mut res_core = ChineCore::new();
+            let mut res_core = BawleyCore::new();
             let res_note = res_core
                 .load(
                     &make_plan(ExecutionMode::Resident),
@@ -4301,7 +4301,7 @@ mod tests {
             let (res_outcome, res_text) = run_generate(&mut res_core, vec![3, 7, 11, 19], 6);
             assert_eq!(res_outcome.generated, 6);
 
-            let mut sm_core = ChineCore::new();
+            let mut sm_core = BawleyCore::new();
             let sm_note = sm_core
                 .load(
                     &make_plan(ExecutionMode::StreamedMoe),

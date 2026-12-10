@@ -1,23 +1,23 @@
 [package]
-name = "chine-llamaref"
+name = "bawley-llamaref"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Chine reference backend: pinned llama.cpp via a checked C shim"
+description = "Bawley reference backend: pinned llama.cpp via a checked C shim"
 
 [dependencies]
-chine-manifest.workspace = true
-chine-backend.workspace = true
+bawley-manifest.workspace = true
+bawley-backend.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
-chine-core.workspace = true
+bawley-core.workspace = true
 
 [lints]
 workspace = true

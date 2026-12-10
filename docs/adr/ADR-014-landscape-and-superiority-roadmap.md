@@ -8,7 +8,7 @@ nothing.
 ## Context
 
 Six references reviewed 2026-11-23. Every competitor number below is
-**their published claim at read date**, not a Chine measurement; Chine
+**their published claim at read date**, not a Bawley measurement; Bawley
 rows cite records already in `benchmarks/results/` and
 `docs/certification-matrix.md`.
 
@@ -63,7 +63,7 @@ rows cite records already in `benchmarks/results/` and
   anti-example again. Their split doubles disk usage
   (`delete_original` reclaims it).
 
-**Where Chine is (locally-calibrated, one M3 8 GB, identity rules):**
+**Where Bawley is (locally-calibrated, one M3 8 GB, identity rules):**
 decode and prefill at parity or parity-plus with pinned llama.cpp on five
 pins ≤ 2B (decode paired 0.93–1.11, prefill 92–106%, both Phase 1 bars
 met, the dense 1.7B as the sixth model at 0.990/95%); MTP greedy
@@ -75,7 +75,7 @@ paged/multi-snapshot/SSD caches, KV compression, drafts beyond one MTP
 token, tool calls, Anthropic endpoint, pull; MoE is specified, not
 executing.
 
-**The gap map.** The levers others measurably exploit that Chine has not
+**The gap map.** The levers others measurably exploit that Bawley has not
 measured: (1) drafts at higher accept-length × cost ratios, (2)
 concurrency, (3) cache depth (paged blocks, SSD tiers), (4) long-context
 KV cost, (5) big MoE at 32 GB+ tiers, (6) capacity-class execution of
@@ -166,7 +166,7 @@ rules (rule 6).
 must never silently get the slow path; ours fails closed with a typed
 error); context truncation and free-memory heuristics (Ollama, ADR-012);
 per-model bespoke kernel suites replacing the unified engine (Splash
-pairs each model with its own kernels; Chine keeps one engine and typed
+pairs each model with its own kernels; Bawley keeps one engine and typed
 adapters); remote-code execution (dspark refuses it by default — agreed);
 split-time weight requantization and the all-streaming whole-model
 decode path (airllm's compression option and operating point —
@@ -181,11 +181,11 @@ matched record exists under our identity rules.
   and their own benchmark shapes; each bar above names the shape it must
   beat and the gate that makes it honest.
 - No new public claim arises from this ADR: competitor numbers are
-  theirs (read-dated), Chine numbers were already recorded.
+  theirs (read-dated), Bawley numbers were already recorded.
 - ADR-012's step order is extended, not superseded: step 5 remains;
   its steps 2–3 follow-ups are absorbed into items 2–3 here.
 - The differentiation thesis is explicit: others ship the features with
-  silent fallbacks and unquantified fidelity; Chine ships the same
+  silent fallbacks and unquantified fidelity; Bawley ships the same
   features with losslessness proven, admission exact, and every number
   labeled — on the tier we measure, against the engine they all measure
   against.

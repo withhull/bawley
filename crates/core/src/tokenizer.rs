@@ -1,4 +1,4 @@
-//! Native GGUF tokenizers for Chine:
+//! Native GGUF tokenizers for Bawley:
 //! - Byte-level BPE (`tokenizer.ggml.model = "gpt2"`): verified exact for
 //!   `gpt2`, `gpt-2`, `qwen2`, and `qwen35` pre-tokenizers (byte→unicode
 //!   alphabet, merge-rank BPE, byte-coverage fallback).
@@ -10,14 +10,14 @@
 //! encoder is regression-tested token-for-token against pinned `llama.cpp`.
 //! When an artifact declares an unverified pre-tokenizer (e.g. `llama-bpe`
 //! before qualification), `encode_is_exact()` returns `false` and callers refuse
-//! to approximate it unless `CHINE_LLAMA_LIB` is configured.
+//! to approximate it unless `BAWLEY_LLAMA_LIB` is configured.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 
-use chine_manifest::bytes_alphabet::bytes_to_unicode;
-use chine_manifest::error::{ChineError, ErrorCode, Result};
-use chine_manifest::gguf::{GgufInspection, GgufValue};
+use bawley_manifest::bytes_alphabet::bytes_to_unicode;
+use bawley_manifest::error::{BawleyError, ErrorCode, Result};
+use bawley_manifest::gguf::{GgufInspection, GgufValue};
 
 /// GGUF `tokenizer.ggml.token_type` values (llama.cpp convention).
 pub const TOKEN_TYPE_NORMAL: u8 = 1;
@@ -109,30 +109,30 @@ impl Tokenizer {
             "gpt2" => TokenizerModel::Gpt2,
             "llama" => TokenizerModel::SentencePiece,
             _ => {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::UnsupportedArchitecture,
                     format!(
                         "tokenizer model {model_str:?} is not supported in this build (\"gpt2\" byte-level BPE and \"llama\" SentencePiece BPE only); no text was tokenized"
                     ),
                 )
-                .with_action("Use an artifact with a supported tokenizer, or configure CHINE_LLAMA_LIB."));
+                .with_action("Use an artifact with a supported tokenizer, or configure BAWLEY_LLAMA_LIB."));
             }
         };
 
         let tokens_value = inspection.get("tokenizer.ggml.tokens").ok_or_else(|| {
-            ChineError::new(
+            BawleyError::new(
                 ErrorCode::InvalidArtifact,
                 "artifact embeds no tokenizer.ggml.tokens",
             )
         })?;
         let items = tokens_value.as_array().ok_or_else(|| {
-            ChineError::new(
+            BawleyError::new(
                 ErrorCode::InvalidArtifact,
                 "tokenizer.ggml.tokens is not an array",
             )
         })?;
         if items.is_empty() || items.len() > MAX_VOCAB {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidArtifact,
                 format!("vocabulary size {} is outside 1..={MAX_VOCAB}", items.len()),
             ));
@@ -140,7 +140,7 @@ impl Tokenizer {
         let mut tokens = Vec::with_capacity(items.len());
         for item in items {
             let s = item.as_str().ok_or_else(|| {
-                ChineError::new(
+                BawleyError::new(
                     ErrorCode::InvalidArtifact,
                     "tokenizer.ggml.tokens contains a non-string entry",
                 )
@@ -154,7 +154,7 @@ impl Tokenizer {
             .and_then(|v| v.as_array())
         {
             if types.len() != tokens.len() {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidArtifact,
                     format!(
                         "tokenizer.ggml.token_type has {} entries for {} tokens",
@@ -183,7 +183,7 @@ impl Tokenizer {
             }
             for (rank, item) in list.iter().enumerate() {
                 let Some(s) = item.as_str() else {
-                    return Err(ChineError::new(
+                    return Err(BawleyError::new(
                         ErrorCode::InvalidArtifact,
                         "tokenizer.ggml.merges contains a non-string entry",
                     ));
@@ -206,7 +206,7 @@ impl Tokenizer {
                 .and_then(|v| v.as_array())
             {
                 if score_vals.len() != tokens.len() {
-                    return Err(ChineError::new(
+                    return Err(BawleyError::new(
                         ErrorCode::InvalidArtifact,
                         format!(
                             "tokenizer.ggml.scores has {} entries for {} tokens",
@@ -358,13 +358,13 @@ impl Tokenizer {
     }
 
     /// Disclosed limitation when encoding would not be exact: callers must
-    /// use the llama.cpp reference tokenizer (CHINE_LLAMA_LIB) instead.
+    /// use the llama.cpp reference tokenizer (BAWLEY_LLAMA_LIB) instead.
     pub fn pretokenizer_note(&self) -> Option<String> {
         if self.encode_is_exact() {
             None
         } else {
             Some(format!(
-                "artifact declares pre-tokenizer {:?}; exact encoding requires the llama.cpp reference tokenizer (CHINE_LLAMA_LIB), which this build will use in preference",
+                "artifact declares pre-tokenizer {:?}; exact encoding requires the llama.cpp reference tokenizer (BAWLEY_LLAMA_LIB), which this build will use in preference",
                 self.pretokenizer
             ))
         }
@@ -377,19 +377,19 @@ impl Tokenizer {
     /// exactly as llama.cpp does with `parse_special`.
     pub fn encode(&self, text: &str, add_bos: bool) -> Result<Vec<u32>> {
         if !self.encode_is_exact() {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::UnsupportedArchitecture,
                 format!(
-                    "artifact declares pre-tokenizer {:?}; chine's built-in tokenizer only reproduces verified pre-tokenizers (gpt2, qwen2, qwen35, SentencePiece) exactly and will not approximate this one",
+                    "artifact declares pre-tokenizer {:?}; bawley's built-in tokenizer only reproduces verified pre-tokenizers (gpt2, qwen2, qwen35, SentencePiece) exactly and will not approximate this one",
                     self.pretokenizer
                 ),
             )
             .with_action(
-                "Set CHINE_LLAMA_LIB (scripts/fetch-llama.sh) so encoding uses the pinned llama.cpp reference tokenizer.",
+                "Set BAWLEY_LLAMA_LIB (scripts/fetch-llama.sh) so encoding uses the pinned llama.cpp reference tokenizer.",
             ));
         }
         if !self.byte_coverage {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::UnsupportedArchitecture,
                 "artifact tokenizer lacks full byte coverage; encoding would require substitutions, which are never silent",
             )
@@ -441,7 +441,7 @@ impl Tokenizer {
                         .collect();
                     for piece in self.bpe(mapped) {
                         let id = self.piece_ids.get(piece.as_str()).ok_or_else(|| {
-                            ChineError::new(
+                            BawleyError::new(
                                 ErrorCode::IntegrityFailure,
                                 format!(
                                     "BPE produced piece {piece:?} that is absent from the vocabulary; the tokenizer tables are inconsistent"
@@ -575,7 +575,7 @@ impl Tokenizer {
                     } else if let Some(unk) = self.special.unk {
                         ids.push(unk);
                     } else {
-                        return Err(ChineError::new(
+                        return Err(BawleyError::new(
                             ErrorCode::IntegrityFailure,
                             format!("SentencePiece missing byte fallback for 0x{byte:02X}"),
                         ));
@@ -712,7 +712,7 @@ impl DecodeVocab {
     /// with llama.cpp's piece rules: `▁` is a space, `<0xHH>` byte tokens are
     /// that byte, unknown tokens are `▅`, control tokens are invisible.
     fn from_sentencepiece(inspection: &GgufInspection) -> Result<Self> {
-        let bad = |what: &str| ChineError::new(ErrorCode::InvalidArtifact, what.to_string());
+        let bad = |what: &str| BawleyError::new(ErrorCode::InvalidArtifact, what.to_string());
         let items = inspection
             .get("tokenizer.ggml.tokens")
             .and_then(|v| v.as_array())
@@ -778,7 +778,7 @@ impl DecodeVocab {
         for id in 0..count as u32 {
             bytes.extend_from_slice(&tokenizer.token_bytes(id));
             let end = u32::try_from(bytes.len()).map_err(|_| {
-                ChineError::new(
+                BawleyError::new(
                     ErrorCode::InvalidArtifact,
                     "vocabulary bytes exceed the decode table's u32 offsets",
                 )
@@ -977,7 +977,7 @@ fn pretokenize_cl100k(text: &str, max_digits: usize) -> Vec<String> {
 }
 
 /// Stateful incremental UTF-8 decoder (shared implementation).
-pub use chine_manifest::utf8::Utf8StreamDecoder;
+pub use bawley_manifest::utf8::Utf8StreamDecoder;
 
 /// GPT-2 pre-tokenization. Implemented manually (no regex dependency) to the
 /// canonical pattern:
@@ -1070,7 +1070,7 @@ pub fn pretokenize(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chine_manifest::testing::{synthetic_qwen3_bytes, SyntheticConfig};
+    use bawley_manifest::testing::{synthetic_qwen3_bytes, SyntheticConfig};
 
     #[test]
     fn decode_vocab_matches_the_tokenizer_for_every_id() {
@@ -1096,16 +1096,16 @@ mod tests {
     /// (248,320 entries), with the heap it saves.
     #[test]
     fn decode_vocab_matches_the_pinned_vocabulary_when_available() {
-        let Some(path) = std::env::var("CHINE_QWEN35_GGUF")
+        let Some(path) = std::env::var("BAWLEY_QWEN35_GGUF")
             .ok()
             .map(std::path::PathBuf::from)
             .filter(|p| p.exists())
         else {
-            eprintln!("skipping: CHINE_QWEN35_GGUF not set");
+            eprintln!("skipping: BAWLEY_QWEN35_GGUF not set");
             return;
         };
-        let insp =
-            chine_manifest::gguf::inspect(&path, &chine_manifest::gguf::Limits::default()).unwrap();
+        let insp = bawley_manifest::gguf::inspect(&path, &bawley_manifest::gguf::Limits::default())
+            .unwrap();
         let tok = Tokenizer::from_gguf(&insp).unwrap();
         let vocab = DecodeVocab::from_tokenizer(&tok).unwrap();
         let count = tok.tokens.len() as u32;
@@ -1133,10 +1133,10 @@ mod tests {
     fn fixture_inspection() -> GgufInspection {
         let bytes = synthetic_qwen3_bytes(&SyntheticConfig::tiny_qwen3());
         let mut cursor = std::io::Cursor::new(bytes.clone());
-        chine_manifest::gguf::inspect_reader(
+        bawley_manifest::gguf::inspect_reader(
             &mut cursor,
             bytes.len() as u64,
-            &chine_manifest::gguf::Limits::default(),
+            &bawley_manifest::gguf::Limits::default(),
             None,
         )
         .unwrap()
@@ -1267,10 +1267,10 @@ mod tests {
         }
         let len = bytes.len() as u64;
         let mut cursor = std::io::Cursor::new(bytes);
-        let insp = chine_manifest::gguf::inspect_reader(
+        let insp = bawley_manifest::gguf::inspect_reader(
             &mut cursor,
             len,
-            &chine_manifest::gguf::Limits::default(),
+            &bawley_manifest::gguf::Limits::default(),
             None,
         )
         .unwrap();
@@ -1421,10 +1421,10 @@ mod tests {
         }
         let len = bytes.len() as u64;
         let mut cursor = std::io::Cursor::new(bytes);
-        chine_manifest::gguf::inspect_reader(
+        bawley_manifest::gguf::inspect_reader(
             &mut cursor,
             len,
-            &chine_manifest::gguf::Limits::default(),
+            &bawley_manifest::gguf::Limits::default(),
             None,
         )
         .unwrap()
@@ -1478,7 +1478,7 @@ mod tests {
     fn unverified_pretokenizer_refuses_to_approximate() {
         let mut insp = fixture_inspection();
         insp.metadata.retain(|kv| kv.key != "tokenizer.ggml.pre");
-        insp.metadata.push(chine_manifest::gguf::GgufKv {
+        insp.metadata.push(bawley_manifest::gguf::GgufKv {
             key: "tokenizer.ggml.pre".to_string(),
             value: GgufValue::String("unverified-pre".to_string()),
         });

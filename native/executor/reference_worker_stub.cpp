@@ -1,14 +1,14 @@
 // reference_worker_stub.cpp — compilable reference of the worker ABI.
 //
 // This stub does NOT execute any model. It exists so the ABI stays honest:
-// it compiles against chine_worker_abi.h, refuses profiles whose kernels
+// it compiles against bawley_worker_abi.h, refuses profiles whose kernels
 // are unimplemented, and emits clearly-labeled synthetic tokens, exactly like
 // the Rust reference worker used by this build.
 //
 // Build:  clang++ -std=c++17 -Wall -Wextra -c reference_worker_stub.cpp
 // (see scripts/build.sh for the invocation used in CI-less local checks)
 
-#include "chine_worker_abi.h"
+#include "bawley_worker_abi.h"
 
 #include <atomic>
 #include <chrono>
@@ -37,9 +37,9 @@ int parse_plan_mode(const std::string &plan_json) {
 
 extern "C" {
 
-chine_worker_t *chine_worker_create(const char *plan_json,
+bawley_worker_t *bawley_worker_create(const char *plan_json,
                                           size_t plan_json_len,
-                                          chine_status_t *status) {
+                                          bawley_status_t *status) {
     if (plan_json == nullptr || status == nullptr) {
         if (status) *status = CH_ERR_PLAN;
         return nullptr;
@@ -56,10 +56,10 @@ chine_worker_t *chine_worker_create(const char *plan_json,
         return nullptr;
     }
     *status = CH_OK;
-    return reinterpret_cast<chine_worker_t *>(state);
+    return reinterpret_cast<bawley_worker_t *>(state);
 }
 
-chine_status_t chine_worker_load(chine_worker_t *w, const char **reason_out) {
+bawley_status_t bawley_worker_load(bawley_worker_t *w, const char **reason_out) {
     auto *state = reinterpret_cast<WorkerState *>(w);
     if (state == nullptr) return CH_ERR_INTERNAL;
     state->loaded = true;
@@ -69,9 +69,9 @@ chine_status_t chine_worker_load(chine_worker_t *w, const char **reason_out) {
     return CH_OK;
 }
 
-chine_status_t chine_worker_generate(chine_worker_t *w,
-                                           const chine_generate_params_t *params,
-                                           const chine_callbacks_t *callbacks,
+bawley_status_t bawley_worker_generate(bawley_worker_t *w,
+                                           const bawley_generate_params_t *params,
+                                           const bawley_callbacks_t *callbacks,
                                            uint64_t *committed_out) {
     auto *state = reinterpret_cast<WorkerState *>(w);
     if (state == nullptr || params == nullptr || committed_out == nullptr) {
@@ -111,7 +111,7 @@ chine_status_t chine_worker_generate(chine_worker_t *w,
         int n = std::snprintf(text, sizeof(text), "[ref:%llu]",
                               static_cast<unsigned long long>(i));
         if (callbacks && callbacks->on_token) {
-            chine_status_t rc =
+            bawley_status_t rc =
                 callbacks->on_token(callbacks->ctx, i, text, static_cast<size_t>(n));
             if (rc != CH_OK) {
                 return CH_ERR_CANCELLED;
@@ -122,34 +122,34 @@ chine_status_t chine_worker_generate(chine_worker_t *w,
     return CH_OK;
 }
 
-void chine_worker_cancel(chine_worker_t *w) {
+void bawley_worker_cancel(bawley_worker_t *w) {
     auto *state = reinterpret_cast<WorkerState *>(w);
     if (state) state->cancel.store(true);
 }
 
-void chine_worker_set_paused(chine_worker_t *w, uint32_t paused) {
+void bawley_worker_set_paused(bawley_worker_t *w, uint32_t paused) {
     auto *state = reinterpret_cast<WorkerState *>(w);
     if (state) state->paused.store(paused != 0);
 }
 
-chine_status_t chine_worker_info(const chine_worker_t *w,
-                                       chine_engine_info_t *info_out) {
+bawley_status_t bawley_worker_info(const bawley_worker_t *w,
+                                       bawley_engine_info_t *info_out) {
     if (w == nullptr || info_out == nullptr) return CH_ERR_INTERNAL;
     info_out->engine_name = "reference-test";
     info_out->build_id = "c++-stub";
-    info_out->abi_version = CHINE_ABI_VERSION;
+    info_out->abi_version = BAWLEY_ABI_VERSION;
     info_out->certified = 0;
     return CH_OK;
 }
 
-chine_status_t chine_worker_footprint(const chine_worker_t *w,
+bawley_status_t bawley_worker_footprint(const bawley_worker_t *w,
                                             uint64_t *bytes_out) {
     if (w == nullptr || bytes_out == nullptr) return CH_ERR_INTERNAL;
     *bytes_out = 0; // Unknown: report 0, never guess.
     return CH_OK;
 }
 
-void chine_worker_destroy(chine_worker_t *w) {
+void bawley_worker_destroy(bawley_worker_t *w) {
     auto *state = reinterpret_cast<WorkerState *>(w);
     if (state == nullptr) return;
     state->cancel.store(true);

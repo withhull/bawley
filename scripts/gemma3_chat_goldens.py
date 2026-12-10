@@ -4,7 +4,7 @@ Prompts are rendered with Jinja2 configured the way Hugging Face applies
 chat templates (sandboxed, trim_blocks + lstrip_blocks, loopcontrols,
 `raise_exception`), from the template bytes declared by each pinned GGUF.
 Token ids come from the pinned llama.cpp `llama-tokenize` tool, not from
-Chine's encoder, so the goldens are independent of the code they test.
+Bawley's encoder, so the goldens are independent of the code they test.
 Gemma's tokenizer adds the model-default BOS itself, and the template
 emits the `<bos>` spelling, so the spelling is stripped before
 tokenizing — every golden carries exactly one BOS (id 2), which is what

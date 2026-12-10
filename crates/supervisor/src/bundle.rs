@@ -20,16 +20,16 @@
 
 use std::path::Path;
 
-use chine_backend::{ResponseFormat, SamplingPolicy};
-use chine_manifest::chat::{
+use bawley_backend::{ResponseFormat, SamplingPolicy};
+use bawley_manifest::chat::{
     GEMMA3_BOS, GEMMA3_CHAT_TEMPLATE, GEMMA3_END_OF_TURN, GEMMA3_START_OF_TURN, LLAMA32_BOS,
     LLAMA32_CHAT_TEMPLATE, LLAMA32_END_HEADER, LLAMA32_EOT, LLAMA32_START_HEADER,
     QWEN35_CHAT_TEMPLATE_0_8B, QWEN35_CHAT_TEMPLATE_2B, QWEN35_THINK_END, QWEN35_THINK_START,
     QWEN3_CHAT_TEMPLATE, QWEN3_IM_END, QWEN3_IM_START,
 };
-use chine_manifest::error::{ChineError, ErrorCode, Result};
-use chine_manifest::ids::Id;
-use chine_manifest::records::ModelArtifact;
+use bawley_manifest::error::{BawleyError, ErrorCode, Result};
+use bawley_manifest::ids::Id;
+use bawley_manifest::records::ModelArtifact;
 
 use crate::tokenization::{open_encoder, ArtifactEncoder};
 
@@ -310,8 +310,8 @@ fn py_strip(s: &str) -> &str {
     s.trim_matches(|c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c))
 }
 
-fn template_refusal(message: &str) -> ChineError {
-    ChineError::new(
+fn template_refusal(message: &str) -> BawleyError {
+    BawleyError::new(
         ErrorCode::InvalidRequest,
         format!("the model's chat template rejects this conversation: {message}"),
     )
@@ -483,9 +483,9 @@ fn render_gemma3(messages: &[ChatMessageSpec], tools: &[ToolSpec]) -> Result<Str
             .iter()
             .any(|m| m.role == ChatRole::Tool || !m.tool_calls.is_empty())
     {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::InvalidRequest,
-            "chat template 'gemma3-turns' declares no tool-call syntax; Chine never injects tool prompts into templates without declared tool support",
+            "chat template 'gemma3-turns' declares no tool-call syntax; Bawley never injects tool prompts into templates without declared tool support",
         )
         .with_action(
             "Use a model whose declared chat template supports tools (for example Qwen3 or Qwen3.5), or omit tools.",
@@ -653,14 +653,14 @@ pub struct ModelBundle {
 
 impl ModelBundle {
     /// Open the bundle for an installed artifact.
-    pub fn open(layout: &chine_store::StoreLayout, artifact: &ModelArtifact) -> Result<Self> {
+    pub fn open(layout: &bawley_store::StoreLayout, artifact: &ModelArtifact) -> Result<Self> {
         let path = layout.artifact_payload_path(&artifact.artifact_id);
         Self::open_path(&path, &artifact.artifact_id)
     }
 
     /// Open the bundle for an artifact payload path.
     pub fn open_path(path: &Path, artifact_id: &Id) -> Result<Self> {
-        let insp = chine_manifest::gguf::inspect(path, &chine_manifest::gguf::Limits::default())?;
+        let insp = bawley_manifest::gguf::inspect(path, &bawley_manifest::gguf::Limits::default())?;
         let encoder = open_encoder(path, None)?;
         let declared = insp
             .get_str("tokenizer.chat_template")
@@ -717,7 +717,7 @@ impl ModelBundle {
                 ),
                 None => "the artifact declares no tokenizer.chat_template".to_string(),
             };
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::UnsupportedArchitecture,
                 format!("chat completion is unavailable: {detail}"),
             )
@@ -961,7 +961,7 @@ impl RequestSpec {
         context_total: u64,
     ) -> Result<Self> {
         if messages.is_empty() {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "messages must not be empty",
             ));
@@ -1025,7 +1025,7 @@ impl RequestSpec {
     /// tokens, and prompt + output must fit the admitted context.
     fn validate_allowance(&self, context_total: u64) -> Result<()> {
         if self.max_output_tokens == 0 {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 "max_tokens must be positive",
             ));
@@ -1052,13 +1052,13 @@ pub fn check_allowance(
     context_total: u64,
 ) -> Result<()> {
     if prompt_tokens == 0 {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::InvalidRequest,
             "the prompt tokenizes to zero tokens",
         ));
     }
     if prompt_tokens + max_output_tokens > context_total {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::ContextExceedsBudget,
             format!(
                 "prompt ({prompt_tokens} tokens) plus max_tokens ({max_output_tokens}) exceeds the admitted context of {context_total} tokens"
@@ -1079,9 +1079,9 @@ mod tests {
 
     fn bundle_from_fixture(dir: &tempfile::TempDir) -> ModelBundle {
         let path = dir.path().join("f.gguf");
-        chine_manifest::testing::write_synthetic(
+        bawley_manifest::testing::write_synthetic(
             &path,
-            &chine_manifest::testing::SyntheticConfig::tiny_qwen3(),
+            &bawley_manifest::testing::SyntheticConfig::tiny_qwen3(),
         )
         .unwrap();
         ModelBundle::open_path(&path, &Id::new("a".repeat(64)).unwrap()).unwrap()
@@ -1093,13 +1093,13 @@ mod tests {
         // stays valid, recognition (byte-exact) must fail.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("f.gguf");
-        chine_manifest::testing::write_synthetic(
+        bawley_manifest::testing::write_synthetic(
             &path,
-            &chine_manifest::testing::SyntheticConfig::tiny_qwen3(),
+            &bawley_manifest::testing::SyntheticConfig::tiny_qwen3(),
         )
         .unwrap();
         let mut bytes = std::fs::read(&path).unwrap();
-        let template = chine_manifest::chat::QWEN3_CHAT_TEMPLATE.as_bytes();
+        let template = bawley_manifest::chat::QWEN3_CHAT_TEMPLATE.as_bytes();
         let at = bytes
             .windows(template.len())
             .position(|w| w == template)
@@ -1206,7 +1206,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                chine_manifest::ids::sha256_hex(template.as_bytes()),
+                bawley_manifest::ids::sha256_hex(template.as_bytes()),
                 sha,
                 "pinned template bytes"
             );
@@ -1237,10 +1237,10 @@ mod tests {
     #[test]
     fn qwen35_reference_token_ids_are_reproduced_when_the_pinned_library_is_configured() {
         let (Ok(_lib), Ok(gguf)) = (
-            std::env::var("CHINE_LLAMA_LIB"),
-            std::env::var("CHINE_QWEN35_GGUF"),
+            std::env::var("BAWLEY_LLAMA_LIB"),
+            std::env::var("BAWLEY_QWEN35_GGUF"),
         ) else {
-            eprintln!("skipping: set CHINE_LLAMA_LIB and CHINE_QWEN35_GGUF");
+            eprintln!("skipping: set BAWLEY_LLAMA_LIB and BAWLEY_QWEN35_GGUF");
             return;
         };
         let path = std::path::PathBuf::from(gguf);
@@ -1267,7 +1267,7 @@ mod tests {
     #[test]
     fn gemma3_renderer_matches_the_jinja2_goldens() {
         assert_eq!(
-            chine_manifest::ids::sha256_hex(GEMMA3_CHAT_TEMPLATE.as_bytes()),
+            bawley_manifest::ids::sha256_hex(GEMMA3_CHAT_TEMPLATE.as_bytes()),
             "7de1c58e208eda46e9c7f86397df37ec49883aeece39fb961e0a6b24088dd3c4",
             "pinned template bytes"
         );
@@ -1312,11 +1312,11 @@ mod tests {
     /// golden conversation, including the single template-emitted BOS.
     #[test]
     fn gemma3_reference_token_ids_are_reproduced_when_the_pinned_library_is_configured() {
-        let gguf = ["CHINE_GEMMA3_GGUF", "CHINE_GEMMA3_Q40_GGUF"]
+        let gguf = ["BAWLEY_GEMMA3_GGUF", "BAWLEY_GEMMA3_Q40_GGUF"]
             .iter()
             .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()));
-        let (Ok(_lib), Some(gguf)) = (std::env::var("CHINE_LLAMA_LIB"), gguf) else {
-            eprintln!("skipping: set CHINE_LLAMA_LIB and CHINE_GEMMA3_GGUF (or _Q40_)");
+        let (Ok(_lib), Some(gguf)) = (std::env::var("BAWLEY_LLAMA_LIB"), gguf) else {
+            eprintln!("skipping: set BAWLEY_LLAMA_LIB and BAWLEY_GEMMA3_GGUF (or _Q40_)");
             return;
         };
         let path = std::path::PathBuf::from(gguf);
@@ -1356,10 +1356,10 @@ mod tests {
     #[test]
     fn reference_token_ids_are_reproduced_when_the_pinned_library_is_configured() {
         let (Ok(_lib), Ok(gguf)) = (
-            std::env::var("CHINE_LLAMA_LIB"),
-            std::env::var("CHINE_REAL_GGUF"),
+            std::env::var("BAWLEY_LLAMA_LIB"),
+            std::env::var("BAWLEY_REAL_GGUF"),
         ) else {
-            eprintln!("skipping: set CHINE_LLAMA_LIB and CHINE_REAL_GGUF");
+            eprintln!("skipping: set BAWLEY_LLAMA_LIB and BAWLEY_REAL_GGUF");
             return;
         };
         let path = std::path::PathBuf::from(gguf);

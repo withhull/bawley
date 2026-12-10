@@ -1,4 +1,4 @@
-//! ChineCore Metal path: typed Rust handles over the narrow ChineCore–Metal C
+//! BawleyCore Metal path: typed Rust handles over the narrow BawleyCore–Metal C
 //! ABI (ADR-007).
 //!
 //! One `MetalContext` owns one device, one command queue, and the compiled
@@ -17,7 +17,7 @@
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::sync::{Arc, Mutex};
 
-use chine_manifest::error::{ChineError, ErrorCode, Result};
+use bawley_manifest::error::{BawleyError, ErrorCode, Result};
 
 /// The MSL source shipped with this revision, compiled at context creation.
 pub const KERNELS_MSL: &str = include_str!("../../../native/metal/kernels.metal");
@@ -1359,7 +1359,7 @@ fn err_text(buf: &[c_char]) -> String {
     }
 }
 
-fn metal_error(code: c_int, text: String, context: &str) -> ChineError {
+fn metal_error(code: c_int, text: String, context: &str) -> BawleyError {
     #[cfg(target_os = "macos")]
     let mapped = match code {
         imp::CH_METAL_ERR_NO_DEVICE => ErrorCode::Unavailable,
@@ -1371,7 +1371,7 @@ fn metal_error(code: c_int, text: String, context: &str) -> ChineError {
     };
     #[cfg(not(target_os = "macos"))]
     let (mapped, _) = (ErrorCode::Unavailable, code);
-    ChineError::new(mapped, format!("Metal {context}: {text}"))
+    BawleyError::new(mapped, format!("Metal {context}: {text}"))
 }
 
 /// Bytes of scratch [`MetalContext::argmax_f32`] needs (64 value/index
@@ -1398,7 +1398,7 @@ impl MetalContext {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = msl_source;
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::Unavailable,
                 "Metal contexts are only available on macOS",
             ));
@@ -1406,7 +1406,7 @@ impl MetalContext {
         #[cfg(target_os = "macos")]
         {
             let source = CString::new(msl_source).map_err(|_| {
-                ChineError::new(ErrorCode::InvalidRequest, "MSL source contains a NUL byte")
+                BawleyError::new(ErrorCode::InvalidRequest, "MSL source contains a NUL byte")
             })?;
             let mut err = [0 as c_char; ERR_CAP];
             // SAFETY: source is a valid NUL-terminated string; err points to
@@ -1594,7 +1594,7 @@ impl MetalContext {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = (bytes, shared);
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::Unavailable,
                 "Metal buffers are only available on macOS",
             ));
@@ -1602,7 +1602,7 @@ impl MetalContext {
         #[cfg(target_os = "macos")]
         {
             if bytes == 0 {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidRequest,
                     "zero-length Metal buffers are refused (allocation must be explicit)",
                 ));
@@ -1641,7 +1641,7 @@ impl MetalContext {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = op;
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::Unavailable,
                 format!("Metal {name} is only available on macOS"),
             ));
@@ -5025,7 +5025,7 @@ impl MetalContext {
 
     fn check_owned(&self, buffer: &MetalBuffer, name: &str) -> Result<()> {
         if !Arc::ptr_eq(&self.inner, &buffer.ctx) {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 format!("Metal {name} buffer belongs to a different context"),
             ));
@@ -5080,7 +5080,7 @@ impl MetalBuffer {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = (offset, len);
-            return Err(ChineError::new(ErrorCode::Unavailable, "no Metal"));
+            return Err(BawleyError::new(ErrorCode::Unavailable, "no Metal"));
         }
         #[cfg(target_os = "macos")]
         {
@@ -5108,7 +5108,7 @@ impl MetalBuffer {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = (offset, data);
-            return Err(ChineError::new(ErrorCode::Unavailable, "no Metal"));
+            return Err(BawleyError::new(ErrorCode::Unavailable, "no Metal"));
         }
         #[cfg(target_os = "macos")]
         {
@@ -5138,7 +5138,7 @@ impl MetalBuffer {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = (offset, dst);
-            return Err(ChineError::new(ErrorCode::Unavailable, "no Metal"));
+            return Err(BawleyError::new(ErrorCode::Unavailable, "no Metal"));
         }
         #[cfg(target_os = "macos")]
         {
@@ -5177,7 +5177,7 @@ impl MetalBuffer {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = (offset, dst, completed_target);
-            return Err(ChineError::new(ErrorCode::Unavailable, "no Metal"));
+            return Err(BawleyError::new(ErrorCode::Unavailable, "no Metal"));
         }
         #[cfg(target_os = "macos")]
         {

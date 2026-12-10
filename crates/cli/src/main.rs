@@ -1,4 +1,4 @@
-//! Chine command line interface.
+//! Bawley command line interface.
 //!
 //! Exit codes: 0 success, 1 typed failure (printed to stderr with a safe next
 //! action), 2 usage error (clap), 130 interrupted.
@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::{Parser, Subcommand};
 
-use chine_manifest::error::ChineError;
+use bawley_manifest::error::BawleyError;
 
 /// Set by the SIGINT handler.
 pub static INTERRUPTED: AtomicBool = AtomicBool::new(false);
@@ -35,7 +35,7 @@ pub fn install_sigint_handler() {
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "chine",
+    name = "bawley",
     version,
     about = "Run Qwen, Llama, Gemma, Mistral, and other open-weight models locally on Apple Silicon Macs.",
     propagate_version = true
@@ -45,8 +45,8 @@ struct Cli {
     #[arg(long, global = true)]
     json: bool,
 
-    /// Data directory (defaults to ~/Library/Application Support/Chine).
-    #[arg(long, global = true, env = "CHINE_DATA_DIR", hide_env_values = true)]
+    /// Data directory (defaults to ~/Library/Application Support/Bawley).
+    #[arg(long, global = true, env = "BAWLEY_DATA_DIR", hide_env_values = true)]
     data_dir: Option<PathBuf>,
 
     #[command(subcommand)]
@@ -126,20 +126,20 @@ enum Cmd {
         model: String,
     },
 
-    /// Show currently loaded models on a running local `chine serve` daemon.
+    /// Show currently loaded models on a running local `bawley serve` daemon.
     Ps {
-        /// Loopback port of the running `chine serve` instance.
-        #[arg(long, default_value_t = chine_supervisor::api::DEFAULT_PORT)]
+        /// Loopback port of the running `bawley serve` instance.
+        #[arg(long, default_value_t = bawley_supervisor::api::DEFAULT_PORT)]
         port: u16,
     },
 
-    /// Unload a model (or all idle models) from a running local `chine serve` daemon.
+    /// Unload a model (or all idle models) from a running local `bawley serve` daemon.
     #[command(visible_alias = "stop")]
     Unload {
         /// Alias or artifact id to unload; omit to unload every idle loaded model.
         model: Option<String>,
-        /// Loopback port of the running `chine serve` instance.
-        #[arg(long, default_value_t = chine_supervisor::api::DEFAULT_PORT)]
+        /// Loopback port of the running `bawley serve` instance.
+        #[arg(long, default_value_t = bawley_supervisor::api::DEFAULT_PORT)]
         port: u16,
     },
 
@@ -175,10 +175,10 @@ enum Cmd {
         /// Total sequence allowance in tokens.
         #[arg(long, default_value_t = 2048)]
         context: u64,
-        /// Backend: chinecore (default; Metal on Apple Silicon).
+        /// Backend: bawleycore (default; Metal on Apple Silicon).
         #[arg(long)]
         engine: Option<String>,
-        /// Kernel implementation for chinecore: auto, scalar, neon, metal.
+        /// Kernel implementation for bawleycore: auto, scalar, neon, metal.
         #[arg(long)]
         kernels: Option<String>,
         /// Declared KV cache precision (f16, f32, or q8_0 on Metal).
@@ -214,13 +214,13 @@ enum Cmd {
         /// Accept the reference test engine (synthetic output).
         #[arg(long)]
         allow_test_engine: bool,
-        /// Backend: chinecore (default; Metal on Apple Silicon), llama, or reference-test.
+        /// Backend: bawleycore (default; Metal on Apple Silicon), llama, or reference-test.
         #[arg(long)]
         engine: Option<String>,
-        /// Kernel implementation for chinecore: auto, scalar, neon, metal.
+        /// Kernel implementation for bawleycore: auto, scalar, neon, metal.
         #[arg(long)]
         kernels: Option<String>,
-        /// ChineCore speculative greedy decoding with the artifact's MTP head.
+        /// BawleyCore speculative greedy decoding with the artifact's MTP head.
         #[arg(long)]
         speculative: bool,
         /// Universal drafter-free n-gram prompt-lookup speculative greedy decoding.
@@ -273,7 +273,7 @@ enum Cmd {
         /// refused.
         #[arg(long)]
         allow_test_engine: bool,
-        /// Backend: chinecore (default; uses Metal kernels on Apple Silicon),
+        /// Backend: bawleycore (default; uses Metal kernels on Apple Silicon),
         /// llama (pinned llama.cpp reference), or reference-test ('isolated',
         /// requires --allow-test-engine). 'in-process' is a debugging placement
         /// for the reference test engine.
@@ -286,16 +286,16 @@ enum Cmd {
         /// never for arithmetic diagnostics). Requires --engine llama.
         #[arg(long)]
         gpu_layers: Option<i32>,
-        /// Kernel implementation for chinecore: auto (default; Metal on Apple
+        /// Kernel implementation for bawleycore: auto (default; Metal on Apple
         /// Silicon, NEON on CPU), scalar (force the reference kernels), neon, metal.
         #[arg(long)]
         kernels: Option<String>,
-        /// Weight-block storage for chinecore: auto (default; map when
+        /// Weight-block storage for bawleycore: auto (default; map when
         /// possible), mapped (require zero-copy views), owned (copied
         /// bounded buffers).
         #[arg(long)]
         storage: Option<String>,
-        /// ChineCore speculative greedy decoding with the artifact's MTP
+        /// BawleyCore speculative greedy decoding with the artifact's MTP
         /// head (ADR-012 step 3): greedy output is token-identical to plain
         /// decoding; refused for artifacts without an MTP block.
         #[arg(long)]
@@ -314,12 +314,12 @@ enum Cmd {
 
     /// Serve the local API on loopback.
     Serve {
-        #[arg(long, default_value_t = chine_supervisor::api::DEFAULT_PORT)]
+        #[arg(long, default_value_t = bawley_supervisor::api::DEFAULT_PORT)]
         port: u16,
         /// Accept the reference test engine for incoming requests.
         #[arg(long)]
         allow_test_engine: bool,
-        /// Backend: chinecore (default; uses Metal kernels on Apple Silicon),
+        /// Backend: bawleycore (default; uses Metal kernels on Apple Silicon),
         /// llama, or reference-test ('isolated', requires --allow-test-engine).
         #[arg(long)]
         engine: Option<String>,
@@ -343,16 +343,16 @@ enum Cmd {
         /// never for arithmetic diagnostics). Requires --engine llama.
         #[arg(long)]
         gpu_layers: Option<i32>,
-        /// Kernel implementation for chinecore: auto (default; Metal on Apple
+        /// Kernel implementation for bawleycore: auto (default; Metal on Apple
         /// Silicon, NEON on CPU), scalar (force the reference kernels), neon, metal.
         #[arg(long)]
         kernels: Option<String>,
-        /// Weight-block storage for chinecore: auto (default; map when
+        /// Weight-block storage for bawleycore: auto (default; map when
         /// possible), mapped (require zero-copy views), owned (copied
         /// bounded buffers).
         #[arg(long)]
         storage: Option<String>,
-        /// ChineCore speculative greedy decoding with the artifact's MTP
+        /// BawleyCore speculative greedy decoding with the artifact's MTP
         /// head (ADR-012 step 3): greedy output is token-identical to plain
         /// decoding; refused for artifacts without an MTP block.
         #[arg(long)]
@@ -389,7 +389,7 @@ enum Cmd {
     },
 
     /// Verify equivalence: identical token IDs through resident and
-    /// forced-streaming chinecore configurations, comparing teacher-forced
+    /// forced-streaming bawleycore configurations, comparing teacher-forced
     /// logits and generated text (ADR-005).
     Verify {
         /// Alias or artifact id.
@@ -408,7 +408,7 @@ enum Cmd {
         generate: u64,
         /// Compare against the pinned llama.cpp reference backend instead of
         /// the resident/streamed scheduling comparison (requires
-        /// CHINE_LLAMA_LIB; see scripts/fetch-llama.sh).
+        /// BAWLEY_LLAMA_LIB; see scripts/fetch-llama.sh).
         #[arg(long)]
         reference: bool,
         /// Override the registered logit tolerance for --reference
@@ -416,14 +416,14 @@ enum Cmd {
         /// 5e-2 for F16/F32, 5e-1 for Q8_0).
         #[arg(long, default_value_t = 0.0)]
         tolerance: f64,
-        /// ChineCore numerical profile for --reference comparisons:
+        /// BawleyCore numerical profile for --reference comparisons:
         /// "llama-cpu" (mirrors pinned llama.cpp CPU kernels; default) or
         /// "oracle-f32" (scalar FP32 reference, no activation
         /// quantization). With --kernels metal, "metal-f16-act" (batched
         /// prefill GEMMs stage operands as half, llama.cpp kernel_mul_mm
         /// numerics; the engine's default) or "oracle-f32" apply.
         #[arg(long, default_value = "llama-cpu")]
-        chinecore_profile: String,
+        bawleycore_profile: String,
         /// KV cache precision for both sides in --reference comparisons:
         /// "f16" (matches llama.cpp's default) or "f32".
         #[arg(long, default_value = "f16")]
@@ -461,18 +461,18 @@ enum Cmd {
         context: u64,
         #[arg(long)]
         allow_test_engine: bool,
-        /// Backend selection: reference-test (default) or chinecore.
+        /// Backend selection: reference-test (default) or bawleycore.
         #[arg(long, default_value = "isolated")]
         engine: String,
         /// llama.cpp GPU offload layers (Metal performance baseline ONLY;
         /// never for arithmetic diagnostics). Requires --engine llama.
         #[arg(long)]
         gpu_layers: Option<i32>,
-        /// Kernel implementation for chinecore: auto (default; Metal on Apple
+        /// Kernel implementation for bawleycore: auto (default; Metal on Apple
         /// Silicon, NEON on CPU), scalar (force the reference kernels), neon, metal.
         #[arg(long)]
         kernels: Option<String>,
-        /// Weight-block storage for chinecore: auto (default; map when
+        /// Weight-block storage for bawleycore: auto (default; map when
         /// possible), mapped (require zero-copy views), owned (copied
         /// bounded buffers).
         #[arg(long)]
@@ -488,7 +488,7 @@ enum Cmd {
         /// is not meaningful).
         #[arg(long)]
         ignore_eos: bool,
-        /// ChineCore speculative greedy decoding with the artifact's MTP
+        /// BawleyCore speculative greedy decoding with the artifact's MTP
         /// head (ADR-012 step 3): greedy output is token-identical to plain
         /// decoding; refused for artifacts without an MTP block.
         #[arg(long)]
@@ -505,8 +505,8 @@ enum Cmd {
     Stats {
         /// Alias or artifact id.
         model: String,
-        /// Backend: chinecore (default) or llama.
-        #[arg(long, default_value = "chinecore")]
+        /// Backend: bawleycore (default) or llama.
+        #[arg(long, default_value = "bawleycore")]
         engine: String,
         /// Probe tokens to process before reporting.
         #[arg(long, default_value_t = 3)]
@@ -531,7 +531,7 @@ enum Cmd {
     WorkerReference {
         #[arg(long)]
         socket: PathBuf,
-        /// Backend: reference-test or chinecore.
+        /// Backend: reference-test or bawleycore.
         #[arg(long, default_value = "reference-test")]
         engine: String,
     },
@@ -560,7 +560,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn print_error(e: &ChineError, json: bool) {
+fn print_error(e: &BawleyError, json: bool) {
     if json {
         eprintln!(
             "{}",

@@ -84,11 +84,11 @@ impl SignalSource for MacSignalSource {
     }
 
     fn footprint_of(&self, pid: i32) -> Option<u64> {
-        chine_planner::device::physical_footprint_of(pid)
+        bawley_planner::device::physical_footprint_of(pid)
     }
 
     fn compressor_bytes(&self) -> Option<u64> {
-        chine_planner::device::compressor_bytes()
+        bawley_planner::device::compressor_bytes()
     }
 
     fn low_power_mode(&self) -> Option<bool> {

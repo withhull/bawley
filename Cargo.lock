@@ -53,6 +53,122 @@ dependencies = [
 ]
 
 [[package]]
+name = "bawley-backend"
+version = "0.2.0"
+dependencies = [
+ "bawley-manifest",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "bawley-cli"
+version = "0.2.0"
+dependencies = [
+ "bawley-backend",
+ "bawley-core",
+ "bawley-llamaref",
+ "bawley-manifest",
+ "bawley-planner",
+ "bawley-store",
+ "bawley-supervisor",
+ "clap",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
+name = "bawley-core"
+version = "0.2.0"
+dependencies = [
+ "bawley-backend",
+ "bawley-manifest",
+ "bawley-metal",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "bawley-llamaref"
+version = "0.2.0"
+dependencies = [
+ "bawley-backend",
+ "bawley-core",
+ "bawley-manifest",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "bawley-manifest"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "bawley-metal"
+version = "0.2.0"
+dependencies = [
+ "bawley-manifest",
+ "cc",
+ "tempfile",
+]
+
+[[package]]
+name = "bawley-planner"
+version = "0.2.0"
+dependencies = [
+ "bawley-manifest",
+ "libc",
+ "objc2",
+ "objc2-foundation",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "bawley-store"
+version = "0.2.0"
+dependencies = [
+ "bawley-manifest",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
+name = "bawley-supervisor"
+version = "0.2.0"
+dependencies = [
+ "bawley-backend",
+ "bawley-core",
+ "bawley-llamaref",
+ "bawley-manifest",
+ "bawley-planner",
+ "bawley-store",
+ "libc",
+ "objc2-foundation",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -91,122 +207,6 @@ name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
-
-[[package]]
-name = "chine-backend"
-version = "0.2.0"
-dependencies = [
- "chine-manifest",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "chine-cli"
-version = "0.2.0"
-dependencies = [
- "chine-backend",
- "chine-core",
- "chine-llamaref",
- "chine-manifest",
- "chine-planner",
- "chine-store",
- "chine-supervisor",
- "clap",
- "libc",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
-]
-
-[[package]]
-name = "chine-core"
-version = "0.2.0"
-dependencies = [
- "chine-backend",
- "chine-manifest",
- "chine-metal",
- "libc",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "chine-llamaref"
-version = "0.2.0"
-dependencies = [
- "chine-backend",
- "chine-core",
- "chine-manifest",
- "libc",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "chine-manifest"
-version = "0.2.0"
-dependencies = [
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror",
-]
-
-[[package]]
-name = "chine-metal"
-version = "0.2.0"
-dependencies = [
- "cc",
- "chine-manifest",
- "tempfile",
-]
-
-[[package]]
-name = "chine-planner"
-version = "0.2.0"
-dependencies = [
- "chine-manifest",
- "libc",
- "objc2",
- "objc2-foundation",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "chine-store"
-version = "0.2.0"
-dependencies = [
- "chine-manifest",
- "libc",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
-]
-
-[[package]]
-name = "chine-supervisor"
-version = "0.2.0"
-dependencies = [
- "chine-backend",
- "chine-core",
- "chine-llamaref",
- "chine-manifest",
- "chine-planner",
- "chine-store",
- "libc",
- "objc2-foundation",
- "serde",
- "serde_json",
- "tempfile",
-]
 
 [[package]]
 name = "clap"

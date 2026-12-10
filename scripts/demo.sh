@@ -7,17 +7,17 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-BIN="$PWD/target/debug/chine"
+BIN="$PWD/target/debug/bawley"
 if [ ! -x "$BIN" ]; then
     cargo build --workspace
 fi
 
 WORK="$(mktemp -d)"
-export CHINE_DATA_DIR="$WORK/store"
+export BAWLEY_DATA_DIR="$WORK/store"
 FIXTURE="$WORK/tiny-qwen3.gguf"
 
 echo "### generate a tiny fixture (fixture proves code paths, not model behavior)"
-cargo run -q -p chine-manifest --example gen_fixture -- "$FIXTURE"
+cargo run -q -p bawley-manifest --example gen_fixture -- "$FIXTURE"
 
 echo
 echo "### doctor"
@@ -44,8 +44,8 @@ echo "### run with --allow-test-engine (synthetic output, isolated worker)"
 "$BIN" run local-model --prompt "hello" --max-output 6 --allow-test-engine
 
 echo
-echo "### run with --engine chinecore (experimental executor: real weights, scalar kernels)"
-"$BIN" run local-model --prompt "hello core" --max-output 6 --engine chinecore
+echo "### run with --engine bawleycore (experimental executor: real weights, scalar kernels)"
+"$BIN" run local-model --prompt "hello core" --max-output 6 --engine bawleycore
 
 echo
 echo "### verify: resident vs forced-streaming equivalence (bit-exact logits, evictions proven)"
@@ -55,7 +55,7 @@ echo
 echo "### pack, bench, cache"
 "$BIN" pack local-model
 "$BIN" bench local-model --input 64 --output 32 --repetitions 1 --allow-test-engine
-"$BIN" bench local-model --input 32 --output 16 --repetitions 1 --engine chinecore
+"$BIN" bench local-model --input 32 --output 16 --repetitions 1 --engine bawleycore
 "$BIN" cache list
 "$BIN" cache prune --dry-run
 

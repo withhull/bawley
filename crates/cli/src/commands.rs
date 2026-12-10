@@ -11,18 +11,18 @@ use crate::CacheCmd;
 use crate::Cmd;
 use crate::INTERRUPTED;
 
-use chine_manifest::error::{ChineError, ErrorCode, Result};
-use chine_manifest::gguf::{self, GgufValue};
-use chine_manifest::records::CapabilityStatusKind;
-use chine_manifest::units::Bytes;
-use chine_planner::device;
-use chine_store::aliases;
-use chine_store::cache;
-use chine_store::import::{import_local, ImportOptions};
-use chine_store::layout::StoreLayout;
-use chine_store::pack::{pack_artifact, PackOptions};
-use chine_supervisor::bench::{format_summary, run_and_record, BenchOptions};
-use chine_supervisor::runtime::{EngineMode, RunEvent, Runtime, RuntimeOptions};
+use bawley_manifest::error::{BawleyError, ErrorCode, Result};
+use bawley_manifest::gguf::{self, GgufValue};
+use bawley_manifest::records::CapabilityStatusKind;
+use bawley_manifest::units::Bytes;
+use bawley_planner::device;
+use bawley_store::aliases;
+use bawley_store::cache;
+use bawley_store::import::{import_local, ImportOptions};
+use bawley_store::layout::StoreLayout;
+use bawley_store::pack::{pack_artifact, PackOptions};
+use bawley_supervisor::bench::{format_summary, run_and_record, BenchOptions};
+use bawley_supervisor::runtime::{EngineMode, RunEvent, Runtime, RuntimeOptions};
 
 pub const DEFAULT_PRUNE_AGE_SECS: u64 = 3600;
 
@@ -220,7 +220,7 @@ pub fn dispatch(cmd: &Cmd, json: bool, data_dir: Option<&Path>) -> Result<ExitCo
             generate,
             reference,
             tolerance,
-            chinecore_profile,
+            bawleycore_profile,
             kv_precision,
             held_out,
             kernels,
@@ -233,7 +233,7 @@ pub fn dispatch(cmd: &Cmd, json: bool, data_dir: Option<&Path>) -> Result<ExitCo
             *generate,
             *reference,
             *tolerance,
-            chinecore_profile,
+            bawleycore_profile,
             kv_precision,
             *held_out,
             kernels.as_deref(),
@@ -298,20 +298,22 @@ pub fn dispatch(cmd: &Cmd, json: bool, data_dir: Option<&Path>) -> Result<ExitCo
             CacheCmd::Prune { dry_run } => cache_prune(*dry_run, json, data_dir),
         },
         Cmd::WorkerReference { socket, engine } => {
-            let kind = match chine_backend::BackendId::parse(engine) {
-                Some(chine_backend::BackendId::ReferenceTest) => {
-                    chine_backend::EngineKind::ReferenceTest
+            let kind = match bawley_backend::BackendId::parse(engine) {
+                Some(bawley_backend::BackendId::ReferenceTest) => {
+                    bawley_backend::EngineKind::ReferenceTest
                 }
-                Some(chine_backend::BackendId::ChineCore) => chine_backend::EngineKind::ChineCore,
-                Some(chine_backend::BackendId::LlamaCpp) => chine_backend::EngineKind::LlamaCpp,
+                Some(bawley_backend::BackendId::BawleyCore) => {
+                    bawley_backend::EngineKind::BawleyCore
+                }
+                Some(bawley_backend::BackendId::LlamaCpp) => bawley_backend::EngineKind::LlamaCpp,
                 None => {
-                    return Err(ChineError::new(
+                    return Err(BawleyError::new(
                         ErrorCode::InvalidRequest,
                         format!("unknown worker engine {engine:?}"),
                     ))
                 }
             };
-            chine_supervisor::worker_host::run_worker(socket, kind)?;
+            bawley_supervisor::worker_host::run_worker(socket, kind)?;
             Ok(ExitCode::SUCCESS)
         }
     }
@@ -338,19 +340,19 @@ fn open_layout(data_dir: Option<&Path>) -> Result<StoreLayout> {
 /// Parse the `--engine` selection into (backend kind, placement).
 /// - "isolated" / "reference-test": reference test engine in a worker process
 /// - "in-process": reference test engine in the CLI process (debugging)
-/// - "chinecore": experimental custom executor (isolated worker)
+/// - "bawleycore": experimental custom executor (isolated worker)
 /// - "llama" / "llama.cpp": pinned llama.cpp reference (isolated worker)
-fn parse_engine(engine: &str) -> Result<(chine_backend::EngineKind, EngineMode)> {
-    use chine_backend::EngineKind;
+fn parse_engine(engine: &str) -> Result<(bawley_backend::EngineKind, EngineMode)> {
+    use bawley_backend::EngineKind;
     match engine {
         "isolated" | "reference-test" => Ok((EngineKind::ReferenceTest, EngineMode::Isolated)),
         "in-process" => Ok((EngineKind::ReferenceTest, EngineMode::InProcess)),
-        "chinecore" => Ok((EngineKind::ChineCore, EngineMode::Isolated)),
+        "bawleycore" => Ok((EngineKind::BawleyCore, EngineMode::Isolated)),
         "llama" | "llama.cpp" => Ok((EngineKind::LlamaCpp, EngineMode::Isolated)),
-        other => Err(ChineError::new(
+        other => Err(BawleyError::new(
             ErrorCode::InvalidRequest,
             format!(
-                "unknown engine {other:?}; use 'reference-test' (alias 'isolated'), 'in-process', 'chinecore', or 'llama'"
+                "unknown engine {other:?}; use 'reference-test' (alias 'isolated'), 'in-process', 'bawleycore', or 'llama'"
             ),
         )),
     }
@@ -365,7 +367,7 @@ fn open_runtime(
         data_dir,
         engine,
         allow_test_engine,
-        chine_supervisor::options::ExecutionOptions::default(),
+        bawley_supervisor::options::ExecutionOptions::default(),
     )
 }
 
@@ -373,7 +375,7 @@ fn open_runtime_with_options(
     data_dir: Option<&Path>,
     engine: &str,
     allow_test_engine: bool,
-    execution: chine_supervisor::options::ExecutionOptions,
+    execution: bawley_supervisor::options::ExecutionOptions,
 ) -> Result<Arc<Runtime>> {
     let (engine_kind, engine_mode) = parse_engine(engine)?;
     Runtime::open(RuntimeOptions {
@@ -392,7 +394,7 @@ fn open_runtime_with_options(
 /// `0`, seconds, or `s`/`m`/`h` suffixes). `None` keeps an idle model
 /// until it must make room.
 fn parse_keep_alive(value: &str) -> Result<Option<std::time::Duration>> {
-    chine_supervisor::runtime::parse_keep_alive(value)
+    bawley_supervisor::runtime::parse_keep_alive(value)
 }
 
 /// Build the typed execution options for run/bench/stats/verify from CLI
@@ -405,12 +407,12 @@ fn execution_options(
     storage: Option<&str>,
     speculative: bool,
     speculative_lookup: bool,
-) -> Result<chine_supervisor::options::ExecutionOptions> {
-    use chine_supervisor::options::ExecutionOptions;
+) -> Result<bawley_supervisor::options::ExecutionOptions> {
+    use bawley_supervisor::options::ExecutionOptions;
     let (kind, _) = parse_engine(engine)?;
     let kernels = match kernels {
-        Some(k) => Some(chine_core::KernelSelection::parse(k).ok_or_else(|| {
-            ChineError::new(
+        Some(k) => Some(bawley_core::KernelSelection::parse(k).ok_or_else(|| {
+            BawleyError::new(
                 ErrorCode::InvalidRequest,
                 format!("unknown --kernels {k:?}; use auto, scalar, neon, or metal"),
             )
@@ -418,8 +420,8 @@ fn execution_options(
         None => None,
     };
     let storage = match storage {
-        Some(st) => Some(chine_core::StorageSelection::parse(st).ok_or_else(|| {
-            ChineError::new(
+        Some(st) => Some(bawley_core::StorageSelection::parse(st).ok_or_else(|| {
+            BawleyError::new(
                 ErrorCode::InvalidRequest,
                 format!("unknown --storage {st:?}; use auto, mapped, or owned"),
             )
@@ -443,9 +445,9 @@ fn execution_options(
 fn doctor(probe_storage: bool, json: bool, data_dir: Option<&Path>) -> Result<ExitCode> {
     let layout = open_layout(data_dir)?;
     let profile = device::detect(layout.root())?;
-    let kernels = chine_planner::kernel_registry::KernelRegistry::builtin()?;
-    let adapters = chine_manifest::adapter::AdapterRegistry::builtin()?;
-    let curl = chine_store::download::CurlFetcher::discover()
+    let kernels = bawley_planner::kernel_registry::KernelRegistry::builtin()?;
+    let adapters = bawley_manifest::adapter::AdapterRegistry::builtin()?;
+    let curl = bawley_store::download::CurlFetcher::discover()
         .map(|f| f.path().display().to_string())
         .unwrap_or_else(|_| "unavailable".to_string());
 
@@ -456,7 +458,7 @@ fn doctor(probe_storage: bool, json: bool, data_dir: Option<&Path>) -> Result<Ex
 
     if json {
         let mut value = serde_json::to_value(&profile)
-            .map_err(|e| chine_manifest::error::json_error(e, ErrorCode::Internal, "device"))?;
+            .map_err(|e| bawley_manifest::error::json_error(e, ErrorCode::Internal, "device"))?;
         if let Some(obj) = value.as_object_mut() {
             obj.insert(
                 "kernels".into(),
@@ -492,14 +494,14 @@ fn doctor(probe_storage: bool, json: bool, data_dir: Option<&Path>) -> Result<Ex
         println!(
             "{}",
             serde_json::to_string_pretty(&value).map_err(|e| {
-                chine_manifest::error::json_error(e, ErrorCode::Internal, "json")
+                bawley_manifest::error::json_error(e, ErrorCode::Internal, "json")
             })?
         );
         return Ok(ExitCode::SUCCESS);
     }
 
     println!(
-        "Chine doctor — {} ({} cores, {} RAM), {} {} ({})",
+        "Bawley doctor — {} ({} cores, {} RAM), {} {} ({})",
         profile.chip,
         profile.cpu_cores_total,
         Bytes(profile.memory_bytes),
@@ -573,22 +575,22 @@ fn run_storage_probe(layout: &StoreLayout) -> Result<StorageProbe> {
     let payload = vec![0xA5u8; 1024 * 1024];
     let t0 = Instant::now();
     {
-        let mut f = std::fs::File::create(&path).map_err(ChineError::from)?;
+        let mut f = std::fs::File::create(&path).map_err(BawleyError::from)?;
         let mut written = 0u64;
         while written < PROBE_BYTES {
-            f.write_all(&payload).map_err(ChineError::from)?;
+            f.write_all(&payload).map_err(BawleyError::from)?;
             written += payload.len() as u64;
         }
-        f.sync_all().map_err(ChineError::from)?;
+        f.sync_all().map_err(BawleyError::from)?;
     }
     let write_s = t0.elapsed().as_secs_f64().max(1e-9);
     let t1 = Instant::now();
     {
-        let mut f = std::fs::File::open(&path).map_err(ChineError::from)?;
+        let mut f = std::fs::File::open(&path).map_err(BawleyError::from)?;
         let mut buf = vec![0u8; payload.len()];
         let mut read = 0u64;
         while read < PROBE_BYTES {
-            f.read_exact(&mut buf).map_err(ChineError::from)?;
+            f.read_exact(&mut buf).map_err(BawleyError::from)?;
             read += buf.len() as u64;
         }
     }
@@ -617,16 +619,16 @@ fn kv_summary(v: &GgufValue) -> serde_json::Value {
 
 fn inspect(path: &Path, json: bool) -> Result<ExitCode> {
     let mut file = std::fs::File::open(path).map_err(|e| {
-        ChineError::new(
+        BawleyError::new(
             ErrorCode::InvalidRequest,
             format!("cannot open {}: {e}", path.display()),
         )
         .with_source(e)
     })?;
     let mut magic = [0u8; 4];
-    let read = file.read(&mut magic).map_err(ChineError::from)?;
+    let read = file.read(&mut magic).map_err(BawleyError::from)?;
     if read != 4 {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::InvalidArtifact,
             "file is smaller than any known model header",
         ));
@@ -682,7 +684,7 @@ fn inspect(path: &Path, json: bool) -> Result<ExitCode> {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&out).map_err(|e| {
-                    chine_manifest::error::json_error(e, ErrorCode::Internal, "json")
+                    bawley_manifest::error::json_error(e, ErrorCode::Internal, "json")
                 })?
             );
         } else {
@@ -717,12 +719,12 @@ fn inspect(path: &Path, json: bool) -> Result<ExitCode> {
         }
         Ok(ExitCode::SUCCESS)
     } else {
-        let insp = chine_manifest::safetensors::inspect(path)?;
+        let insp = bawley_manifest::safetensors::inspect(path)?;
         if json {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&insp).map_err(|e| {
-                    chine_manifest::error::json_error(e, ErrorCode::Internal, "json")
+                    bawley_manifest::error::json_error(e, ErrorCode::Internal, "json")
                 })?
             );
         } else {
@@ -752,11 +754,11 @@ fn resolve_cli_engine_and_kernels<'a>(
     let eng = match engine {
         Some(e) => e,
         None if allow_test_engine => "isolated",
-        None => "chinecore",
+        None => "bawleycore",
     };
     let kern = match kernels {
         Some(k) => Some(k),
-        None if eng == "chinecore"
+        None if eng == "bawleycore"
             && storage.is_none()
             && cfg!(all(target_os = "macos", target_arch = "aarch64")) =>
         {
@@ -771,15 +773,15 @@ fn resolve_or_import_artifact(
     runtime: &Runtime,
     model: &str,
 ) -> Result<(
-    chine_manifest::records::ModelArtifact,
-    chine_manifest::adapter::AdapterSpec,
+    bawley_manifest::records::ModelArtifact,
+    bawley_manifest::adapter::AdapterSpec,
 )> {
     match runtime.resolve_artifact(model) {
         Ok(found) => Ok(found),
         Err(err) => {
             let path = Path::new(model);
             if path.is_file() {
-                let registry = chine_manifest::adapter::AdapterRegistry::builtin()?;
+                let registry = bawley_manifest::adapter::AdapterRegistry::builtin()?;
                 let outcome =
                     import_local(&runtime.layout, &registry, path, &ImportOptions::default())?;
                 runtime.resolve_artifact(outcome.artifact.artifact_id.as_str())
@@ -820,7 +822,7 @@ fn pull_cmd(
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({"catalog": entries})).map_err(
-                    |e| chine_manifest::error::json_error(e, ErrorCode::Internal, "json")
+                    |e| bawley_manifest::error::json_error(e, ErrorCode::Internal, "json")
                 )?
             );
         } else {
@@ -831,16 +833,16 @@ fn pull_cmd(
             for e in crate::pull::CATALOG {
                 println!("{:<16} {:<38} {:<8} {}", e.tag, e.repo, e.quant, e.notes);
             }
-            println!("\nPull any tag with: chine pull <tag>  (or any hf://org/repo:FILE.gguf)");
+            println!("\nPull any tag with: bawley pull <tag>  (or any hf://org/repo:FILE.gguf)");
         }
         return Ok(ExitCode::SUCCESS);
     }
     let Some(reference) = reference else {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::InvalidRequest,
             "missing pull reference",
         )
-        .with_action("Pass a catalog tag (`chine pull --list`), `org/repo:FILE.gguf`, or an https:// URL."));
+        .with_action("Pass a catalog tag (`bawley pull --list`), `org/repo:FILE.gguf`, or an https:// URL."));
     };
     let layout = open_layout(data_dir)?;
     let out = crate::pull::run_pull(
@@ -860,7 +862,7 @@ fn pull_cmd(
     if json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&out).map_err(|e| chine_manifest::error::json_error(
+            serde_json::to_string_pretty(&out).map_err(|e| bawley_manifest::error::json_error(
                 e,
                 ErrorCode::Internal,
                 "json"
@@ -901,7 +903,7 @@ fn import(
     data_dir: Option<&Path>,
 ) -> Result<ExitCode> {
     let layout = open_layout(data_dir)?;
-    let registry = chine_manifest::adapter::AdapterRegistry::builtin()?;
+    let registry = bawley_manifest::adapter::AdapterRegistry::builtin()?;
     let outcome = import_local(
         &layout,
         &registry,
@@ -923,7 +925,7 @@ fn import(
         });
         println!(
             "{}",
-            serde_json::to_string_pretty(&out).map_err(|e| chine_manifest::error::json_error(
+            serde_json::to_string_pretty(&out).map_err(|e| bawley_manifest::error::json_error(
                 e,
                 ErrorCode::Internal,
                 "json"
@@ -979,7 +981,7 @@ fn pack(model: &str, json: bool, data_dir: Option<&Path>) -> Result<ExitCode> {
                 "already_packed": outcome.already_packed,
                 "resumed": outcome.resumed,
             }))
-            .map_err(|e| chine_manifest::error::json_error(
+            .map_err(|e| bawley_manifest::error::json_error(
                 e,
                 ErrorCode::Internal,
                 "json"
@@ -1021,18 +1023,18 @@ fn plan(
 
     // Persist the plan record (inspectable, immutable).
     let dir = runtime.layout.plans_dir();
-    std::fs::create_dir_all(&dir).map_err(ChineError::from)?;
+    std::fs::create_dir_all(&dir).map_err(BawleyError::from)?;
     let path = dir.join(format!("{}.json", plan.plan_id.as_str()));
     let bytes = serde_json::to_vec_pretty(&plan).map_err(|e| {
-        chine_manifest::error::json_error(e, ErrorCode::Internal, "plan serialization")
+        bawley_manifest::error::json_error(e, ErrorCode::Internal, "plan serialization")
     })?;
-    std::fs::write(&path, bytes).map_err(ChineError::from)?;
+    std::fs::write(&path, bytes).map_err(BawleyError::from)?;
 
     if json {
         println!(
             "{}",
             serde_json::to_string_pretty(&plan).map_err(|e| {
-                chine_manifest::error::json_error(e, ErrorCode::Internal, "json")
+                bawley_manifest::error::json_error(e, ErrorCode::Internal, "json")
             })?
         );
         runtime.shutdown();
@@ -1141,7 +1143,7 @@ fn run(
     )?;
     if let Some(kv) = kv_precision {
         if !matches!(kv, "f32" | "f16" | "q8_0") {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 format!("unknown --kv-precision {kv:?}; use f32, f16, or q8_0"),
             ));
@@ -1161,9 +1163,9 @@ fn run(
             let mut buf = String::new();
             std::io::stdin()
                 .read_to_string(&mut buf)
-                .map_err(ChineError::from)?;
+                .map_err(BawleyError::from)?;
             if buf.trim().is_empty() {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidRequest,
                     "no prompt: pass --prompt or pipe text on stdin",
                 ));
@@ -1172,28 +1174,28 @@ fn run(
         }
     };
     let identity = runtime.engine_identity();
-    let synthetic = chine_backend::is_synthetic_engine(&identity.engine);
+    let synthetic = bawley_backend::is_synthetic_engine(&identity.engine);
     // Raw completion stays distinct from chat completion: the prompt is
     // tokenized as-is and no chat template is applied. Real backends go
     // through the model bundle (reference-first tokenizer; special-token
     // spellings map to their vocabulary ids); the synthetic engine keeps
     // deterministic synthetic tokens (no vocabulary executes).
     let prompt_tokens = if synthetic {
-        let tokens = chine_supervisor::engine::synthetic_prompt_tokens(&prompt, 4096);
-        chine_supervisor::bundle::check_allowance(tokens.len() as u64, max_output, context)?;
+        let tokens = bawley_supervisor::engine::synthetic_prompt_tokens(&prompt, 4096);
+        bawley_supervisor::bundle::check_allowance(tokens.len() as u64, max_output, context)?;
         tokens
     } else {
-        let bundle = chine_supervisor::bundle::ModelBundle::open(&runtime.layout, &artifact)?;
+        let bundle = bawley_supervisor::bundle::ModelBundle::open(&runtime.layout, &artifact)?;
         if !quiet {
             eprintln!("note: {}", bundle.note);
         }
-        let spec = chine_supervisor::bundle::RequestSpec::raw(
+        let spec = bawley_supervisor::bundle::RequestSpec::raw(
             &bundle,
             prompt.clone(),
             max_output,
             Vec::new(),
             0,
-            chine_backend::SamplingPolicy::default(),
+            bawley_backend::SamplingPolicy::default(),
             false,
             context,
         )?;
@@ -1218,7 +1220,7 @@ fn run(
         }
     }
 
-    let artifact_ref = chine_backend::ArtifactRef::from_record(
+    let artifact_ref = bawley_backend::ArtifactRef::from_record(
         &artifact,
         &runtime.layout.artifact_payload_path(&artifact.artifact_id),
     );
@@ -1227,12 +1229,12 @@ fn run(
         &ticket,
         plan.clone(),
         artifact_ref,
-        chine_supervisor::runtime::RunRequest {
+        bawley_supervisor::runtime::RunRequest {
             prompt_tokens,
             max_output_tokens: max_output,
             stop: Vec::new(),
             seed: 0,
-            sampling: chine_backend::SamplingPolicy::default(),
+            sampling: bawley_backend::SamplingPolicy::default(),
             ignore_eos: false,
             keep_alive: None,
             response_format: None,
@@ -1297,11 +1299,11 @@ fn run(
                             "error": {"code": code, "message": message, "action": action},
                         }))
                         .map_err(|e| {
-                            chine_manifest::error::json_error(e, ErrorCode::Internal, "json")
+                            bawley_manifest::error::json_error(e, ErrorCode::Internal, "json")
                         })?
                     );
                 }
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     serde_json::from_value::<ErrorCode>(serde_json::Value::String(code))
                         .unwrap_or(ErrorCode::WorkerFailed),
                     message,
@@ -1335,7 +1337,7 @@ fn run(
                 "certified": identity.certified,
                 "synthetic_output": synthetic,
             }))
-            .map_err(|e| chine_manifest::error::json_error(
+            .map_err(|e| bawley_manifest::error::json_error(
                 e,
                 ErrorCode::Internal,
                 "json"
@@ -1400,7 +1402,7 @@ fn serve(
     }
     if let Some(kv) = kv_precision {
         if !matches!(kv, "f32" | "f16" | "q8_0") {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 format!("unknown --kv-precision {kv:?}; use f32, f16, or q8_0"),
             ));
@@ -1428,9 +1430,9 @@ fn serve(
         ..Default::default()
     })?;
     let server =
-        chine_supervisor::api::ApiServer::bind_with_auth(runtime.clone(), port, None, !no_auth)?;
+        bawley_supervisor::api::ApiServer::bind_with_auth(runtime.clone(), port, None, !no_auth)?;
     let addr = server.local_addr();
-    let token_file = chine_supervisor::api::token_file_path(&runtime);
+    let token_file = bawley_supervisor::api::token_file_path(&runtime);
 
     let identity = runtime.engine_identity();
     if json {
@@ -1446,14 +1448,14 @@ fn serve(
                 "certified": identity.certified,
                 "default_budget_bytes": runtime.default_budget.bytes(),
             }))
-            .map_err(|e| chine_manifest::error::json_error(
+            .map_err(|e| bawley_manifest::error::json_error(
                 e,
                 ErrorCode::Internal,
                 "json"
             ))?
         );
     } else {
-        println!("chine serve: listening on http://{addr}");
+        println!("bawley serve: listening on http://{addr}");
         if no_auth {
             println!("auth: DISABLED (--no-auth, loopback 127.0.0.1 only)");
         } else {
@@ -1489,11 +1491,13 @@ fn serve(
             println!("connect: OLLAMA_HOST=http://{addr}  OPENAI_BASE_URL=http://{addr}/v1  ANTHROPIC_BASE_URL=http://{addr}");
         } else {
             println!(
-                "connect: export CHINE_TOKEN=$(cat \"{}\")",
+                "connect: export BAWLEY_TOKEN=$(cat \"{}\")",
                 token_file.display()
             );
-            println!("         OPENAI_BASE_URL=http://{addr}/v1 OPENAI_API_KEY=$CHINE_TOKEN");
-            println!("         ANTHROPIC_BASE_URL=http://{addr} ANTHROPIC_AUTH_TOKEN=$CHINE_TOKEN");
+            println!("         OPENAI_BASE_URL=http://{addr}/v1 OPENAI_API_KEY=$BAWLEY_TOKEN");
+            println!(
+                "         ANTHROPIC_BASE_URL=http://{addr} ANTHROPIC_AUTH_TOKEN=$BAWLEY_TOKEN"
+            );
         }
         println!("press ctrl-c to stop");
     }
@@ -1540,7 +1544,7 @@ fn bench(
     data_dir: Option<&Path>,
 ) -> Result<ExitCode> {
     if suite != "standard-v1" {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::InvalidRequest,
             format!("unknown suite {suite:?}; this build provides standard-v1"),
         ));
@@ -1555,16 +1559,16 @@ fn bench(
     )?;
     if let Some(kv) = kv_precision {
         if !matches!(kv, "f32" | "f16" | "q8_0") {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 format!("unknown --kv-precision {kv:?}; use f32, f16, or q8_0"),
             ));
         }
         execution.kv_precision = Some(kv.to_string());
     }
-    // Benchmarks repeat the same prompt: ChineCore's prefix cache would turn
+    // Benchmarks repeat the same prompt: BawleyCore's prefix cache would turn
     // warm repetitions into hidden cache hits, so it is off for bench.
-    if parse_engine(engine)?.0 == chine_backend::EngineKind::ChineCore {
+    if parse_engine(engine)?.0 == bawley_backend::EngineKind::BawleyCore {
         execution.prefix_cache = Some(false);
     }
     let runtime = open_runtime_with_options(data_dir, engine, allow_test_engine, execution)?;
@@ -1582,7 +1586,7 @@ fn bench(
         ignore_eos,
         ..Default::default()
     };
-    let artifact_ref = chine_backend::ArtifactRef::from_record(
+    let artifact_ref = bawley_backend::ArtifactRef::from_record(
         &artifact,
         &runtime.layout.artifact_payload_path(&artifact.artifact_id),
     );
@@ -1591,7 +1595,7 @@ fn bench(
         println!(
             "{}",
             serde_json::to_string_pretty(&record).map_err(|e| {
-                chine_manifest::error::json_error(e, ErrorCode::Internal, "json")
+                bawley_manifest::error::json_error(e, ErrorCode::Internal, "json")
             })?
         );
     } else {
@@ -1620,7 +1624,7 @@ fn verify(
     generate: u64,
     reference: bool,
     tolerance: f64,
-    chinecore_profile: &str,
+    bawleycore_profile: &str,
     kv_precision: &str,
     held_out: bool,
     kernels: Option<&str>,
@@ -1628,27 +1632,27 @@ fn verify(
     json: bool,
     data_dir: Option<&Path>,
 ) -> Result<ExitCode> {
-    let selection = execution_options("chinecore", None, kernels, storage, false, false)?;
-    let runtime = open_runtime_with_options(data_dir, "chinecore", false, selection.clone())?;
+    let selection = execution_options("bawleycore", None, kernels, storage, false, false)?;
+    let runtime = open_runtime_with_options(data_dir, "bawleycore", false, selection.clone())?;
     let budget = resolve_budget(&runtime, memory_budget)?;
     let (artifact, adapter) = resolve_or_import_artifact(&runtime, model)?;
     let plan = runtime.plan_for(&artifact, &adapter, budget, context, generate.max(1))?;
     runtime.plan_admitted(&plan)?;
-    let artifact_ref = chine_backend::ArtifactRef::from_record(
+    let artifact_ref = bawley_backend::ArtifactRef::from_record(
         &artifact,
         &runtime.layout.artifact_payload_path(&artifact.artifact_id),
     );
     let report = if reference {
-        let profile = chine_core::forward::NumericalProfile::parse(chinecore_profile)
+        let profile = bawley_core::forward::NumericalProfile::parse(bawleycore_profile)
             .ok_or_else(|| {
-                ChineError::new(
+                BawleyError::new(
                     ErrorCode::InvalidRequest,
                     format!(
-                        "unknown chinecore profile {chinecore_profile:?}; use \"llama-cpu\", \"oracle-f32\" or \"metal-f16-act\" (the unified engine's Metal GEMM profile; with --kernels metal the default resolves to it)"
+                        "unknown bawleycore profile {bawleycore_profile:?}; use \"llama-cpu\", \"oracle-f32\" or \"metal-f16-act\" (the unified engine's Metal GEMM profile; with --kernels metal the default resolves to it)"
                     ),
                 )
             })?;
-        let options = chine_supervisor::verify::ReferenceCompareOptions {
+        let options = bawley_supervisor::verify::ReferenceCompareOptions {
             max_score_positions: positions,
             generate_tokens: generate,
             max_abs_tolerance: if tolerance > 0.0 {
@@ -1656,16 +1660,16 @@ fn verify(
             } else {
                 None
             },
-            chinecore_profile: profile,
+            bawleycore_profile: profile,
             kv_precision: kv_precision.to_string(),
             held_out,
-            chinecore_kernels: selection.kernels,
-            chinecore_storage: selection.storage,
+            bawleycore_kernels: selection.kernels,
+            bawleycore_storage: selection.storage,
             ..Default::default()
         };
         runtime.run_reference_comparison(&plan, &artifact_ref, &options)?
     } else {
-        let options = chine_supervisor::verify::VerifyOptions {
+        let options = bawley_supervisor::verify::VerifyOptions {
             max_score_positions: positions,
             generate_tokens: generate,
             kernels: selection.kernels,
@@ -1679,11 +1683,11 @@ fn verify(
         println!(
             "{}",
             serde_json::to_string_pretty(&report).map_err(|e| {
-                chine_manifest::error::json_error(e, ErrorCode::Internal, "json")
+                bawley_manifest::error::json_error(e, ErrorCode::Internal, "json")
             })?
         );
     } else {
-        println!("{}", chine_supervisor::verify::format_report(&report));
+        println!("{}", bawley_supervisor::verify::format_report(&report));
         println!(
             "record: {}",
             runtime
@@ -1735,18 +1739,18 @@ fn stats(
         .map(|i| ((i * 37 + 5) % vocab) as u32)
         .collect();
 
-    let artifact_ref = chine_backend::ArtifactRef::from_record(&artifact, &payload);
+    let artifact_ref = bawley_backend::ArtifactRef::from_record(&artifact, &payload);
     let ticket = runtime.submit()?;
     let run = runtime.start_run(
         &ticket,
         plan.clone(),
         artifact_ref,
-        chine_supervisor::runtime::RunRequest {
+        bawley_supervisor::runtime::RunRequest {
             prompt_tokens: prompt,
             max_output_tokens: tokens.max(1),
             stop: Vec::new(),
             seed: 0,
-            sampling: chine_backend::SamplingPolicy::default(),
+            sampling: bawley_backend::SamplingPolicy::default(),
             ignore_eos: false,
             keep_alive: None,
             response_format: None,
@@ -1755,9 +1759,9 @@ fn stats(
     let committed;
     let reason = loop {
         match run.events.recv_timeout(std::time::Duration::from_secs(900)) {
-            Ok(chine_supervisor::runtime::RunEvent::Token { .. }) => {}
-            Ok(chine_supervisor::runtime::RunEvent::State(_)) => {}
-            Ok(chine_supervisor::runtime::RunEvent::Done {
+            Ok(bawley_supervisor::runtime::RunEvent::Token { .. }) => {}
+            Ok(bawley_supervisor::runtime::RunEvent::State(_)) => {}
+            Ok(bawley_supervisor::runtime::RunEvent::Done {
                 reason,
                 committed: c,
                 generated: _,
@@ -1766,13 +1770,13 @@ fn stats(
                 committed = c;
                 break reason;
             }
-            Ok(chine_supervisor::runtime::RunEvent::Error {
+            Ok(bawley_supervisor::runtime::RunEvent::Error {
                 code,
                 message,
                 action,
             }) => {
                 runtime.shutdown();
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     serde_json::from_value::<ErrorCode>(serde_json::Value::String(code))
                         .unwrap_or(ErrorCode::WorkerFailed),
                     message,
@@ -1781,7 +1785,7 @@ fn stats(
             }
             Err(e) => {
                 runtime.shutdown();
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::WorkerFailed,
                     format!("probe run ended without Done: {e}"),
                 ));
@@ -1812,7 +1816,7 @@ fn stats(
         println!(
             "{}",
             serde_json::to_string_pretty(&value).map_err(|e| {
-                chine_manifest::error::json_error(e, ErrorCode::Internal, "json")
+                bawley_manifest::error::json_error(e, ErrorCode::Internal, "json")
             })?
         );
     } else {
@@ -1869,7 +1873,7 @@ fn cache_list(json: bool, data_dir: Option<&Path>) -> Result<ExitCode> {
     if json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&inv).map_err(|e| chine_manifest::error::json_error(
+            serde_json::to_string_pretty(&inv).map_err(|e| bawley_manifest::error::json_error(
                 e,
                 ErrorCode::Internal,
                 "json"
@@ -1918,7 +1922,7 @@ fn cache_prune(dry_run: bool, json: bool, data_dir: Option<&Path>) -> Result<Exi
         println!(
             "{}",
             serde_json::to_string_pretty(&report).map_err(|e| {
-                chine_manifest::error::json_error(e, ErrorCode::Internal, "json")
+                bawley_manifest::error::json_error(e, ErrorCode::Internal, "json")
             })?
         );
         return Ok(ExitCode::SUCCESS);
@@ -1978,13 +1982,13 @@ fn list_models_cmd(json: bool, data_dir: Option<&Path>) -> Result<ExitCode> {
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({"models": rows})).map_err(|e| {
-                chine_manifest::error::json_error(e, ErrorCode::Internal, "json")
+                bawley_manifest::error::json_error(e, ErrorCode::Internal, "json")
             })?
         );
         return Ok(ExitCode::SUCCESS);
     }
     if manifests.is_empty() {
-        println!("no models installed yet. Pull one with: chine pull --list");
+        println!("no models installed yet. Pull one with: bawley pull --list");
         return Ok(ExitCode::SUCCESS);
     }
     println!(
@@ -2025,7 +2029,7 @@ fn rm_model_cmd(model: &str, json: bool, data_dir: Option<&Path>) -> Result<Exit
         println!(
             "{}",
             serde_json::to_string_pretty(&report).map_err(|e| {
-                chine_manifest::error::json_error(e, ErrorCode::Internal, "json")
+                bawley_manifest::error::json_error(e, ErrorCode::Internal, "json")
             })?
         );
     } else {
@@ -2051,11 +2055,11 @@ fn ps_cmd(port: u16, json: bool, data_dir: Option<&Path>) -> Result<ExitCode> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).map_err(|e| {
-        ChineError::new(
+        BawleyError::new(
             ErrorCode::Unavailable,
-            format!("no local chine server listening on 127.0.0.1:{port}: {e}"),
+            format!("no local bawley server listening on 127.0.0.1:{port}: {e}"),
         )
-        .with_action("Start one with `chine serve` (or pass `--port` if running on another port).")
+        .with_action("Start one with `bawley serve` (or pass `--port` if running on another port).")
     })?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let auth_hdr = token
@@ -2065,24 +2069,26 @@ fn ps_cmd(port: u16, json: bool, data_dir: Option<&Path>) -> Result<ExitCode> {
     let req = format!(
         "GET /control/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth_hdr}Connection: close\r\n\r\n"
     );
-    stream.write_all(req.as_bytes()).map_err(ChineError::from)?;
+    stream
+        .write_all(req.as_bytes())
+        .map_err(BawleyError::from)?;
     let mut raw = String::new();
-    stream.read_to_string(&mut raw).map_err(ChineError::from)?;
+    stream.read_to_string(&mut raw).map_err(BawleyError::from)?;
     let body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or(&raw);
     let val: serde_json::Value = serde_json::from_str(body).map_err(|e| {
-        chine_manifest::error::json_error(e, ErrorCode::Internal, "control/status response")
+        bawley_manifest::error::json_error(e, ErrorCode::Internal, "control/status response")
     })?;
     if !raw.starts_with("HTTP/1.1 200") {
         let msg = val["error"]["message"]
             .as_str()
             .unwrap_or("server rejected /control/status");
-        return Err(ChineError::new(ErrorCode::Unavailable, msg.to_string()));
+        return Err(BawleyError::new(ErrorCode::Unavailable, msg.to_string()));
     }
     if json {
         println!(
             "{}",
             serde_json::to_string_pretty(&val).map_err(|e| {
-                chine_manifest::error::json_error(e, ErrorCode::Internal, "json")
+                bawley_manifest::error::json_error(e, ErrorCode::Internal, "json")
             })?
         );
         return Ok(ExitCode::SUCCESS);
@@ -2096,7 +2102,7 @@ fn ps_cmd(port: u16, json: bool, data_dir: Option<&Path>) -> Result<ExitCode> {
     let loaded = val["loaded_models"].as_array().cloned().unwrap_or_default();
     if loaded.is_empty() {
         println!(
-            "chine serve on 127.0.0.1:{port}: no models currently loaded (governor: {})",
+            "bawley serve on 127.0.0.1:{port}: no models currently loaded (governor: {})",
             val["governor_state"].as_str().unwrap_or("unknown")
         );
         return Ok(ExitCode::SUCCESS);
@@ -2139,11 +2145,11 @@ fn unload_cmd(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).map_err(|e| {
-        ChineError::new(
+        BawleyError::new(
             ErrorCode::Unavailable,
-            format!("no local chine server listening on 127.0.0.1:{port}: {e}"),
+            format!("no local bawley server listening on 127.0.0.1:{port}: {e}"),
         )
-        .with_action("Start one with `chine serve` (or pass `--port` if running on another port).")
+        .with_action("Start one with `bawley serve` (or pass `--port` if running on another port).")
     })?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let auth_hdr = token
@@ -2159,12 +2165,14 @@ fn unload_cmd(
         payload.len(),
         payload
     );
-    stream.write_all(req.as_bytes()).map_err(ChineError::from)?;
+    stream
+        .write_all(req.as_bytes())
+        .map_err(BawleyError::from)?;
     let mut raw = String::new();
-    stream.read_to_string(&mut raw).map_err(ChineError::from)?;
+    stream.read_to_string(&mut raw).map_err(BawleyError::from)?;
     let body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or(&raw);
     let val: serde_json::Value = serde_json::from_str(body).map_err(|e| {
-        chine_manifest::error::json_error(e, ErrorCode::Internal, "control/unload response")
+        bawley_manifest::error::json_error(e, ErrorCode::Internal, "control/unload response")
     })?;
     if !raw.starts_with("HTTP/1.1 200") {
         let msg = val["error"]["message"]
@@ -2174,7 +2182,7 @@ fn unload_cmd(
         let code =
             serde_json::from_value::<ErrorCode>(serde_json::Value::String(code_str.to_string()))
                 .unwrap_or(ErrorCode::Unavailable);
-        let mut err = ChineError::new(code, msg.to_string());
+        let mut err = BawleyError::new(code, msg.to_string());
         if let Some(action) = val["error"]["action"].as_str() {
             err = err.with_action(action.to_string());
         }
@@ -2184,7 +2192,7 @@ fn unload_cmd(
         println!(
             "{}",
             serde_json::to_string_pretty(&val).map_err(|e| {
-                chine_manifest::error::json_error(e, ErrorCode::Internal, "json")
+                bawley_manifest::error::json_error(e, ErrorCode::Internal, "json")
             })?
         );
         return Ok(ExitCode::SUCCESS);
@@ -2219,7 +2227,7 @@ fn info_cmd(model: &str, json: bool, data_dir: Option<&Path>) -> Result<ExitCode
         .filter(|(_, aid)| aid.as_str() == id.as_str())
         .map(|(a, _)| a.clone())
         .collect();
-    let registry = chine_manifest::adapter::AdapterRegistry::builtin()?;
+    let registry = bawley_manifest::adapter::AdapterRegistry::builtin()?;
     let adapter_cert = artifact
         .arch_id
         .as_deref()
@@ -2233,7 +2241,7 @@ fn info_cmd(model: &str, json: bool, data_dir: Option<&Path>) -> Result<ExitCode
     let mut template_id: Option<&'static str> = None;
     let mut template_declared = false;
     let mut supports_tools = false;
-    if matches!(artifact.format, chine_manifest::records::ModelFormat::Gguf)
+    if matches!(artifact.format, bawley_manifest::records::ModelFormat::Gguf)
         && payload_path.is_file()
     {
         if let Ok(insp) = gguf::inspect(&payload_path, &Default::default()) {
@@ -2248,7 +2256,7 @@ fn info_cmd(model: &str, json: bool, data_dir: Option<&Path>) -> Result<ExitCode
             {
                 template_declared = !raw_tmpl.is_empty();
                 if let Some(recognized) =
-                    chine_supervisor::bundle::ChatTemplate::recognize(raw_tmpl)
+                    bawley_supervisor::bundle::ChatTemplate::recognize(raw_tmpl)
                 {
                     template_id = Some(recognized.id());
                     supports_tools = recognized.supports_tools();
@@ -2273,7 +2281,7 @@ fn info_cmd(model: &str, json: bool, data_dir: Option<&Path>) -> Result<ExitCode
         println!(
             "{}",
             serde_json::to_string_pretty(&out).map_err(|e| {
-                chine_manifest::error::json_error(e, ErrorCode::Internal, "json")
+                bawley_manifest::error::json_error(e, ErrorCode::Internal, "json")
             })?
         );
         return Ok(ExitCode::SUCCESS);
@@ -2372,7 +2380,7 @@ fn alias_cmd(source: &str, target: &str, json: bool, data_dir: Option<&Path>) ->
                 "alias": target,
                 "artifact_id": id.as_str(),
             }))
-            .map_err(|e| chine_manifest::error::json_error(
+            .map_err(|e| bawley_manifest::error::json_error(
                 e,
                 ErrorCode::Internal,
                 "json"
@@ -2403,9 +2411,9 @@ fn embed_cmd(
             let mut buf = String::new();
             std::io::stdin()
                 .read_to_string(&mut buf)
-                .map_err(ChineError::from)?;
+                .map_err(BawleyError::from)?;
             if buf.is_empty() {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidRequest,
                     "no input text: pass --input or pipe text on stdin",
                 ));
@@ -2418,7 +2426,7 @@ fn embed_cmd(
     let mut execution = execution_options(engine, None, kernels, None, false, false)?;
     if let Some(kv) = kv_precision {
         if !matches!(kv, "f32" | "f16" | "q8_0") {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 format!("unknown --kv-precision {kv:?}; use f32, f16, or q8_0"),
             ));
@@ -2447,14 +2455,14 @@ fn embed_cmd(
     };
     if tokens.is_empty() {
         runtime.shutdown();
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::InvalidRequest,
             "embedding input tokenized to zero tokens",
         ));
     }
     if tokens.len() as u64 > context {
         runtime.shutdown();
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::InvalidRequest,
             format!(
                 "input tokenized to {} tokens, exceeding --context {context}",
@@ -2463,7 +2471,7 @@ fn embed_cmd(
         )
         .with_action("Shorten the input or raise --context."));
     }
-    let artifact_ref = chine_backend::ArtifactRef::from_record(
+    let artifact_ref = bawley_backend::ArtifactRef::from_record(
         &artifact,
         &runtime.layout.artifact_payload_path(&artifact.artifact_id),
     );
@@ -2497,7 +2505,7 @@ fn embed_cmd(
                 "pooling": "last_token_final_norm",
                 "embedding": embedding,
             }))
-            .map_err(|e| chine_manifest::error::json_error(
+            .map_err(|e| bawley_manifest::error::json_error(
                 e,
                 ErrorCode::Internal,
                 "json"
@@ -2543,7 +2551,7 @@ fn chat_cmd(
     json: bool,
     data_dir: Option<&Path>,
 ) -> Result<ExitCode> {
-    use chine_supervisor::bundle::{ChatMessageSpec, ChatRole, RequestSpec};
+    use bawley_supervisor::bundle::{ChatMessageSpec, ChatRole, RequestSpec};
     use std::io::BufRead;
 
     let (engine, kernels) =
@@ -2553,7 +2561,7 @@ fn chat_cmd(
         execution_options(engine, None, kernels, None, speculative, speculative_lookup)?;
     if let Some(kv) = kv_precision {
         if !matches!(kv, "f32" | "f16" | "q8_0") {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
                 format!("unknown --kv-precision {kv:?}; use f32, f16, or q8_0"),
             ));
@@ -2577,11 +2585,11 @@ fn chat_cmd(
     runtime.plan_admitted(&plan)?;
     runtime.admit_engine(&plan)?;
     let bundle = runtime.open_bundle(&artifact)?;
-    let artifact_ref = chine_backend::ArtifactRef::from_record(
+    let artifact_ref = bawley_backend::ArtifactRef::from_record(
         &artifact,
         &runtime.layout.artifact_payload_path(&artifact.artifact_id),
     );
-    let sampling = chine_backend::SamplingPolicy { temperature, top_p };
+    let sampling = bawley_backend::SamplingPolicy { temperature, top_p };
     sampling.validate()?;
 
     let mut history: Vec<ChatMessageSpec> = Vec::new();
@@ -2595,7 +2603,7 @@ fn chat_cmd(
                     history: &mut Vec<ChatMessageSpec>|
      -> Result<(String, u64, u64, Duration)> {
         history.push(ChatMessageSpec::text(ChatRole::User, user_text));
-        let seed = chine_manifest::ids::now_unix_ms();
+        let seed = bawley_manifest::ids::now_unix_ms();
         let spec = {
             let guard = bundle.lock().expect("bundle lock");
             RequestSpec::chat_with_options(
@@ -2618,7 +2626,7 @@ fn chat_cmd(
             &ticket,
             plan.clone(),
             artifact_ref.clone(),
-            chine_supervisor::runtime::RunRequest {
+            bawley_supervisor::runtime::RunRequest {
                 prompt_tokens: spec.prompt_tokens,
                 max_output_tokens: spec.max_output_tokens,
                 stop: spec.stop,
@@ -2657,7 +2665,7 @@ fn chat_cmd(
                     action,
                 }) => {
                     history.pop();
-                    return Err(ChineError::new(
+                    return Err(BawleyError::new(
                         serde_json::from_value::<ErrorCode>(serde_json::Value::String(code))
                             .unwrap_or(ErrorCode::WorkerFailed),
                         message,
@@ -2687,7 +2695,7 @@ fn chat_cmd(
                     "committed_tokens": committed,
                     "elapsed_ms": elapsed.as_millis() as u64,
                 }))
-                .map_err(|e| chine_manifest::error::json_error(
+                .map_err(|e| bawley_manifest::error::json_error(
                     e,
                     ErrorCode::Internal,
                     "json"
@@ -2705,7 +2713,7 @@ fn chat_cmd(
     }
 
     eprintln!(
-        "chine chat: {model} (mode {}, budget {}, ctx {context}). Commands: /clear, /help, /exit",
+        "bawley chat: {model} (mode {}, budget {}, ctx {context}). Commands: /clear, /help, /exit",
         plan.mode.as_str(),
         budget
     );
@@ -2719,7 +2727,7 @@ fn chat_cmd(
         eprint!(">>> ");
         let _ = std::io::stderr().flush();
         line.clear();
-        let n = reader.read_line(&mut line).map_err(ChineError::from)?;
+        let n = reader.read_line(&mut line).map_err(BawleyError::from)?;
         if n == 0 {
             break;
         }

@@ -1,5 +1,5 @@
 /*
- * ch_metal.m — Objective-C implementation of the ChineCore <-> Metal ABI
+ * ch_metal.m — Objective-C implementation of the BawleyCore <-> Metal ABI
  * (ADR-007). Compiled without ARC: this is a C-style FFI layer with
  * explicit retain/release ownership; completion counters and the live
  * allocation figure are C11 atomics so completion handlers can update them

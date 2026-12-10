@@ -8,9 +8,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use chine_backend::{BackendStats, EngineKind};
-use chine_core::{KernelSelection, StorageSelection};
-use chine_manifest::error::{ChineError, ErrorCode, Result};
+use bawley_backend::{BackendStats, EngineKind};
+use bawley_core::{KernelSelection, StorageSelection};
+use bawley_manifest::error::{BawleyError, ErrorCode, Result};
 
 /// Requested execution options for one backend worker. `None` means "engine
 /// default"; `Auto` means "engine default resolution, recorded afterwards".
@@ -38,12 +38,12 @@ pub struct ExecutionOptions {
     /// governor commands mid-run). Refused for real engines.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub per_token_delay_ms: Option<u64>,
-    /// ChineCore engine prefix cache (ADR-012 step 2; engine default on).
+    /// BawleyCore engine prefix cache (ADR-012 step 2; engine default on).
     /// Benchmarks turn it off so repeated prompts never become hidden
     /// cache hits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix_cache: Option<bool>,
-    /// ChineCore speculative greedy decoding with the artifact's MTP head
+    /// BawleyCore speculative greedy decoding with the artifact's MTP head
     /// (ADR-012 step 3; engine default off). Greedy output is
     /// token-identical to plain decoding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -54,7 +54,7 @@ pub struct ExecutionOptions {
     /// greedy output is token-identical to plain decoding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speculative_lookup: Option<bool>,
-    /// ChineCore decode batch slots (ADR-014 item 1): the number of
+    /// BawleyCore decode batch slots (ADR-014 item 1): the number of
     /// concurrent member sessions the engine holds state for. The
     /// per-slot KV planes and recurrent state are priced into the plan
     /// (admission decides the batch width). Engine default 1; refused
@@ -68,41 +68,41 @@ impl ExecutionOptions {
     /// silently drop them.
     pub fn validate(&self, kind: EngineKind) -> Result<()> {
         match kind {
-            EngineKind::ChineCore => {
+            EngineKind::BawleyCore => {
                 if self.gpu_layers.is_some() {
-                    return Err(ChineError::new(
+                    return Err(BawleyError::new(
                         ErrorCode::InvalidRequest,
                         "--gpu-layers applies only to --engine llama (the Metal performance baseline); arithmetic diagnostics stay CPU",
                     ));
                 }
                 if self.per_token_delay_ms.is_some() {
-                    return Err(ChineError::new(
+                    return Err(BawleyError::new(
                         ErrorCode::InvalidRequest,
                         "per-token delay is a reference-test-engine test aid; real engines never simulate slowness",
                     ));
                 }
                 if self.speculative == Some(true) && self.speculative_lookup == Some(true) {
-                    return Err(ChineError::new(
+                    return Err(BawleyError::new(
                         ErrorCode::InvalidRequest,
                         "--speculative (MTP head) and --speculative-lookup (n-gram) cannot both be enabled",
                     ));
                 }
                 if let Some(slots) = self.decode_slots {
                     if !(1..=8).contains(&slots) {
-                        return Err(ChineError::new(
+                        return Err(BawleyError::new(
                             ErrorCode::InvalidRequest,
                             format!("--decode-slots {slots} is outside the supported range 1..=8"),
                         ));
                     }
                     if slots > 1 {
                         if self.speculative == Some(true) || self.speculative_lookup == Some(true) {
-                            return Err(ChineError::new(
+                            return Err(BawleyError::new(
                                 ErrorCode::InvalidRequest,
                                 "--decode-slots > 1 cannot be combined with --speculative or --speculative-lookup",
                             ));
                         }
                         if self.prefix_cache == Some(true) {
-                            return Err(ChineError::new(
+                            return Err(BawleyError::new(
                                 ErrorCode::InvalidRequest,
                                 "--decode-slots > 1 cannot be combined with prefix_cache=true in this build",
                             ));
@@ -113,50 +113,50 @@ impl ExecutionOptions {
             }
             EngineKind::LlamaCpp => {
                 if self.kernels.is_some() || self.storage.is_some() {
-                    return Err(ChineError::new(
+                    return Err(BawleyError::new(
                         ErrorCode::InvalidRequest,
-                        "--kernels/--storage apply to the chinecore engine; llama.cpp selects its own kernels",
+                        "--kernels/--storage apply to the bawleycore engine; llama.cpp selects its own kernels",
                     ));
                 }
                 if self.numerical_profile.is_some() {
-                    return Err(ChineError::new(
+                    return Err(BawleyError::new(
                         ErrorCode::InvalidRequest,
-                        "--chinecore-profile applies to the chinecore engine",
+                        "--bawleycore-profile applies to the bawleycore engine",
                     ));
                 }
                 if self.profile.is_some() {
-                    return Err(ChineError::new(
+                    return Err(BawleyError::new(
                         ErrorCode::InvalidRequest,
-                        "phase profile counters apply to the chinecore engine",
+                        "phase profile counters apply to the bawleycore engine",
                     ));
                 }
                 if self.prefix_cache.is_some() {
-                    return Err(ChineError::new(
+                    return Err(BawleyError::new(
                         ErrorCode::InvalidRequest,
-                        "the prefix cache option applies to the chinecore engine",
+                        "the prefix cache option applies to the bawleycore engine",
                     ));
                 }
                 if self.speculative.is_some() {
-                    return Err(ChineError::new(
+                    return Err(BawleyError::new(
                         ErrorCode::InvalidRequest,
-                        "--speculative applies to the chinecore engine (MTP speculative decoding)",
+                        "--speculative applies to the bawleycore engine (MTP speculative decoding)",
                     ));
                 }
                 if self.speculative_lookup.is_some() {
-                    return Err(ChineError::new(
+                    return Err(BawleyError::new(
                         ErrorCode::InvalidRequest,
-                        "--speculative-lookup applies to the chinecore engine (n-gram lookup speculation)",
+                        "--speculative-lookup applies to the bawleycore engine (n-gram lookup speculation)",
                     ));
                 }
                 if self.decode_slots.is_some() {
-                    return Err(ChineError::new(
+                    return Err(BawleyError::new(
                         ErrorCode::InvalidRequest,
-                        "decode_slots applies to the chinecore engine",
+                        "decode_slots applies to the bawleycore engine",
                     ));
                 }
                 if let Some(n) = self.gpu_layers {
                     if n < 0 {
-                        return Err(ChineError::new(
+                        return Err(BawleyError::new(
                             ErrorCode::InvalidRequest,
                             "--gpu-layers must be >= 0",
                         ));
@@ -168,7 +168,7 @@ impl ExecutionOptions {
                 let mut without_test_aid = self.clone();
                 without_test_aid.per_token_delay_ms = None;
                 if without_test_aid != Self::default() {
-                    return Err(ChineError::new(
+                    return Err(BawleyError::new(
                         ErrorCode::InvalidRequest,
                         "the reference test engine executes synthetic work and accepts no execution options",
                     ));
@@ -184,7 +184,7 @@ impl ExecutionOptions {
     pub fn load_json(&self, kind: EngineKind) -> Option<Value> {
         let mut obj = Map::new();
         match kind {
-            EngineKind::ChineCore => {
+            EngineKind::BawleyCore => {
                 if let Some(v) = self.weight_cache_bytes {
                     obj.insert("weight_cache_bytes".into(), Value::from(v));
                 }
@@ -243,10 +243,10 @@ impl ExecutionOptions {
     /// Exact KV storage layout (`block_bytes` per `block_elems`) in the
     /// engine's *actual* representation (ADR-014 item 4):
     ///
-    /// - ChineCore Metal with `q8_0` => 34 B per 32 elements (46.875% smaller
+    /// - BawleyCore Metal with `q8_0` => 34 B per 32 elements (46.875% smaller
     ///   than f16); with `f16` => 2 B/elem; with `f32` => 4 B/elem;
-    /// - ChineCore CPU dense keeps f32 (4 B/elem);
-    /// - ChineCore hybrid (qwen35) defaults to packed f16 (2 B/elem);
+    /// - BawleyCore CPU dense keeps f32 (4 B/elem);
+    /// - BawleyCore hybrid (qwen35) defaults to packed f16 (2 B/elem);
     /// - llama.cpp honors its cache type (f16 default);
     /// - reference-test uses the declared fallback.
     pub fn kv_storage_layout(
@@ -254,10 +254,10 @@ impl ExecutionOptions {
         kind: EngineKind,
         hybrid_linear_attention: bool,
         fallback: u32,
-    ) -> chine_planner::KvStorageLayout {
-        use chine_planner::KvStorageLayout;
+    ) -> bawley_planner::KvStorageLayout {
+        use bawley_planner::KvStorageLayout;
         match kind {
-            EngineKind::ChineCore => {
+            EngineKind::BawleyCore => {
                 let metal = matches!(self.kernels, Some(KernelSelection::Metal));
                 match self.kv_precision.as_deref() {
                     Some("q8_0") if metal => KvStorageLayout::Q8_0,
@@ -280,9 +280,9 @@ impl ExecutionOptions {
     /// This is the number the planner must price; a nominal precision is
     /// never used. The width is resolved by backend AND model family:
     ///
-    /// - ChineCore + dense attention keeps f32 values even in its f16-rounded
+    /// - BawleyCore + dense attention keeps f32 values even in its f16-rounded
     ///   mode, so it is always 4 bytes;
-    /// - ChineCore + hybrid linear attention (qwen35) stores packed KV at the
+    /// - BawleyCore + hybrid linear attention (qwen35) stores packed KV at the
     ///   declared precision — f16 by default, f32 when selected — so the
     ///   planner prices 2 or 4 exactly as the executor allocates;
     /// - llama.cpp honors its configured cache type (f16 default);
@@ -295,7 +295,7 @@ impl ExecutionOptions {
         fallback: u32,
     ) -> u32 {
         match kind {
-            EngineKind::ChineCore => {
+            EngineKind::BawleyCore => {
                 if hybrid_linear_attention {
                     match self.kv_precision.as_deref() {
                         Some("f32") => 4,
@@ -355,7 +355,7 @@ impl ExecutionOptions {
             kv_precision: stats.kv_precision.clone(),
         };
         let mismatch = |what: &str, requested: &str, resolved: Option<&str>| {
-            ChineError::new(
+            BawleyError::new(
                 ErrorCode::WorkerFailed,
                 format!(
                     "requested {what} {requested:?} but the worker resolved {}; refusing to record this run as the requested configuration",
@@ -449,8 +449,8 @@ mod tests {
             speculative_lookup: Some(true),
             ..Default::default()
         };
-        lookup.validate(EngineKind::ChineCore).unwrap();
-        let json = lookup.load_json(EngineKind::ChineCore).unwrap();
+        lookup.validate(EngineKind::BawleyCore).unwrap();
+        let json = lookup.load_json(EngineKind::BawleyCore).unwrap();
         assert_eq!(json["speculative_lookup"], serde_json::json!(true));
         assert!(lookup.validate(EngineKind::LlamaCpp).is_err());
         assert!(lookup.validate(EngineKind::ReferenceTest).is_err());
@@ -460,13 +460,13 @@ mod tests {
             speculative_lookup: Some(true),
             ..Default::default()
         };
-        assert!(both_spec.validate(EngineKind::ChineCore).is_err());
+        assert!(both_spec.validate(EngineKind::BawleyCore).is_err());
 
         let batch = ExecutionOptions {
             decode_slots: Some(4),
             ..Default::default()
         };
-        batch.validate(EngineKind::ChineCore).unwrap();
+        batch.validate(EngineKind::BawleyCore).unwrap();
         assert!(batch.validate(EngineKind::LlamaCpp).is_err());
 
         for bad in [0u32, 9] {
@@ -474,28 +474,28 @@ mod tests {
                 decode_slots: Some(bad),
                 ..Default::default()
             };
-            assert!(o.validate(EngineKind::ChineCore).is_err());
+            assert!(o.validate(EngineKind::BawleyCore).is_err());
         }
         assert!(ExecutionOptions {
             decode_slots: Some(4),
             speculative: Some(true),
             ..Default::default()
         }
-        .validate(EngineKind::ChineCore)
+        .validate(EngineKind::BawleyCore)
         .is_err());
         assert!(ExecutionOptions {
             decode_slots: Some(4),
             speculative_lookup: Some(true),
             ..Default::default()
         }
-        .validate(EngineKind::ChineCore)
+        .validate(EngineKind::BawleyCore)
         .is_err());
         assert!(ExecutionOptions {
             decode_slots: Some(4),
             prefix_cache: Some(true),
             ..Default::default()
         }
-        .validate(EngineKind::ChineCore)
+        .validate(EngineKind::BawleyCore)
         .is_err());
     }
 }
@@ -506,17 +506,17 @@ mod kv_width_tests {
 
     #[test]
     fn kv_width_resolves_by_backend_and_model_family() {
-        // Dense ChineCore keeps f32 values regardless of the nominal profile.
+        // Dense BawleyCore keeps f32 values regardless of the nominal profile.
         let dense = ExecutionOptions::default();
         assert_eq!(
-            dense.kv_bytes_per_element(EngineKind::ChineCore, false, 2),
+            dense.kv_bytes_per_element(EngineKind::BawleyCore, false, 2),
             4
         );
 
         // Hybrid (qwen35) packed KV prices the declared precision.
         let default_hybrid = ExecutionOptions::default();
         assert_eq!(
-            default_hybrid.kv_bytes_per_element(EngineKind::ChineCore, true, 2),
+            default_hybrid.kv_bytes_per_element(EngineKind::BawleyCore, true, 2),
             2,
             "packed f16 is the default"
         );
@@ -525,7 +525,7 @@ mod kv_width_tests {
             ..Default::default()
         };
         assert_eq!(
-            f32_kv.kv_bytes_per_element(EngineKind::ChineCore, true, 2),
+            f32_kv.kv_bytes_per_element(EngineKind::BawleyCore, true, 2),
             4
         );
         assert_eq!(
@@ -551,12 +551,12 @@ mod kv_width_tests {
             ..Default::default()
         };
         assert_eq!(
-            metal_q8.kv_storage_layout(EngineKind::ChineCore, false, 2),
-            chine_planner::KvStorageLayout::Q8_0
+            metal_q8.kv_storage_layout(EngineKind::BawleyCore, false, 2),
+            bawley_planner::KvStorageLayout::Q8_0
         );
         assert_eq!(
-            metal_q8.kv_storage_layout(EngineKind::ChineCore, true, 2),
-            chine_planner::KvStorageLayout::Q8_0
+            metal_q8.kv_storage_layout(EngineKind::BawleyCore, true, 2),
+            bawley_planner::KvStorageLayout::Q8_0
         );
     }
 }

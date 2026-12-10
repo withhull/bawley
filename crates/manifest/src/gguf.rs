@@ -11,7 +11,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{ChineError, ErrorCode, Result};
+use crate::error::{BawleyError, ErrorCode, Result};
 use crate::ggml;
 use crate::ids::{hash_of, now_unix_ms, sha256_hex, Id};
 use crate::records::TensorStats;
@@ -420,7 +420,7 @@ fn resolve_split_shard_paths(
 ) -> Result<Vec<std::path::PathBuf>> {
     const MAX_SHARDS: u64 = 256;
     if !(2..=MAX_SHARDS).contains(&split_count) {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::InvalidArtifact,
             format!("split.count {split_count} is outside supported range 2..={MAX_SHARDS}"),
         ));
@@ -429,14 +429,14 @@ fn resolve_split_shard_paths(
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or_else(|| {
-            ChineError::new(
+            BawleyError::new(
                 ErrorCode::InvalidArtifact,
                 "multi-shard GGUF path has no valid UTF-8 filename",
             )
         })?;
     let expected_suffix = format!("-00001-of-{split_count:05}.gguf");
     let prefix = fname.strip_suffix(&expected_suffix).ok_or_else(|| {
-        ChineError::new(
+        BawleyError::new(
             ErrorCode::InvalidArtifact,
             format!(
                 "multi-shard GGUF {fname:?} does not match expected shard-1 naming *{expected_suffix}"
@@ -457,13 +457,13 @@ fn resolve_split_shard_paths(
 /// `split.count > 1`) without reading tensor data.
 pub fn inspect(path: &Path, limits: &Limits) -> Result<GgufInspection> {
     let file = std::fs::File::open(path).map_err(|e| {
-        ChineError::new(
+        BawleyError::new(
             ErrorCode::InvalidArtifact,
             format!("cannot open {}: {e}", path.display()),
         )
         .with_source(e)
     })?;
-    let file_len = file.metadata().map_err(ChineError::from)?.len();
+    let file_len = file.metadata().map_err(BawleyError::from)?.len();
     let mut reader = BufReader::with_capacity(1 << 20, file);
     let mut inspection = inspect_reader(&mut reader, file_len, limits, None)?;
 
@@ -471,7 +471,7 @@ pub fn inspect(path: &Path, limits: &Limits) -> Result<GgufInspection> {
     if split_count > 1 {
         let split_no = inspection.get_u64("split.no").unwrap_or(0);
         if split_no != 0 {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::InvalidArtifact,
                 format!(
                     "{} is shard {} of {split_count}; pass shard 1 (-00001-of-{split_count:05}.gguf)",
@@ -490,7 +490,7 @@ pub fn inspect(path: &Path, limits: &Limits) -> Result<GgufInspection> {
 
         for (shard_idx, shard_path) in shard_paths.iter().enumerate().skip(1) {
             let sf = std::fs::File::open(shard_path).map_err(|e| {
-                ChineError::new(
+                BawleyError::new(
                     ErrorCode::InvalidArtifact,
                     format!(
                         "missing multi-shard GGUF sibling {} (shard {} of {split_count}): {e}",
@@ -501,13 +501,13 @@ pub fn inspect(path: &Path, limits: &Limits) -> Result<GgufInspection> {
                 .with_source(e)
                 .with_action("Download all sibling GGUF shards into the same directory.")
             })?;
-            let slen = sf.metadata().map_err(ChineError::from)?.len();
+            let slen = sf.metadata().map_err(BawleyError::from)?.len();
             let mut sreader = BufReader::with_capacity(1 << 20, sf);
             let sub = inspect_reader(&mut sreader, slen, limits, None)?;
             if sub.get_u64("split.count") != Some(split_count)
                 || sub.get_u64("split.no") != Some(shard_idx as u64)
             {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidArtifact,
                     format!(
                         "shard {} header split metadata mismatch (expected split.no={shard_idx}, split.count={split_count})",
@@ -517,14 +517,14 @@ pub fn inspect(path: &Path, limits: &Limits) -> Result<GgufInspection> {
             }
             shard_extents.push((sub.data_start, sub.file_len));
             total_file_len = total_file_len.checked_add(sub.file_len).ok_or_else(|| {
-                ChineError::new(
+                BawleyError::new(
                     ErrorCode::InvalidArtifact,
                     "combined shard file_len overflows u64",
                 )
             })?;
             for mut t in sub.tensors {
                 if !seen.insert(t.name.clone()) {
-                    return Err(ChineError::new(
+                    return Err(BawleyError::new(
                         ErrorCode::InvalidArtifact,
                         format!(
                             "duplicate tensor {:?} across GGUF shards (shard {})",
@@ -537,7 +537,7 @@ pub fn inspect(path: &Path, limits: &Limits) -> Result<GgufInspection> {
                 inspection.tensors.push(t);
             }
             if inspection.tensors.len() as u64 > limits.max_tensors {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidArtifact,
                     format!(
                         "combined multi-shard tensor count {} exceeds limit {}",
@@ -551,7 +551,7 @@ pub fn inspect(path: &Path, limits: &Limits) -> Result<GgufInspection> {
 
         if let Some(expected_total) = inspection.get_u64("split.tensors.count") {
             if inspection.tensors.len() as u64 != expected_total {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::InvalidArtifact,
                     format!(
                         "multi-shard GGUF declared split.tensors.count={expected_total}, found {}",
@@ -583,14 +583,14 @@ pub fn inspect_reader<R: Read + Seek>(
     let mut magic = [0u8; 4];
     r.read_exact_bytes(&mut magic)?;
     if &magic != GGUF_MAGIC {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::InvalidArtifact,
             "file does not start with the GGUF magic",
         ));
     }
     let version = r.read_u32()?;
     if version != 2 && version != 3 {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::InvalidArtifact,
             format!("unsupported GGUF version {version} (expected 2 or 3)"),
         ));
@@ -598,7 +598,7 @@ pub fn inspect_reader<R: Read + Seek>(
     let tensor_count = r.read_u64()?;
     let kv_count = r.read_u64()?;
     if tensor_count > limits.max_tensors {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::InvalidArtifact,
             format!(
                 "tensor count {tensor_count} exceeds limit {}",
@@ -681,7 +681,7 @@ pub fn inspect_reader<R: Read + Seek>(
         let type_id = r.read_u32()?;
         let offset = r.read_u64()?;
         let byte_size = ggml::tensor_bytes(type_id, elems)
-            .map_err(|e| ChineError::new(e.code(), format!("tensor {name:?}: {}", e.message())))?;
+            .map_err(|e| BawleyError::new(e.code(), format!("tensor {name:?}: {}", e.message())))?;
         tensors.push(GgufTensor {
             name,
             dims,
@@ -854,8 +854,8 @@ fn read_value_of_type<R: Read>(
     })
 }
 
-fn bad(msg: impl Into<String>) -> ChineError {
-    ChineError::new(ErrorCode::InvalidArtifact, msg)
+fn bad(msg: impl Into<String>) -> BawleyError {
+    BawleyError::new(ErrorCode::InvalidArtifact, msg)
 }
 
 fn align_up(value: u64, align: u64) -> Option<u64> {
@@ -938,7 +938,7 @@ impl<'a, R: Read> CountingReader<'a, R> {
 pub fn seek_to_data<R: Seek>(reader: &mut R, inspection: &GgufInspection) -> Result<()> {
     reader
         .seek(SeekFrom::Start(inspection.data_start))
-        .map_err(ChineError::from)?;
+        .map_err(BawleyError::from)?;
     Ok(())
 }
 

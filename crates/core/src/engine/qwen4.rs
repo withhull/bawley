@@ -6,8 +6,8 @@
 //!
 //! All equations are derived verbatim from `ggml-org/llama.cpp/src/models/qwen4exp.cpp`.
 
-use chine_manifest::error::{ChineError, ErrorCode, Result};
-use chine_manifest::ggml;
+use bawley_manifest::error::{BawleyError, ErrorCode, Result};
+use bawley_manifest::ggml;
 
 use super::graph::PleSpec;
 use super::WeightSource;
@@ -80,7 +80,7 @@ pub fn read_ple_embeddings(
         let rows = compute_ple_rows(spec, tokens, start_pos + i);
         for row in rows {
             let off = (row as u64).checked_mul(row_bytes as u64).ok_or_else(|| {
-                ChineError::new(ErrorCode::InvalidArtifact, "PLE table row offset overflow")
+                BawleyError::new(ErrorCode::InvalidArtifact, "PLE table row offset overflow")
             })?;
             src.read_tensor_into(spec.table.index, off, &mut raw)?;
             let start = out.len();

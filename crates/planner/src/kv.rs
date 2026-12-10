@@ -5,7 +5,7 @@
 //! This module computes the exact analog from the resolved geometry:
 //! `layers x seq x kv_heads x (key_length + value_length) x bytes`.
 
-use chine_manifest::adapter::KvGeometry;
+use bawley_manifest::adapter::KvGeometry;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KvStorageLayout {

@@ -8,8 +8,8 @@ use super::graph::{
 };
 use crate::model::{Qwen3Config, TensorNames};
 use crate::qwen35::{Qwen35AttentionTensors, Qwen35Config, Qwen35Layout};
-use chine_manifest::error::{ChineError, ErrorCode, Result};
-use chine_manifest::gguf::GgufInspection;
+use bawley_manifest::error::{BawleyError, ErrorCode, Result};
+use bawley_manifest::gguf::GgufInspection;
 
 fn t(r: &crate::qwen35::TensorRef) -> Tensor {
     Tensor { index: r.index }
@@ -145,7 +145,7 @@ fn qwen35_graph(
 /// `insp` (every tensor present).
 pub fn qwen3(cfg: &Qwen3Config, names: &TensorNames, insp: &GgufInspection) -> Result<ModelGraph> {
     if cfg.key_length != cfg.value_length {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::UnsupportedArchitecture,
             format!(
                 "dense Qwen3 with key length {} != value length {} has no engine block; attention heads are square",
@@ -160,7 +160,7 @@ pub fn qwen3(cfg: &Qwen3Config, names: &TensorNames, insp: &GgufInspection) -> R
             .position(|t| t.name == name)
             .map(|index| Tensor { index })
             .ok_or_else(|| {
-                ChineError::new(
+                BawleyError::new(
                     ErrorCode::UnsupportedArchitecture,
                     format!("artifact is missing required tensor {name:?} for dense Qwen3"),
                 )
@@ -240,7 +240,7 @@ const GEMMA3_SWA_ROPE_BASE: f32 = 10_000.0;
 /// (RoPE scaling, logit soft-capping, another layer pattern) are refused.
 pub fn gemma3(insp: &GgufInspection) -> Result<ModelGraph> {
     let refuse = |what: String| {
-        ChineError::new(ErrorCode::UnsupportedArchitecture, what)
+        BawleyError::new(ErrorCode::UnsupportedArchitecture, what)
             .with_action("Use a Gemma 3 text artifact this graph expresses exactly; variants are never approximated.")
     };
     let num = |key: &str| -> Result<usize> {
@@ -380,7 +380,7 @@ pub fn gemma3(insp: &GgufInspection) -> Result<ModelGraph> {
 /// SwiGLU FFNs, tied or untied output head.
 pub fn llama(insp: &GgufInspection) -> Result<ModelGraph> {
     let refuse = |what: String| {
-        ChineError::new(ErrorCode::UnsupportedArchitecture, what)
+        BawleyError::new(ErrorCode::UnsupportedArchitecture, what)
             .with_action("Use a standard dense llama-architecture GGUF; unsupported variants are never approximated.")
     };
     let num = |key: &str| -> Result<usize> {
@@ -533,7 +533,7 @@ pub fn llama(insp: &GgufInspection) -> Result<ModelGraph> {
 /// SwiGLU FFNs, and tied or untied output head.
 pub fn qwen2(insp: &GgufInspection) -> Result<ModelGraph> {
     let refuse = |what: String| {
-        ChineError::new(ErrorCode::UnsupportedArchitecture, what).with_action(
+        BawleyError::new(ErrorCode::UnsupportedArchitecture, what).with_action(
             "Use a standard dense qwen2/qwen2.5 GGUF; unsupported variants are never approximated.",
         )
     };
@@ -686,7 +686,7 @@ pub fn qwen2(insp: &GgufInspection) -> Result<ModelGraph> {
 /// all three `*_shexp.weight` tensors are present). Never drops experts.
 pub fn qwen3moe(insp: &GgufInspection) -> Result<ModelGraph> {
     let refuse = |what: String| {
-        ChineError::new(ErrorCode::UnsupportedArchitecture, what).with_action(
+        BawleyError::new(ErrorCode::UnsupportedArchitecture, what).with_action(
             "Use a Qwen3-MoE GGUF artifact with stacked 3-D expert tensors (ffn_*_exps.weight).",
         )
     };
@@ -877,7 +877,7 @@ pub fn qwen3moe(insp: &GgufInspection) -> Result<ModelGraph> {
 /// trailing MTP block. Derived verbatim from `llama.cpp/src/models/qwen35moe.cpp`.
 pub fn qwen35moe(insp: &GgufInspection) -> Result<ModelGraph> {
     let refuse = |what: String| {
-        ChineError::new(ErrorCode::UnsupportedArchitecture, what).with_action(
+        BawleyError::new(ErrorCode::UnsupportedArchitecture, what).with_action(
             "Use a Qwen3.5/Qwen3.6 MoE GGUF artifact (general.architecture = qwen35moe).",
         )
     };
@@ -1205,7 +1205,7 @@ pub fn qwen35moe(insp: &GgufInspection) -> Result<ModelGraph> {
 /// - Optional off-GPU host-streamed Per-Layer N-Gram Embeddings (`per_layer_token_embd.weight`).
 pub fn qwen4exp(insp: &GgufInspection) -> Result<ModelGraph> {
     let refuse = |what: String| {
-        ChineError::new(ErrorCode::UnsupportedArchitecture, what)
+        BawleyError::new(ErrorCode::UnsupportedArchitecture, what)
             .with_action("Use a Qwen3.8/Qwen4 GGUF artifact (general.architecture = qwen4exp).")
     };
     let num = |key: &str| -> Result<usize> {

@@ -1,6 +1,6 @@
 # ADR-011: One unified layer engine for every model family
 
-Status: **accepted** (2026-10-26). Extends ADR-005 (ChineCore behind
+Status: **accepted** (2026-10-26). Extends ADR-005 (BawleyCore behind
 `InferenceBackend`) and ADR-007 (Metal ABI). Supersedes the per-family
 forward passes (`forward.rs`/`gpu.rs` for dense Qwen3, `qwen35_forward.rs`
 /`qwen35_gpu.rs` for Qwen3.5) once their migration gates pass.
@@ -77,7 +77,7 @@ never in a family-specific path.
 - One place to optimize: every gain reaches every family.
 - The migration costs some performance work now (rebuilding today's
   Qwen3.5 speed on blocks). The bit-identical gate makes that safe.
-- The CLI, worker protocol and planner contracts do not change; ChineCore
+- The CLI, worker protocol and planner contracts do not change; BawleyCore
   still implements `InferenceBackend`.
 
 ## Step 1 record (2026-10-26): Qwen3.5 served through the engine
@@ -106,7 +106,7 @@ never in a family-specific path.
   - The derived RoPE tables are now priced as scratch, not weights. The
     planner reserves exactly the artifact's bytes, and on the 2B (no MTP
     block, so no slack) the old classing was rightly refused by 768 B.
-- **2B evidence:** `chine run` (unified engine) and pinned llama.cpp
+- **2B evidence:** `bawley run` (unified engine) and pinned llama.cpp
   Metal produce the same 16 greedy tokens for "The capital of France
   is".
 - Next: step 2 (dense Qwen3 on the same blocks), and the graph-driven CPU
@@ -132,7 +132,7 @@ never in a family-specific path.
   produce the CPU rule's tokens at every step (fixture and pinned, 40
   steps). In-process the step is GPU-bound (14.2–15.0 ms for all three
   paths: the logits download was not the cost). Served decode via
-  `chine bench` (128 in / 256 out, ABAB): 56.5 → 64.0 and 51.0 → 59.0
+  `bawley bench` (128 in / 256 out, ABAB): 56.5 → 64.0 and 51.0 → 59.0
   tok/s (+13–16%), locally-calibrated.
 
 ## Engine note (2026-10-26): chunk-wide mixer cores in prefill
@@ -235,8 +235,8 @@ never in a family-specific path.
 
 ## Engine note (2026-10-26): GEMM kernel variants measured, none kept
 
-Isolated timing (`q8_0_gemm_batch_timing` with `CHINE_PROFILE=1
-CHINE_GEMM_MMA=1`, now batches 32 and 128 after a warm-up, 100
+Isolated timing (`q8_0_gemm_batch_timing` with `BAWLEY_PROFILE=1
+BAWLEY_GEMM_MMA=1`, now batches 32 and 128 after a warm-up, 100
 iterations; M3 8 GB, alternating prebuilt binaries, two passes). Baseline
 at 128 tokens: 3584x1024 470-500 us, 6144x1024 787-830 us, 1024x3584
 500-556 us, about 2 TFLOP/s f32. Variants, all tolerance-passing:
@@ -362,7 +362,7 @@ three passes each; full prefill ~330 ms):
   dispatches, wall time per dispatch.
   - llama.cpp: `benchmarks/tools/ggml-mul-mat.c`, which runs the pinned
     ggml's `mul_mat` (it selects `kernel_mul_mm_q8_0_f32`).
-  - ChineCore: `q8_0_gemm_mma_grouped_wall_timing_when_requested`.
+  - BawleyCore: `q8_0_gemm_mma_grouped_wall_timing_when_requested`.
   - Cross-check: the ggml per-node cost from 2-node minus 1-node graphs
     matches its serial 16-node figure, so concurrency does not explain it.
 - **llama.cpp was 1.3-1.4x faster.** At 128 tokens: 3584x1024 391-420 vs
@@ -415,7 +415,7 @@ three passes each; full prefill ~330 ms):
 - **The remaining ~6% is precision.** The same kernel with f16 operand
   tiles (information only) matches llama.cpp exactly: 388-392 / 639-674 /
   441 us. llama.cpp rounds dequantized weights and activations to f16
-  before multiplying; ChineCore keeps f32 (the oracle-f32 profile).
+  before multiplying; BawleyCore keeps f32 (the oracle-f32 profile).
   Adopting f16 operands would be a declared profile change (ADR-010) and
   a product decision, not an optimization.
 - **In the model** (pinned 0.8B, M3 8 GB idle, prebuilt binaries
@@ -631,13 +631,13 @@ three passes each; full prefill ~330 ms):
     up from 94% (two AC runs with f32 operands) and 86% (noisy battery
     run). The Phase 1 prefill bar is met on the 2B in this run;
     reproduction pending by the repo's convention. Both engines were
-    steady this run (ChineCore 600-602 ms, llama.cpp 587-588 ms).
+    steady this run (BawleyCore 600-602 ms, llama.cpp 587-588 ms).
   - Gemma 3 1B (f16 KV, ignore-EOS, `…-gemma3-1b-f16op-quiet`): warm
     TTFT 330 vs 290 ms, paired 1.14× (~88%, within the recorded 85-90%
     band — the residual is the 5% kernel gap at its 6912x1152 FFN
     shapes above); warm decode 65.04 vs 75.89 tok/s, paired 0.857 —
     llama.cpp's fastest recorded decode round (75.9-76.1 tok/s; it
-    swings 61-76 across runs) while ChineCore is unchanged and steady
+    swings 61-76 across runs) while BawleyCore is unchanged and steady
     (64.90-65.19, median 65.04, identical to every prior run). The
     profile does not touch decode.
 
@@ -673,7 +673,7 @@ three passes each; full prefill ~330 ms):
   `5f242d0`, all rounds valid, zero swap,
   `…-gemma3-1b-f16op-tuned-quiet`).** Warm TTFT 326 vs llama.cpp 289 ms
   — paired 1.13x, prefill **~88.5%** (pairs 1.128 / 1.128 / 1.062);
-  paired decode 0.860 (ChineCore steady 65.0 ± 0.2 as in every recorded
+  paired decode 0.860 (BawleyCore steady 65.0 ± 0.2 as in every recorded
   run; llama.cpp swung to 62.5 tok/s in round 3). The >= 90% prefill
   bar is **not crossed** on Gemma 3 by the median. Correction, recorded
   plainly: the -9.5% quoted above from in-process profiles compared
@@ -734,7 +734,7 @@ three passes each; full prefill ~330 ms):
   `6abf2a8`, all rounds valid, zero swap,
   `…-gemma3-1b-fusednorm-quiet`).** Warm TTFT 326/326/325 ms —
   **identical to the run before the fusion** (paired 1.13x, prefill
-  ~88.5%; pairs 1.128/1.128/1.126). Paired decode 0.862, ChineCore
+  ~88.5%; pairs 1.128/1.128/1.126). Paired decode 0.862, BawleyCore
   steady 65.2-65.4, llama.cpp in its fast mode (75.7-76.0). The bar is
   not crossed, and the projection (~6-7 ms off the TTFT) was wrong.
   **Recorded plainly: this is the second projection from ungrouped
@@ -825,7 +825,7 @@ three passes each; full prefill ~330 ms):
   at parity; the gap is the decode attention; two attempts, one anomaly,
   honestly recorded.**
 - **Isolated GEMV parity (the question as posed).** A wall-timing harness
-  (CHINE_PROFILE=1, `q8_0_gemv_timing_when_requested`) measured our
+  (BAWLEY_PROFILE=1, `q8_0_gemv_timing_when_requested`) measured our
   per-row Q8_0 GEMV against pinned llama.cpp `mul_mv` at the Gemma decode
   shapes, same window: 6912x1152 152 vs 156 us, 1152x6912 132 vs 135,
   1024x1152 33.5 vs 28.8, 256x1152 23.6 vs 22.9, head 262144x1152 4445 vs
@@ -1085,7 +1085,7 @@ three passes each; full prefill ~330 ms):
   (ours 74.2 -> 86.4; llama ~75 -> 102), but llama gains 1.36x where
   we gain 1.16x. Correction of this note's first draft, which closed
   the model arithmetic on "388 MB/token" and mis-read the Q4_1 hint:
-  the per-operator decode profile (the same CHINE_PROFILE instrument
+  the per-operator decode profile (the same BAWLEY_PROFILE instrument
   as the Qwen record, `profile_gemma3_decode_when_requested`) shows
   per token **Q4_0 gemv 9.56 ms = 56.6%** (gate/up 6912x1152 5.98 ms
   across 52 calls = 115 us = **38.9 GB/s**, down 1152x6912 2.01 ms =
@@ -1145,7 +1145,7 @@ three passes each; full prefill ~330 ms):
   run's 102.11-102.53 control) pair at **0.898-0.902 — at the bar,
   not over it**; the median's third pair comes from llama's
   recorded round-to-round bimodality (its round 3 swung to 86.93
-  while ChineCore held 91.73). The fix's request-level effect: warm
+  while BawleyCore held 91.73). The fix's request-level effect: warm
   decode 86.39 → **91.73 (+6.2%)**, within the in-model projection's
   reach (+8% projected, the quiet machine pays most of it). Warm
   TTFT 311/311/312 vs 286/286/288 — paired 1.09×, prefill ~92%,

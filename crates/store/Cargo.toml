@@ -1,15 +1,15 @@
 [package]
-name = "chine-store"
+name = "bawley-store"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Chine artifact store: imports, controlled downloads, packing, and cache lifecycle"
+description = "Bawley artifact store: imports, controlled downloads, packing, and cache lifecycle"
 
 [dependencies]
-chine-manifest.workspace = true
+bawley-manifest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

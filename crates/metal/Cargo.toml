@@ -1,15 +1,15 @@
 [package]
-name = "chine-metal"
+name = "bawley-metal"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "ChineCore Metal path: narrow C ABI (ADR-007) with typed Rust handles"
+description = "BawleyCore Metal path: narrow C ABI (ADR-007) with typed Rust handles"
 
 [dependencies]
-chine-manifest.workspace = true
+bawley-manifest.workspace = true
 
 [build-dependencies]
 cc = "1.2"

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Package a standalone Apple Silicon macOS release tarball for Chine.
+# Package a standalone Apple Silicon macOS release tarball for Bawley.
 #
 # Usage:
 #   scripts/package-macos.sh [--skip-build]
@@ -9,8 +9,8 @@
 #   NOTARY_PROFILE      xcrun notarytool keychain profile (requires CODESIGN_IDENTITY)
 #
 # Outputs (under dist/, gitignored):
-#   dist/chine-<version>-macos-arm64.tar.gz
-#   dist/chine-<version>-macos-arm64.tar.gz.sha256
+#   dist/bawley-<version>-macos-arm64.tar.gz
+#   dist/bawley-<version>-macos-arm64.tar.gz.sha256
 #   dist/SHA256SUMS
 set -eu
 cd "$(dirname "$0")/.."
@@ -32,10 +32,10 @@ if [ -z "$VERSION" ]; then
 fi
 
 if [ "$SKIP_BUILD" -eq 0 ]; then
-    cargo build --release -p chine-cli
+    cargo build --release -p bawley-cli
 fi
 
-BIN="target/release/chine"
+BIN="target/release/bawley"
 if [ ! -x "$BIN" ]; then
     echo "error: release binary not found at $BIN" >&2
     exit 1
@@ -49,15 +49,15 @@ if [ -n "$BAD_DEPS" ]; then
     exit 1
 fi
 
-PKG_NAME="chine-${VERSION}-macos-arm64"
+PKG_NAME="bawley-${VERSION}-macos-arm64"
 STAGE_DIR="dist/${PKG_NAME}"
 TARBALL="dist/${PKG_NAME}.tar.gz"
 
 rm -rf "$STAGE_DIR" "$TARBALL" "${TARBALL}.sha256"
 mkdir -p "$STAGE_DIR"
 
-cp "$BIN" "${STAGE_DIR}/chine"
-chmod 0755 "${STAGE_DIR}/chine"
+cp "$BIN" "${STAGE_DIR}/bawley"
+chmod 0755 "${STAGE_DIR}/bawley"
 cp README.md "${STAGE_DIR}/README.md"
 cp LICENSE "${STAGE_DIR}/LICENSE"
 cp NOTICE "${STAGE_DIR}/NOTICE"
@@ -65,8 +65,8 @@ cp docs/certification-matrix.md "${STAGE_DIR}/CERTIFICATION-MATRIX.md"
 
 if [ -n "${CODESIGN_IDENTITY:-}" ]; then
     echo "signing binary with identity: ${CODESIGN_IDENTITY}"
-    codesign --force --options runtime --timestamp --sign "$CODESIGN_IDENTITY" "${STAGE_DIR}/chine"
-    codesign --verify --strict --verbose=2 "${STAGE_DIR}/chine"
+    codesign --force --options runtime --timestamp --sign "$CODESIGN_IDENTITY" "${STAGE_DIR}/bawley"
+    codesign --verify --strict --verbose=2 "${STAGE_DIR}/bawley"
 else
     echo "note: CODESIGN_IDENTITY unset; packaging unsigned local release binary (not notarized)"
 fi
@@ -91,8 +91,8 @@ fi
 VERIFY_TMP="$(mktemp -d)"
 trap 'rm -rf "$VERIFY_TMP"' EXIT
 tar -C "$VERIFY_TMP" -xzf "$TARBALL"
-"${VERIFY_TMP}/${PKG_NAME}/chine" --version
-CHINE_DATA_DIR="${VERIFY_TMP}/data" "${VERIFY_TMP}/${PKG_NAME}/chine" doctor --json >/dev/null
+"${VERIFY_TMP}/${PKG_NAME}/bawley" --version
+BAWLEY_DATA_DIR="${VERIFY_TMP}/data" "${VERIFY_TMP}/${PKG_NAME}/bawley" doctor --json >/dev/null
 
 echo "packaged: ${TARBALL}"
 cat "${TARBALL}.sha256"

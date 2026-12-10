@@ -1,9 +1,9 @@
 //! Equivalence verification with verification-integrity guarantees.
 //!
 //! Two modes:
-//! - **scheduling-equivalence**: resident vs forced-streaming ChineCore
+//! - **scheduling-equivalence**: resident vs forced-streaming BawleyCore
 //!   (bit-exact at Stage 0; proves scheduling never changes the numbers).
-//! - **reference-comparison**: identical token IDs through ChineCore and the
+//! - **reference-comparison**: identical token IDs through BawleyCore and the
 //!   pinned llama.cpp backend, teacher-forced logits compared under a
 //!   registered tolerance.
 //!
@@ -27,13 +27,13 @@ use std::time::Duration;
 
 use serde::Serialize;
 
-use chine_backend::{ArtifactRef, BackendStats, EngineKind};
-use chine_core::forward::NumericalProfile;
-use chine_manifest::error::{ChineError, ErrorCode, Result};
-use chine_manifest::ids::{hash_of, now_unix_ms, secure_random_hex, Id};
-use chine_manifest::plan::ExecutionPlan;
-use chine_manifest::records::Confidence;
-use chine_manifest::records::EngineIdentity;
+use bawley_backend::{ArtifactRef, BackendStats, EngineKind};
+use bawley_core::forward::NumericalProfile;
+use bawley_manifest::error::{BawleyError, ErrorCode, Result};
+use bawley_manifest::ids::{hash_of, now_unix_ms, secure_random_hex, Id};
+use bawley_manifest::plan::ExecutionPlan;
+use bawley_manifest::records::Confidence;
+use bawley_manifest::records::EngineIdentity;
 
 use crate::runtime::Runtime;
 use crate::worker::{IsolatedWorker, DEFAULT_SCORE_DEADLINE};
@@ -88,10 +88,10 @@ pub struct ReferenceCompareOptions {
     pub token_count: u64,
     pub max_score_positions: u64,
     pub generate_tokens: u64,
-    pub chinecore_cache_bytes: u64,
-    /// Numerical profile for the ChineCore side; reference comparisons default
+    pub bawleycore_cache_bytes: u64,
+    /// Numerical profile for the BawleyCore side; reference comparisons default
     /// to `LlamaCpu` so both sides declare the same activation contract.
-    pub chinecore_profile: NumericalProfile,
+    pub bawleycore_profile: NumericalProfile,
     /// KV cache precision for BOTH sides ("f16" matches llama.cpp's default
     /// and is the diagnostic comparison; "f32" is available for
     /// precision-isolation runs). Recorded in the report for both engines.
@@ -102,10 +102,10 @@ pub struct ReferenceCompareOptions {
     /// Held-out qualification run: frozen inputs are derived with a different
     /// seed and a larger, disjoint workload from the calibration set.
     pub held_out: bool,
-    /// Requested kernel selection for the ChineCore side (None = default).
-    pub chinecore_kernels: Option<chine_core::KernelSelection>,
-    /// Requested weight-storage selection for the ChineCore side.
-    pub chinecore_storage: Option<chine_core::StorageSelection>,
+    /// Requested kernel selection for the BawleyCore side (None = default).
+    pub bawleycore_kernels: Option<bawley_core::KernelSelection>,
+    /// Requested weight-storage selection for the BawleyCore side.
+    pub bawleycore_storage: Option<bawley_core::StorageSelection>,
     pub score_deadline: Duration,
 }
 
@@ -115,13 +115,13 @@ impl Default for ReferenceCompareOptions {
             token_count: 12,
             max_score_positions: 6,
             generate_tokens: 8,
-            chinecore_cache_bytes: 32 * 1024 * 1024,
-            chinecore_profile: NumericalProfile::LlamaCpu,
+            bawleycore_cache_bytes: 32 * 1024 * 1024,
+            bawleycore_profile: NumericalProfile::LlamaCpu,
             kv_precision: "f16".to_string(),
             max_abs_tolerance: None,
             held_out: false,
-            chinecore_kernels: None,
-            chinecore_storage: None,
+            bawleycore_kernels: None,
+            bawleycore_storage: None,
             score_deadline: DEFAULT_SCORE_DEADLINE,
         }
     }
@@ -138,9 +138,9 @@ pub struct VerifyOptions {
     pub max_abs_tolerance: f64,
     pub require_exact: bool,
     /// Requested kernel selection for both sides (None = engine default).
-    pub kernels: Option<chine_core::KernelSelection>,
+    pub kernels: Option<bawley_core::KernelSelection>,
     /// Requested weight-storage selection for both sides.
-    pub storage: Option<chine_core::StorageSelection>,
+    pub storage: Option<bawley_core::StorageSelection>,
     pub score_deadline: Duration,
 }
 
@@ -218,25 +218,25 @@ pub struct VerifyConfigRecord {
     pub token_ids: Vec<u32>,
     pub positions: Vec<u64>,
     pub generate_tokens: u64,
-    pub chinecore_profile: Option<String>,
-    pub chinecore_cache_bytes: u64,
-    pub chinecore_block_bytes: u64,
+    pub bawleycore_profile: Option<String>,
+    pub bawleycore_cache_bytes: u64,
+    pub bawleycore_block_bytes: u64,
     pub streamed_cache_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llama_revision: Option<String>,
     pub kv_precision_requested: String,
-    /// Requested kernel selection for the ChineCore side ("scalar"/"neon"/
+    /// Requested kernel selection for the BawleyCore side ("scalar"/"neon"/
     /// "auto"; absent = engine default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub chinecore_kernels_requested: Option<String>,
-    /// Requested weight-storage selection for the ChineCore side.
+    pub bawleycore_kernels_requested: Option<String>,
+    /// Requested weight-storage selection for the BawleyCore side.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub chinecore_storage_requested: Option<String>,
-    /// What the ChineCore side actually acknowledged at load (resolved).
+    pub bawleycore_storage_requested: Option<String>,
+    /// What the BawleyCore side actually acknowledged at load (resolved).
     /// Part of the configuration hash: a run that resolved differently is a
     /// different configuration, never silently folded into the request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resolved_chinecore: Option<crate::options::AcknowledgedExecution>,
+    pub resolved_bawleycore: Option<crate::options::AcknowledgedExecution>,
     pub tolerance: f64,
     pub tolerance_source: String,
 }
@@ -299,20 +299,20 @@ fn derive_verify_inputs(
     held_out: bool,
 ) -> Result<(Vec<u32>, Vec<u64>, u64, String)> {
     let path = std::path::Path::new(&artifact.path);
-    let insp = chine_manifest::gguf::inspect(path, &chine_manifest::gguf::Limits::default())?;
+    let insp = bawley_manifest::gguf::inspect(path, &bawley_manifest::gguf::Limits::default())?;
     let embd = insp
         .tensors
         .iter()
         .find(|t| t.name == "token_embd.weight")
         .ok_or_else(|| {
-            ChineError::new(
+            BawleyError::new(
                 ErrorCode::UnsupportedArchitecture,
                 "artifact is missing token_embd.weight",
             )
         })?;
     let vocab = embd.dims.get(1).copied().unwrap_or(0);
     if vocab == 0 {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::InvalidRequest,
             "verification needs a vocabulary",
         ));
@@ -335,7 +335,7 @@ fn derive_verify_inputs(
         .filter(|p| *p < count)
         .collect();
     if positions.is_empty() {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::InvalidRequest,
             "no scoring positions fit inside the token sequence",
         ));
@@ -358,7 +358,7 @@ fn derive_verify_inputs(
 fn validate_scored_rows(positions: &[u64], rows: &[(u64, Vec<f32>)], vocab: usize) -> Result<()> {
     if rows.len() != positions.len() || !rows.iter().map(|(p, _)| *p).eq(positions.iter().copied())
     {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::WorkerFailed,
             format!(
                 "scoring result positions {:?} do not match the request {:?}",
@@ -369,7 +369,7 @@ fn validate_scored_rows(positions: &[u64], rows: &[(u64, Vec<f32>)], vocab: usiz
     }
     for (position, logits) in rows {
         if logits.len() != vocab {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::WorkerFailed,
                 format!(
                     "scoring result for position {position} has {} values; the artifact vocabulary is {vocab} (truncated or oversized rows are never compared)",
@@ -378,7 +378,7 @@ fn validate_scored_rows(positions: &[u64], rows: &[(u64, Vec<f32>)], vocab: usiz
             ));
         }
         if let Some(bad) = logits.iter().position(|v| !v.is_finite()) {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::IntegrityFailure,
                 format!(
                     "scoring result for position {position} contains a non-finite logit at index {bad}"
@@ -496,10 +496,10 @@ impl Drop for FootprintSampler {
 /// ids make collisions a bug, and the write fails closed if one appears).
 fn persist_report(runtime: &Runtime, report: &VerifyReport) -> Result<std::path::PathBuf> {
     let dir = runtime.layout.records_dir().join("verify");
-    std::fs::create_dir_all(&dir).map_err(ChineError::from)?;
+    std::fs::create_dir_all(&dir).map_err(BawleyError::from)?;
     let path = dir.join(format!("{}.json", report.run_id.as_str()));
     if path.exists() {
-        return Err(ChineError::new(
+        return Err(BawleyError::new(
             ErrorCode::Internal,
             format!(
                 "verify record {} already exists; refusing to overwrite evidence",
@@ -508,10 +508,10 @@ fn persist_report(runtime: &Runtime, report: &VerifyReport) -> Result<std::path:
         ));
     }
     let bytes = serde_json::to_vec_pretty(report)
-        .map_err(|e| chine_manifest::error::json_error(e, ErrorCode::Internal, "verify record"))?;
+        .map_err(|e| bawley_manifest::error::json_error(e, ErrorCode::Internal, "verify record"))?;
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, bytes).map_err(ChineError::from)?;
-    std::fs::rename(&tmp, &path).map_err(ChineError::from)?;
+    std::fs::write(&tmp, bytes).map_err(BawleyError::from)?;
+    std::fs::rename(&tmp, &path).map_err(BawleyError::from)?;
     Ok(path)
 }
 
@@ -536,17 +536,17 @@ fn identity_trio(worker: &IsolatedWorker) -> EngineIdentity {
 }
 
 impl Runtime {
-    /// Scheduling equivalence: resident vs forced-streaming ChineCore.
+    /// Scheduling equivalence: resident vs forced-streaming BawleyCore.
     pub fn run_equivalence(
         &self,
         plan: &ExecutionPlan,
         artifact: &ArtifactRef,
         options: &VerifyOptions,
     ) -> Result<VerifyReport> {
-        if self.engine_kind() != EngineKind::ChineCore {
-            return Err(ChineError::new(
+        if self.engine_kind() != EngineKind::BawleyCore {
+            return Err(BawleyError::new(
                 ErrorCode::InvalidRequest,
-                "verify compares chinecore scheduling configurations; open the runtime with engine chinecore",
+                "verify compares bawleycore scheduling configurations; open the runtime with engine bawleycore",
             ));
         }
         self.check_plan_fresh(plan)?;
@@ -564,7 +564,7 @@ impl Runtime {
             ..Default::default()
         };
         let (resident, resident_logits, resident_ack) = self.run_side(
-            EngineKind::ChineCore,
+            EngineKind::BawleyCore,
             "resident",
             plan,
             artifact,
@@ -576,7 +576,7 @@ impl Runtime {
             options.score_deadline,
         )?;
         let (streamed, streamed_logits, _) = self.run_side(
-            EngineKind::ChineCore,
+            EngineKind::BawleyCore,
             "forced-streaming",
             plan,
             artifact,
@@ -645,15 +645,17 @@ impl Runtime {
             token_ids: tokens,
             positions: positions.clone(),
             generate_tokens: options.generate_tokens,
-            chinecore_profile: None,
-            chinecore_cache_bytes: options.resident_cache_bytes,
-            chinecore_block_bytes: 0,
+            bawleycore_profile: None,
+            bawleycore_cache_bytes: options.resident_cache_bytes,
+            bawleycore_block_bytes: 0,
             streamed_cache_bytes: Some(options.streamed_cache_bytes),
             llama_revision: None,
             kv_precision_requested: "f32".into(),
-            chinecore_kernels_requested: options.kernels.map(|k| format!("{k:?}").to_lowercase()),
-            chinecore_storage_requested: options.storage.map(|st| format!("{st:?}").to_lowercase()),
-            resolved_chinecore: Some(resident_ack),
+            bawleycore_kernels_requested: options.kernels.map(|k| format!("{k:?}").to_lowercase()),
+            bawleycore_storage_requested: options
+                .storage
+                .map(|st| format!("{st:?}").to_lowercase()),
+            resolved_bawleycore: Some(resident_ack),
             tolerance: options.max_abs_tolerance,
             tolerance_source: "scheduling bit-equality".into(),
         };
@@ -696,7 +698,7 @@ impl Runtime {
         Ok(report)
     }
 
-    /// Reference comparison: identical token IDs through ChineCore and the
+    /// Reference comparison: identical token IDs through BawleyCore and the
     /// pinned llama.cpp backend under a registered tolerance.
     pub fn run_reference_comparison(
         &self,
@@ -720,7 +722,7 @@ impl Runtime {
             ),
             None => {
                 let registered = registered_tolerance_for(&dominant_dtype).ok_or_else(|| {
-                    ChineError::new(
+                    BawleyError::new(
                         ErrorCode::InvalidRequest,
                         format!(
                             "no registered tolerance exists for dominant weight dtype {dominant_dtype} under policy {TOLERANCE_POLICY}; pass an explicit --tolerance for an exploratory comparison (it will be labeled exploratory)"
@@ -757,29 +759,29 @@ impl Runtime {
                 token_ids: tokens.clone(),
                 positions: positions.clone(),
                 generate_tokens: options.generate_tokens,
-                chinecore_profile: Some(options.chinecore_profile.as_str().into()),
-                chinecore_cache_bytes: options.chinecore_cache_bytes,
-                chinecore_block_bytes: options
-                    .chinecore_cache_bytes
+                bawleycore_profile: Some(options.bawleycore_profile.as_str().into()),
+                bawleycore_cache_bytes: options.bawleycore_cache_bytes,
+                bawleycore_block_bytes: options
+                    .bawleycore_cache_bytes
                     .clamp(64 * 1024, 4 * 1024 * 1024),
                 streamed_cache_bytes: None,
-                llama_revision: Some(chine_llamaref::LLAMA_REVISION.into()),
+                llama_revision: Some(bawley_llamaref::LLAMA_REVISION.into()),
                 kv_precision_requested: options.kv_precision.clone(),
-                chinecore_kernels_requested: options
-                    .chinecore_kernels
+                bawleycore_kernels_requested: options
+                    .bawleycore_kernels
                     .map(|k| format!("{k:?}").to_lowercase()),
-                chinecore_storage_requested: options
-                    .chinecore_storage
+                bawleycore_storage_requested: options
+                    .bawleycore_storage
                     .map(|st| format!("{st:?}").to_lowercase()),
-                resolved_chinecore: resolved,
+                resolved_bawleycore: resolved,
                 tolerance,
                 tolerance_source: tolerance_source.clone(),
             };
 
-        let chinecore_side = crate::options::ExecutionOptions {
-            kernels: options.chinecore_kernels,
-            storage: options.chinecore_storage,
-            numerical_profile: Some(options.chinecore_profile.as_str().to_string()),
+        let bawleycore_side = crate::options::ExecutionOptions {
+            kernels: options.bawleycore_kernels,
+            storage: options.bawleycore_storage,
+            numerical_profile: Some(options.bawleycore_profile.as_str().to_string()),
             kv_precision: Some(options.kv_precision.clone()),
             ..Default::default()
         };
@@ -789,16 +791,16 @@ impl Runtime {
         };
 
         let result = (|| -> Result<(RunSide, RunSide, ScoredLogits, ScoredLogits, crate::options::AcknowledgedExecution)> {
-            let (chinecore, chinecore_logits, ack) = self.run_side(
-                EngineKind::ChineCore,
-                "chinecore",
+            let (bawleycore, bawleycore_logits, ack) = self.run_side(
+                EngineKind::BawleyCore,
+                "bawleycore",
                 plan,
                 artifact,
                 &tokens,
                 &positions,
                 options.generate_tokens,
-                &chinecore_side,
-                Some(options.chinecore_cache_bytes),
+                &bawleycore_side,
+                Some(options.bawleycore_cache_bytes),
                 options.score_deadline,
             )?;
             let (llama, llamaref_logits, _) = self.run_side(
@@ -813,10 +815,10 @@ impl Runtime {
                 None,
                 options.score_deadline,
             )?;
-            Ok((chinecore, llama, chinecore_logits, llamaref_logits, ack))
+            Ok((bawleycore, llama, bawleycore_logits, llamaref_logits, ack))
         })();
 
-        let (chinecore, llama, chinecore_logits, llamaref_logits, ack) = match result {
+        let (bawleycore, llama, bawleycore_logits, llamaref_logits, ack) = match result {
             Ok(v) => v,
             Err(e) => {
                 let config = build_config(None);
@@ -857,16 +859,16 @@ impl Runtime {
         let run_id = new_run_id(&config_id)?;
 
         let vocab_usize = vocab as usize;
-        validate_scored_rows(&positions, &chinecore_logits, vocab_usize)?;
+        validate_scored_rows(&positions, &bawleycore_logits, vocab_usize)?;
         validate_scored_rows(&positions, &llamaref_logits, vocab_usize)?;
 
         let mut max_abs: f64 = 0.0;
         let mut max_rel: f64 = 0.0;
         let mut exact = true;
         let mut diffs: Vec<f64> = Vec::new();
-        for ((pos_a, la), (pos_b, lb)) in chinecore_logits.iter().zip(llamaref_logits.iter()) {
+        for ((pos_a, la), (pos_b, lb)) in bawleycore_logits.iter().zip(llamaref_logits.iter()) {
             if pos_a != pos_b || la.len() != lb.len() {
-                return Err(ChineError::new(
+                return Err(BawleyError::new(
                     ErrorCode::WorkerFailed,
                     format!(
                         "scoring rows are not comparable at positions {pos_a}/{pos_b} (lengths {}/{})",
@@ -887,7 +889,7 @@ impl Runtime {
             }
         }
         if diffs.is_empty() {
-            return Err(ChineError::new(
+            return Err(BawleyError::new(
                 ErrorCode::WorkerFailed,
                 "comparison produced zero compared values",
             ));
@@ -900,9 +902,9 @@ impl Runtime {
                 percentile_sorted(&mut d, 0.999),
             )
         };
-        let probs = probability_metrics(&chinecore_logits, &llamaref_logits);
+        let probs = probability_metrics(&bawleycore_logits, &llamaref_logits);
         let within_tolerance = max_abs <= tolerance;
-        let texts_equal = chinecore.generated_text == llama.generated_text;
+        let texts_equal = bawleycore.generated_text == llama.generated_text;
         let mut notes = Vec::new();
         notes.push(format!(
             "logits differ by at most {max_abs:.3e} (tolerance {tolerance:.3e}, {tolerance_source})"
@@ -939,7 +941,7 @@ impl Runtime {
             status: "completed".into(),
             error: None,
             config,
-            resident: Some(chinecore),
+            resident: Some(bawleycore),
             streamed: Some(llama),
             logits: Some(LogitComparison {
                 positions,
@@ -960,19 +962,19 @@ impl Runtime {
             caveats: vec![
                 format!(
                     "reference backend: pinned llama.cpp {} via tm shim; KV precision requested for both sides: {}",
-                    chine_llamaref::LLAMA_REVISION, options.kv_precision
+                    bawley_llamaref::LLAMA_REVISION, options.kv_precision
                 ),
                 format!(
-                    "ChineCore numerical profile: {} ({}); the comparison establishes a numerical envelope for this artifact, configuration, and tolerance policy — not performance and not bit-identity",
-                    options.chinecore_profile.as_str(),
-                    match options.chinecore_profile {
-                        chine_core::forward::NumericalProfile::OracleF32 => {
+                    "BawleyCore numerical profile: {} ({}); the comparison establishes a numerical envelope for this artifact, configuration, and tolerance policy — not performance and not bit-identity",
+                    options.bawleycore_profile.as_str(),
+                    match options.bawleycore_profile {
+                        bawley_core::forward::NumericalProfile::OracleF32 => {
                             "scalar FP32 reference, no additional activation rounding"
                         }
-                        chine_core::forward::NumericalProfile::LlamaCpu => {
+                        bawley_core::forward::NumericalProfile::LlamaCpu => {
                             "mirrors pinned llama.cpp CPU activation quantization"
                         }
-                        chine_core::forward::NumericalProfile::MetalF16Act => {
+                        bawley_core::forward::NumericalProfile::MetalF16Act => {
                             "unified-engine Metal path; batched prefill GEMMs stage operands as \
                              half with f32 accumulation (llama.cpp kernel_mul_mm numerics, \
                              ADR-010)"
@@ -1028,7 +1030,7 @@ impl Runtime {
             &worker.resolved_kernels,
             ack_stats
                 .as_ref()
-                .unwrap_or(&chine_backend::BackendStats::default()),
+                .unwrap_or(&bawley_backend::BackendStats::default()),
         )?;
         self.logger.info(
             "VERIFY_RESOLVED",
@@ -1066,7 +1068,7 @@ impl Runtime {
                 max_output_tokens: generate_tokens,
                 stop: Vec::new(),
                 seed: 0,
-                sampling: chine_backend::SamplingPolicy::default(),
+                sampling: bawley_backend::SamplingPolicy::default(),
                 ignore_eos: false,
                 response_format: None,
             },
@@ -1085,7 +1087,7 @@ impl Runtime {
             label: label.to_string(),
             // The cache actually applied: the Metal path keeps weights
             // resident and receives no cache geometry.
-            cache_bytes: if matches!(side.kernels, Some(chine_core::KernelSelection::Metal)) {
+            cache_bytes: if matches!(side.kernels, Some(bawley_core::KernelSelection::Metal)) {
                 0
             } else {
                 cache_bytes.unwrap_or(0)
@@ -1141,7 +1143,7 @@ pub fn format_report(report: &VerifyReport) -> String {
         lines.push(format!(
             "  {} side: cache {}, kv {}, {} positioned scores, {} committed tokens",
             resident.label,
-            chine_manifest::units::Bytes(resident.cache_bytes),
+            bawley_manifest::units::Bytes(resident.cache_bytes),
             resident.kv_precision,
             resident.scored_positions,
             resident.committed_tokens
@@ -1151,10 +1153,10 @@ pub fn format_report(report: &VerifyReport) -> String {
         lines.push(format!(
             "  {} side: cache {}, kv {}, evictions {}, logical reads {}, {} committed",
             streamed.label,
-            chine_manifest::units::Bytes(streamed.cache_bytes),
+            bawley_manifest::units::Bytes(streamed.cache_bytes),
             streamed.kv_precision,
             streamed.stats.evictions,
-            chine_manifest::units::Bytes(streamed.stats.logical_read_bytes),
+            bawley_manifest::units::Bytes(streamed.stats.logical_read_bytes),
             streamed.committed_tokens
         ));
         if let Some(fp) = streamed.footprint_run_peak_bytes {
@@ -1163,10 +1165,10 @@ pub fn format_report(report: &VerifyReport) -> String {
                 streamed.label,
                 streamed
                     .footprint_load_peak_bytes
-                    .map(chine_manifest::units::Bytes)
+                    .map(bawley_manifest::units::Bytes)
                     .map(|b| b.to_string())
                     .unwrap_or_else(|| "n/a".into()),
-                chine_manifest::units::Bytes(fp)
+                bawley_manifest::units::Bytes(fp)
             ));
         }
     }

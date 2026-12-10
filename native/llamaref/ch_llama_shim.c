@@ -14,7 +14,7 @@
  *    separately measured milestone.
  *  - Errors are returned as status ints plus a bounded message; nothing aborts.
  *
- * Shrink-wrapped surface for the Chine reference backend:
+ * Shrink-wrapped surface for the Bawley reference backend:
  *   load/free, tokenize, token->piece, decode (append / reset), last-token
  *   logits, greedy sample, model description/size, meta values.
  */

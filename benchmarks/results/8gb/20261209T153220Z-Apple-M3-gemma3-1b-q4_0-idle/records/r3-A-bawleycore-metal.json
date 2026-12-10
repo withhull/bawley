@@ -1,0 +1,107 @@
+{
+  "schema_version": 5,
+  "run_id": "8653db6bd36c9df83dae79357d3a11a80d2dbaa846d290567d720904c102b5ae",
+  "started_unix_ms": 1796830391862,
+  "device_id": "ba21df61ac2b1321f1d27c2a8de898bbd6fbafa969f5294b8e890a6a144fbc8e",
+  "artifact_id": "1351269b31ef8855d89aabf7e57309ee8970a3482425929299c1cdf977f5544f",
+  "plan_id": "7e816b9e74f709c262ef8c752cf7ec421fc75cb215425ced23d118539dec3e2d",
+  "engine": {
+    "engine": "bawleycore",
+    "certified": false,
+    "backend_abi_version": 1,
+    "worker_protocol_version": 10,
+    "kernels": [
+      "ADR013:gemma3-q4_0+f16:metal:f16op"
+    ],
+    "build_id": "bawley 0.2.0 (release)"
+  },
+  "workload": {
+    "suite": "standard-v1",
+    "input_tokens": 512,
+    "output_tokens": 256,
+    "repetitions": 3,
+    "prompt_set": "frozen-synthetic-ids",
+    "ignore_eos": true
+  },
+  "cache_state": "cache-uncontrolled",
+  "samples": [
+    {
+      "prompt_id": "std-512-256-r0",
+      "ttft_ms": 780.257,
+      "committed_tokens": 256,
+      "generated_tokens": 256,
+      "visible_chunks": 256,
+      "total_ms": 3577.404208,
+      "gap_p95_ms": 11.591875,
+      "gap_max_ms": 12.125333,
+      "footprint_peak_bytes": 985433360,
+      "logical_read_bytes": 0,
+      "throughput_decode_tps": 91.17897224792381,
+      "worker_total_ms": 3161.049292,
+      "worker_prefill_ms": 364.317959,
+      "worker_decode_ms": 2796.697459,
+      "kernel_impl": "metal",
+      "notes": []
+    },
+    {
+      "prompt_id": "std-512-256-r1",
+      "ttft_ms": 330.903542,
+      "committed_tokens": 256,
+      "generated_tokens": 256,
+      "visible_chunks": 256,
+      "total_ms": 3147.1166670000002,
+      "gap_p95_ms": 11.584959000000001,
+      "gap_max_ms": 11.828833000000001,
+      "footprint_peak_bytes": 985875728,
+      "logical_read_bytes": 0,
+      "throughput_decode_tps": 90.55960775845354,
+      "worker_total_ms": 3144.907666,
+      "worker_prefill_ms": 329.04,
+      "worker_decode_ms": 2815.824917,
+      "kernel_impl": "metal",
+      "notes": []
+    },
+    {
+      "prompt_id": "std-512-256-r2",
+      "ttft_ms": 329.44454099999996,
+      "committed_tokens": 256,
+      "generated_tokens": 256,
+      "visible_chunks": 256,
+      "total_ms": 3135.321666,
+      "gap_p95_ms": 11.601333,
+      "gap_max_ms": 11.927916999999999,
+      "footprint_peak_bytes": 986318096,
+      "logical_read_bytes": 0,
+      "throughput_decode_tps": 90.8929591748503,
+      "worker_total_ms": 3133.5537910000003,
+      "worker_prefill_ms": 328.02,
+      "worker_decode_ms": 2805.497833,
+      "kernel_impl": "metal",
+      "notes": []
+    }
+  ],
+  "summary": {
+    "ttft_median_ms": 330.903542,
+    "ttft_p95_ms": 780.257,
+    "throughput_median_tps": 81.34429927061868,
+    "throughput_decode_median_tps": 90.8929591748503,
+    "gap_p95_ms": 11.601333,
+    "completion_rate": 1.0,
+    "footprint_peak_bytes": 986318096
+  },
+  "performance_class": "interactive",
+  "confidence": "estimated",
+  "slow_mode_accepted": false,
+  "prefill_batch_effective": 512,
+  "caveats": [
+    "suite standard-v1 frozen: frozen workload definition; prompts are synthetic token-id sets derived deterministically from prompt ids, so no private user prompts are collected; standard measurement shape: 512 input / 256 output tokens with exact recorded prompt ids and cache conditions; cache labels are explicit: cold-declared, warm, prefix-hit, or cache-uncontrolled; a first run is not automatically a cold-storage run; reference inputs are compared only through the four-way identity in PRD section 20.1 (R0/R1/T0/T1); draft tokens are never reported as final throughput",
+    "all throughput figures count model tokens from the worker's Done frame: throughput_median_tps is end-to-end (generated tokens / total request time, including TTFT) and throughput_decode_median_tps is (generated - 1) over the worker's first-to-last sampled-token span; ttft_ms, visible_chunks, and the gap percentiles describe the visible stream (user experience), not token production",
+    "experimental backend bawleycore: uncertified kernels; real weights executed, performance and quality unmeasured",
+    "logical read traffic is measured weight bytes read via positioned reads; not physical SSD counters",
+    "footprint sampled from proc_pid_rusage at ~50ms cadence",
+    "cold-start and warm-cache are separate labels; this run's cache state is declared explicitly",
+    "cache state was not controlled or established; treated as uncontrolled",
+    "BawleyCore prefix cache disabled: every repetition prefills its full prompt (no cross-request reuse), comparable with engines that do not cache",
+    "ignore-EOS workload: the model's end-of-sequence token did not end generation, so every engine generated the full output count; decode throughput is comparable, output text past EOS is not meaningful"
+  ]
+}
