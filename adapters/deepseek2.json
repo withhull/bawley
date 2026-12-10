@@ -1,0 +1,51 @@
+{
+  "schema_version": 2,
+  "id": "deepseek2",
+  "display_name": "DeepSeek-V2 / V3 / R1 / GLM-4.7-Flash / Kimi-K2 MLA MoE (GGUF)",
+  "family": "deepseek2",
+  "architecture": "deepseek2",
+  "traits": {
+    "dense": false,
+    "moe": true,
+    "hybrid_linear_attention": false,
+    "ternary_quantized": false
+  },
+  "status": "implemented",
+  "certification": {
+    "state": "unmeasured",
+    "notes": [
+      "DeepSeek-V3, DeepSeek-R1, GLM-4.7-Flash (30B-A3B), and Kimi-K2: Absorbed Multi-head Latent Attention (single compressed KV latent per layer), leading dense layers, and sigmoid/softmax sparse SwiGLU MoE + shared expert."
+    ]
+  },
+  "required_kernels": ["K01", "K02", "K03", "K08"],
+  "required_transforms": [],
+  "metadata_requirements": [
+    { "key": "general.architecture", "kind": "string", "required": true },
+    { "key": "deepseek2.block_count", "kind": "u32", "required": true },
+    { "key": "deepseek2.context_length", "kind": "u32", "required": true },
+    { "key": "deepseek2.embedding_length", "kind": "u32", "required": true },
+    { "key": "deepseek2.attention.head_count", "kind": "u32", "required": true },
+    { "key": "deepseek2.attention.kv_lora_rank", "kind": "u32", "required": true },
+    { "key": "deepseek2.expert_count", "kind": "u32", "required": true },
+    { "key": "deepseek2.expert_used_count", "kind": "u32", "required": true },
+    { "key": "tokenizer.ggml.tokens", "kind": "array", "required": true }
+  ],
+  "kv": {
+    "layers_key": "deepseek2.block_count",
+    "head_count_key": "deepseek2.attention.head_count",
+    "kv_head_count_key": "deepseek2.attention.head_count_kv",
+    "embedding_key": "deepseek2.embedding_length",
+    "key_length_key": "deepseek2.attention.key_length_mla",
+    "value_length_key": "deepseek2.attention.value_length_mla",
+    "excluded_tail_key": "deepseek2.nextn_predict_layers",
+    "mla_kv_lora_rank_key": "deepseek2.attention.kv_lora_rank",
+    "mla_rope_dim_key": "deepseek2.rope.dimension_count"
+  },
+  "expert_meta": {
+    "count_key": "deepseek2.expert_count",
+    "used_key": "deepseek2.expert_used_count"
+  },
+  "notes": [
+    "Absorbed MLA stores a single compressed KV latent plane [kv_lora_rank + rope_dims] per layer (no separate V cache) and supports StreamedMoe."
+  ]
+}

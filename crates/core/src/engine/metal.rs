@@ -250,6 +250,12 @@ impl PoolSizes {
                     }
                     s.gdn_out = s.gdn_out.max(sz(g.out)?);
                 }
+                MixerSpec::Mla(_) => {
+                    return Err(BawleyError::new(
+                        ErrorCode::UnsupportedArchitecture,
+                        "layer-level streaming (StreamedDense) is not supported for MLA architectures; use Resident or StreamedMoe",
+                    ));
+                }
             }
             match &layer.ffn {
                 FfnSpec::SwiGlu { gate, up, down, .. } | FfnSpec::GeGlu { gate, up, down, .. } => {
@@ -825,6 +831,18 @@ impl PrefillWidths {
                     // one-group-per-row attention kernel (the split-K
                     // partials path runs only at n = 1).
                     w.ascr = w.ascr.max(a.heads * capacity);
+                }
+                MixerSpec::Mla(m) => {
+                    let q_dim = m.heads * (m.nope_dim + m.rope_dims);
+                    let cache_dim = m.kv_lora_rank + m.rope_dims;
+                    let v_total = m.heads * m.v_dim;
+                    w.a = w.a.max(q_dim);
+                    w.b = w.b.max(cache_dim);
+                    if let super::graph::MlaQProjSpec::Lora { q_lora_rank, .. } = m.q_proj {
+                        w.c = w.c.max(q_lora_rank);
+                    }
+                    w.e = w.e.max(v_total);
+                    w.ascr = w.ascr.max(m.heads * capacity);
                 }
             }
             w.ffn = w.ffn.max(layer.ffn.dense_width());
@@ -3645,6 +3663,10 @@ struct AttentionBlock {
     o_bias: Option<MetalBuffer>,
     q_norm: Option<MetalBuffer>,
     k_norm: Option<MetalBuffer>,
+    /// True when `q_norm` has length `heads * head_dim` (and `k_norm` has
+    /// `kv_heads * head_dim`), i.e. MiniMax-M2 full-vector Q/K RMSNorm before
+    /// head reshape, rather than per-head RMSNorm of length `head_dim`.
+    qk_norm_full_row: bool,
     v_norm_ones: Option<MetalBuffer>,
     attn_sinks: Option<MetalBuffer>,
     inv_freq: MetalBuffer,
@@ -3878,6 +3900,37 @@ impl AttentionBlock {
             .map(|q| QsaBlock::load(gpu, src, q, s, eps, capacity, prefill_batch))
             .transpose()?
             .map(Box::new);
+        let q_norm_len = match q_norm {
+            Some(t) => Some(vector_len(src, t)?),
+            None => None,
+        };
+        let k_norm_len = match k_norm {
+            Some(t) => Some(vector_len(src, t)?),
+            None => None,
+        };
+        let qk_norm_full_row = match (q_norm_len, k_norm_len) {
+            (Some(ql), Some(kl))
+                if ql == s.heads * s.head_dim
+                    && kl == s.kv_heads * s.head_dim
+                    && (s.heads > 1 || s.kv_heads > 1) =>
+            {
+                true
+            }
+            (Some(ql), Some(kl)) if ql == s.head_dim && kl == s.head_dim => false,
+            (Some(ql), None) if ql == s.head_dim => false,
+            (None, None) => false,
+            _ => {
+                return Err(BawleyError::new(
+                    ErrorCode::InvalidArtifact,
+                    format!(
+                        "attn_q_norm/attn_k_norm lengths ({q_norm_len:?}, {k_norm_len:?}) match neither per-head ({}) nor full-row ({}, {})",
+                        s.head_dim,
+                        s.heads * s.head_dim,
+                        s.kv_heads * s.head_dim
+                    ),
+                ));
+            }
+        };
         Ok(Self {
             q_w,
             k_w,
@@ -3889,6 +3942,7 @@ impl AttentionBlock {
             o_bias: s.o_bias.map(|t| vector(gpu, src, t)).transpose()?,
             q_norm: q_norm.map(|t| vector(gpu, src, t)).transpose()?,
             k_norm: k_norm.map(|t| vector(gpu, src, t)).transpose()?,
+            qk_norm_full_row,
             v_norm_ones: if s.v_norm_unweighted && has_kv {
                 Some(floats(gpu, &vec![1.0f32; s.head_dim])?)
             } else {
@@ -4445,18 +4499,23 @@ impl AttentionBlock {
                 ctx.rmsnorm(q, q_norm, q, nn * heads, hd, self.eps)?;
             }
         } else if let (Some(q_norm), Some(k_norm)) = (&self.q_norm, &self.k_norm) {
-            ctx.qk_norm(
-                q,
-                q_norm,
-                q,
-                &s.b,
-                k_norm,
-                &s.b,
-                nn * heads,
-                nn * kv,
-                hd,
-                self.eps,
-            )?;
+            if self.qk_norm_full_row {
+                ctx.rmsnorm(q, q_norm, q, nn, heads * hd, self.eps)?;
+                ctx.rmsnorm(&s.b, k_norm, &s.b, nn, kv * hd, self.eps)?;
+            } else {
+                ctx.qk_norm(
+                    q,
+                    q_norm,
+                    q,
+                    &s.b,
+                    k_norm,
+                    &s.b,
+                    nn * heads,
+                    nn * kv,
+                    hd,
+                    self.eps,
+                )?;
+            }
         }
         let aw = heads * hd;
         let kvw = kv * hd;
@@ -4603,18 +4662,23 @@ impl AttentionBlock {
                 ctx.rmsnorm(q, q_norm, q, nn * heads, hd, self.eps)?;
             }
         } else if let (Some(q_norm), Some(k_norm)) = (&self.q_norm, &self.k_norm) {
-            ctx.qk_norm(
-                q,
-                q_norm,
-                q,
-                &s.b,
-                k_norm,
-                &s.b,
-                nn * heads,
-                nn * kv,
-                hd,
-                self.eps,
-            )?;
+            if self.qk_norm_full_row {
+                ctx.rmsnorm(q, q_norm, q, nn, heads * hd, self.eps)?;
+                ctx.rmsnorm(&s.b, k_norm, &s.b, nn, kv * hd, self.eps)?;
+            } else {
+                ctx.qk_norm(
+                    q,
+                    q_norm,
+                    q,
+                    &s.b,
+                    k_norm,
+                    &s.b,
+                    nn * heads,
+                    nn * kv,
+                    hd,
+                    self.eps,
+                )?;
+            }
         }
         let rope_kv = if shared_kv.is_some() { 0 } else { kv };
         let rope_k_buf = if shared_kv.is_some() { q } else { &s.b };
@@ -4786,18 +4850,37 @@ impl AttentionBlock {
             }
         } else if let (Some(q_norm), Some(k_norm)) = (&self.q_norm, &self.k_norm) {
             let k_buf = self.k.as_ref().unwrap();
-            ctx.qk_norm(
-                &self.q,
-                q_norm,
-                &self.q,
-                k_buf,
-                k_norm,
-                k_buf,
-                s.heads as u32,
-                s.kv_heads as u32,
-                s.head_dim as u32,
-                self.eps,
-            )?;
+            if self.qk_norm_full_row {
+                ctx.rmsnorm(
+                    &self.q,
+                    q_norm,
+                    &self.q,
+                    1,
+                    (s.heads * s.head_dim) as u32,
+                    self.eps,
+                )?;
+                ctx.rmsnorm(
+                    k_buf,
+                    k_norm,
+                    k_buf,
+                    1,
+                    (s.kv_heads * s.head_dim) as u32,
+                    self.eps,
+                )?;
+            } else {
+                ctx.qk_norm(
+                    &self.q,
+                    q_norm,
+                    &self.q,
+                    k_buf,
+                    k_norm,
+                    k_buf,
+                    s.heads as u32,
+                    s.kv_heads as u32,
+                    s.head_dim as u32,
+                    self.eps,
+                )?;
+            }
         }
         let rope_kv = if shared_kv.is_some() {
             0
@@ -5050,9 +5133,567 @@ fn zero_fill(buf: &MetalBuffer) -> Result<()> {
     buf.zero(0, buf.len())
 }
 
+enum MlaQProj {
+    Lora {
+        q_a: Matrix,
+        q_a_norm: MetalBuffer,
+        q_b: Matrix,
+        q_lora_rank: usize,
+        q_a_buf: MetalBuffer,
+    },
+    Direct(Matrix),
+}
+
+/// Absorbed Multi-head Latent Attention (MLA, `deepseek2.cpp`):
+/// holds a single compressed KV cache plane `[1, capacity, kv_lora_rank + rope_dims]`
+/// per decode slot (zero separate V plane), absorbs `k_b` into `q_nope` before
+/// attention, and decompresses the weighted latent via `v_b` before `o_w`.
+struct MlaBlock {
+    spec: super::graph::MlaSpec,
+    kv: KvCache,
+    eps: f32,
+    q_proj: MlaQProj,
+    kv_a_mqa: Matrix,
+    kv_a_norm: MetalBuffer,
+    k_b: StackedMatrix,
+    v_b: StackedMatrix,
+    o_w: Matrix,
+    inv_freq: MetalBuffer,
+    /// Single compressed KV cache plane per decode slot (`kv_heads == 1`,
+    /// `head_dim == kv_lora_rank + rope_dims`).
+    kv_caches: Vec<MetalBuffer>,
+    q_full: MetalBuffer,
+    q_pe: MetalBuffer,
+    kv_a_buf: MetalBuffer,
+    k_pe: MetalBuffer,
+    k_cur: MetalBuffer,
+    q_cur: MetalBuffer,
+    attn_out: MetalBuffer,
+    v_out: MetalBuffer,
+    kv_scratch: MetalBuffer,
+    cache_cap: usize,
+}
+
+impl MlaBlock {
+    fn cache_dim(s: &super::graph::MlaSpec) -> usize {
+        s.kv_lora_rank + s.rope_dims
+    }
+
+    fn kv_plane_bytes(s: &super::graph::MlaSpec, capacity: usize, kv: KvCache) -> u64 {
+        (capacity * kv.row_bytes(Self::cache_dim(s))) as u64
+    }
+
+    fn check_kv_supported(s: &super::graph::MlaSpec, kv: KvCache) -> Result<()> {
+        let cd = Self::cache_dim(s);
+        if kv == KvCache::Q8_0 && !cd.is_multiple_of(32) {
+            return Err(BawleyError::new(
+                ErrorCode::UnsupportedArchitecture,
+                format!(
+                    "q8_0 KV cache requires MLA cache_dim (kv_lora_rank + rope_dims) to be a multiple of 32 (got {cd})"
+                ),
+            )
+            .with_action("Use --kv-precision f16 or f32 for this artifact."));
+        }
+        Ok(())
+    }
+
+    fn scratch_elems(s: &super::graph::MlaSpec, capacity: usize) -> [usize; 10] {
+        let cache_dim = Self::cache_dim(s);
+        let q_a_elems = match s.q_proj {
+            super::graph::MlaQProjSpec::Lora { q_lora_rank, .. } => q_lora_rank,
+            super::graph::MlaQProjSpec::Direct(_) => 0,
+        };
+        let q_full = s.heads * (s.nope_dim + s.rope_dims);
+        let q_pe = s.heads * s.rope_dims;
+        let kv_a = cache_dim;
+        let k_pe = s.rope_dims;
+        let k_cur = cache_dim;
+        let q_cur = s.heads * cache_dim;
+        let attn_out = s.heads * cache_dim;
+        let v_out = s.heads * s.v_dim;
+        let kv_scratch =
+            (s.heads * capacity).max(s.heads * ATTENTION_SK_SLICES_US * (cache_dim + 2));
+        [
+            q_a_elems, q_full, q_pe, kv_a, k_pe, k_cur, q_cur, attn_out, v_out, kv_scratch,
+        ]
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan(
+        s: &super::graph::MlaSpec,
+        src: &dyn WeightSource,
+        capacity: usize,
+        kv: KvCache,
+        slots: usize,
+        resident: bool,
+        p: &mut Plan,
+    ) -> Result<()> {
+        Self::check_kv_supported(s, kv)?;
+        if !resident {
+            return Err(BawleyError::new(
+                ErrorCode::UnsupportedArchitecture,
+                "layer-level streaming (StreamedDense) is not supported for MLA architectures; use Resident or StreamedMoe",
+            ));
+        }
+        match &s.q_proj {
+            super::graph::MlaQProjSpec::Lora {
+                q_a, q_a_norm, q_b, ..
+            } => {
+                p.weights += Matrix::plan(src, *q_a)? + Matrix::plan(src, *q_b)?;
+                p.weights_f32(vector_len(src, *q_a_norm)?);
+            }
+            super::graph::MlaQProjSpec::Direct(q) => {
+                p.weights += Matrix::plan(src, *q)?;
+            }
+        }
+        p.weights += Matrix::plan(src, s.kv_a_mqa)?;
+        p.weights_f32(vector_len(src, s.kv_a_norm)?);
+        p.weights += StackedMatrix::plan(src, s.k_b)?;
+        p.weights += StackedMatrix::plan(src, s.v_b)?;
+        p.weights += Matrix::plan(src, s.o)?;
+        p.scratch_f32(s.rope_dims / 2); // inv_freq
+        p.state += slots as u64 * Self::kv_plane_bytes(s, capacity, kv);
+        for elems in Self::scratch_elems(s, capacity) {
+            if elems > 0 {
+                p.scratch_f32(elems);
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load(
+        gpu: &Qwen35Gpu,
+        src: &dyn WeightSource,
+        s: &super::graph::MlaSpec,
+        eps: f32,
+        capacity: usize,
+        kv: KvCache,
+        slots: usize,
+        pool: Option<(&LayerMatrixPool, &mut Vec<StreamedUpload>)>,
+    ) -> Result<Self> {
+        Self::check_kv_supported(s, kv)?;
+        if pool.is_some() {
+            return Err(BawleyError::new(
+                ErrorCode::UnsupportedArchitecture,
+                "layer-level streaming (StreamedDense) is not supported for MLA architectures; use Resident or StreamedMoe",
+            ));
+        }
+        let [q_a_elems, q_full, q_pe, kv_a, k_pe, k_cur, q_cur, attn_out, v_out, kv_scratch] =
+            Self::scratch_elems(s, capacity);
+        let q_proj = match &s.q_proj {
+            super::graph::MlaQProjSpec::Lora {
+                q_a,
+                q_a_norm,
+                q_b,
+                q_lora_rank,
+            } => MlaQProj::Lora {
+                q_a: Matrix::load(gpu, src, *q_a)?,
+                q_a_norm: vector(gpu, src, *q_a_norm)?,
+                q_b: Matrix::load(gpu, src, *q_b)?,
+                q_lora_rank: *q_lora_rank,
+                q_a_buf: zeros(gpu, q_a_elems)?,
+            },
+            super::graph::MlaQProjSpec::Direct(q) => MlaQProj::Direct(Matrix::load(gpu, src, *q)?),
+        };
+        let mut inv_freq_vals = crate::qwen35_ops::rope_inv_freq_partial(s.rope_dims, s.rope_base);
+        if let Some(rf) = s.rope_freqs {
+            let factors = src.read_vector(rf.index)?;
+            if factors.len() != inv_freq_vals.len() {
+                return Err(BawleyError::new(
+                    ErrorCode::InvalidArtifact,
+                    format!(
+                        "rope_freqs.weight has {} elements, expected {}",
+                        factors.len(),
+                        inv_freq_vals.len()
+                    ),
+                ));
+            }
+            for (v, f) in inv_freq_vals.iter_mut().zip(factors.iter()) {
+                if *f == 0.0 || f.is_nan() || (f.is_infinite() && f.is_sign_negative()) {
+                    return Err(BawleyError::new(
+                        ErrorCode::InvalidArtifact,
+                        "rope_freqs.weight contains a zero, NaN, or negative-infinite factor",
+                    ));
+                }
+                *v = if f.is_infinite() { 0.0 } else { *v / *f };
+            }
+        }
+        let plane = Self::kv_plane_bytes(s, capacity, kv) as usize;
+        let kv_caches = (0..slots)
+            .map(|_| gpu.buffer(plane))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            spec: s.clone(),
+            kv,
+            eps,
+            q_proj,
+            kv_a_mqa: Matrix::load(gpu, src, s.kv_a_mqa)?,
+            kv_a_norm: vector(gpu, src, s.kv_a_norm)?,
+            k_b: StackedMatrix::load(gpu, src, s.k_b, s.heads)?,
+            v_b: StackedMatrix::load(gpu, src, s.v_b, s.heads)?,
+            o_w: Matrix::load(gpu, src, s.o)?,
+            inv_freq: floats(gpu, &inv_freq_vals)?,
+            kv_caches,
+            q_full: zeros(gpu, q_full)?,
+            q_pe: zeros(gpu, q_pe)?,
+            kv_a_buf: zeros(gpu, kv_a)?,
+            k_pe: zeros(gpu, k_pe)?,
+            k_cur: zeros(gpu, k_cur)?,
+            q_cur: zeros(gpu, q_cur)?,
+            attn_out: zeros(gpu, attn_out)?,
+            v_out: zeros(gpu, v_out)?,
+            kv_scratch: zeros(gpu, kv_scratch)?,
+            cache_cap: capacity,
+        })
+    }
+
+    fn reset(&self) -> Result<()> {
+        for buf in &self.kv_caches {
+            zero_fill(buf)?;
+        }
+        Ok(())
+    }
+
+    fn host_snapshot_bytes(&self, len: usize) -> usize {
+        len * self.kv.row_bytes(Self::cache_dim(&self.spec))
+    }
+
+    fn save_kv_prefix(&self, len: usize) -> Result<Vec<u8>> {
+        let span = len * self.kv.row_bytes(Self::cache_dim(&self.spec));
+        let mut kv = vec![0u8; span];
+        if span > 0 {
+            self.kv_caches[0].download(0, &mut kv)?;
+        }
+        Ok(kv)
+    }
+
+    fn restore_kv_prefix(&self, saved_len: usize, restore_len: usize, kv: &[u8]) -> Result<()> {
+        if restore_len > saved_len || restore_len > self.cache_cap {
+            return Err(BawleyError::new(
+                ErrorCode::Internal,
+                format!(
+                    "MLA KV prefix restore length {restore_len} exceeds saved {saved_len} or capacity {}",
+                    self.cache_cap
+                ),
+            ));
+        }
+        let copy_span = restore_len * self.kv.row_bytes(Self::cache_dim(&self.spec));
+        if copy_span > 0 {
+            self.kv_caches[0].upload(0, &kv[..copy_span])?;
+        }
+        Ok(())
+    }
+
+    /// Per-token absorbed MLA core from `self.q_full` (`[heads, nope+rope]`)
+    /// and `self.kv_a_buf` (`[kv_lora_rank + rope]`) to `self.v_out` (`[heads, v_dim]`).
+    fn core_single(&self, gpu: &Qwen35Gpu, pos: u32, slot: u32) -> Result<()> {
+        let ctx = gpu.context();
+        let s = &self.spec;
+        let heads = s.heads;
+        let nope = s.nope_dim;
+        let rope = s.rope_dims;
+        let q_stride = nope + rope;
+        let rank = s.kv_lora_rank;
+        let cache_dim = rank + rope;
+        let kv_cache = &self.kv_caches[slot as usize];
+
+        // 1. Extract k_pe and per-head q_pe into contiguous RoPE buffers.
+        ctx.copy_f32(&self.kv_a_buf, rank as u32, &self.k_pe, 0, rope as u32)?;
+        for h in 0..heads {
+            ctx.copy_f32(
+                &self.q_full,
+                (h * q_stride + nope) as u32,
+                &self.q_pe,
+                (h * rope) as u32,
+                rope as u32,
+            )?;
+        }
+        // 2. Apply RoPE to q_pe (heads) and k_pe (1 head).
+        if s.rope_interleaved {
+            ctx.qwen35_rope_interleaved_chunk(
+                &self.q_pe,
+                &self.k_pe,
+                &self.inv_freq,
+                pos,
+                heads as u32,
+                1,
+                rope as u32,
+                rope as u32,
+                1,
+            )?;
+        } else {
+            gpu.rope_partial_dev(
+                &self.q_pe,
+                &self.k_pe,
+                &self.inv_freq,
+                pos,
+                heads as u32,
+                1,
+                rope as u32,
+                rope as u32,
+            )?;
+        }
+        // 3. Normalize kv_cmpr into k_cur[0..rank] and append rotated k_pe.
+        ctx.copy_f32(&self.kv_a_buf, 0, &self.k_cur, 0, rank as u32)?;
+        ctx.rmsnorm(
+            &self.k_cur,
+            &self.kv_a_norm,
+            &self.k_cur,
+            1,
+            rank as u32,
+            self.eps,
+        )?;
+        ctx.copy_f32(&self.k_pe, 0, &self.k_cur, rank as u32, rope as u32)?;
+
+        // 4. Absorb wk_b per head into q_cur[h][0..rank] and append rotated q_pe[h].
+        for h in 0..heads {
+            ctx.gemv_off(
+                self.k_b.type_id,
+                &self.k_b.buf,
+                (h as u64) * self.k_b.slice_bytes,
+                &self.q_full,
+                (h * q_stride * 4) as u64,
+                &self.q_cur,
+                (h * cache_dim * 4) as u64,
+                rank as u32,
+                nope as u32,
+            )?;
+            ctx.copy_f32(
+                &self.q_pe,
+                (h * rope) as u32,
+                &self.q_cur,
+                (h * cache_dim + rank) as u32,
+                rope as u32,
+            )?;
+        }
+
+        // 5. Store compressed k_cur into the single KV plane and run MQA attention
+        //    (passing kv_cache as both K and V: first `rank` dims of attn_out are
+        //    the exact weighted sum of compressed V = kv_cmpr!).
+        match self.kv {
+            KvCache::F16 => {
+                ctx.qwen35_kv_store_chunk(
+                    &self.k_cur,
+                    &self.k_cur,
+                    kv_cache,
+                    kv_cache,
+                    pos,
+                    self.cache_cap as u32,
+                    cache_dim as u32,
+                    1,
+                    1,
+                    false,
+                )?;
+                ctx.qwen35_attention_chunk(
+                    &self.q_cur,
+                    kv_cache,
+                    kv_cache,
+                    &self.attn_out,
+                    &self.kv_scratch,
+                    heads as u32,
+                    pos,
+                    self.cache_cap as u32,
+                    cache_dim as u32,
+                    heads as u32,
+                    s.kq_scale,
+                    1,
+                    0,
+                    false,
+                )?;
+            }
+            KvCache::F32 => {
+                ctx.qwen35_kv_store_chunk(
+                    &self.k_cur,
+                    &self.k_cur,
+                    kv_cache,
+                    kv_cache,
+                    pos,
+                    self.cache_cap as u32,
+                    cache_dim as u32,
+                    1,
+                    1,
+                    true,
+                )?;
+                ctx.qwen35_attention_chunk(
+                    &self.q_cur,
+                    kv_cache,
+                    kv_cache,
+                    &self.attn_out,
+                    &self.kv_scratch,
+                    heads as u32,
+                    pos,
+                    self.cache_cap as u32,
+                    cache_dim as u32,
+                    heads as u32,
+                    s.kq_scale,
+                    1,
+                    0,
+                    true,
+                )?;
+            }
+            KvCache::Q8_0 => {
+                ctx.qwen35_kv_store_q8_0_chunk(
+                    &self.k_cur,
+                    &self.k_cur,
+                    kv_cache,
+                    kv_cache,
+                    pos,
+                    self.cache_cap as u32,
+                    cache_dim as u32,
+                    1,
+                    1,
+                )?;
+                ctx.qwen35_attention_q8_0_chunk(
+                    &self.q_cur,
+                    kv_cache,
+                    kv_cache,
+                    &self.attn_out,
+                    &self.kv_scratch,
+                    heads as u32,
+                    pos,
+                    self.cache_cap as u32,
+                    cache_dim as u32,
+                    heads as u32,
+                    s.kq_scale,
+                    1,
+                    0,
+                )?;
+            }
+        }
+
+        // 6. Decompress each head's first `rank` elements via wv_b -> v_out.
+        for h in 0..heads {
+            ctx.gemv_off(
+                self.v_b.type_id,
+                &self.v_b.buf,
+                (h as u64) * self.v_b.slice_bytes,
+                &self.attn_out,
+                (h * cache_dim * 4) as u64,
+                &self.v_out,
+                (h * s.v_dim * 4) as u64,
+                s.v_dim as u32,
+                rank as u32,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn decode(&self, gpu: &Qwen35Gpu, h: &MetalBuffer, proj: &MetalBuffer, pos: u32) -> Result<()> {
+        let ctx = gpu.context();
+        match &self.q_proj {
+            MlaQProj::Lora {
+                q_a,
+                q_a_norm,
+                q_b,
+                q_lora_rank,
+                q_a_buf,
+            } => {
+                q_a.gemv(gpu, h, q_a_buf)?;
+                ctx.rmsnorm(q_a_buf, q_a_norm, q_a_buf, 1, *q_lora_rank as u32, self.eps)?;
+                q_b.gemv(gpu, q_a_buf, &self.q_full)?;
+            }
+            MlaQProj::Direct(q) => q.gemv(gpu, h, &self.q_full)?,
+        }
+        self.kv_a_mqa.gemv(gpu, h, &self.kv_a_buf)?;
+        self.core_single(gpu, pos, 0)?;
+        self.o_w.gemv(gpu, &self.v_out, proj)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prefill(
+        &self,
+        gpu: &Qwen35Gpu,
+        s: &PrefillScratch,
+        n: usize,
+        pos0: u32,
+        slot: u32,
+        exact: bool,
+    ) -> Result<()> {
+        let ctx = gpu.context();
+        let nn = n as u32;
+        match &self.q_proj {
+            MlaQProj::Lora {
+                q_a,
+                q_a_norm,
+                q_b,
+                q_lora_rank,
+                ..
+            } => {
+                q_a.gemm(gpu, &s.h, &s.c, nn, exact)?;
+                ctx.rmsnorm(&s.c, q_a_norm, &s.c, nn, *q_lora_rank as u32, self.eps)?;
+                q_b.gemm(gpu, &s.c, &s.a, nn, exact)?;
+            }
+            MlaQProj::Direct(q) => q.gemm(gpu, &s.h, &s.a, nn, exact)?,
+        }
+        self.kv_a_mqa.gemm(gpu, &s.h, &s.b, nn, exact)?;
+        let q_dim = self.spec.heads * (self.spec.nope_dim + self.spec.rope_dims);
+        let cache_dim = Self::cache_dim(&self.spec);
+        let v_total = self.spec.heads * self.spec.v_dim;
+        for i in 0..n {
+            ctx.copy_f32(&s.a, (i * q_dim) as u32, &self.q_full, 0, q_dim as u32)?;
+            ctx.copy_f32(
+                &s.b,
+                (i * cache_dim) as u32,
+                &self.kv_a_buf,
+                0,
+                cache_dim as u32,
+            )?;
+            self.core_single(gpu, pos0 + i as u32, slot)?;
+            ctx.copy_f32(&self.v_out, 0, &s.e, (i * v_total) as u32, v_total as u32)?;
+        }
+        self.o_w.gemm(gpu, &s.e, &s.proj, nn, exact)
+    }
+
+    fn decode_batch(
+        &self,
+        gpu: &Qwen35Gpu,
+        s: &PrefillScratch,
+        positions: &[u32],
+        slots: &[u32],
+        exact: bool,
+    ) -> Result<()> {
+        let ctx = gpu.context();
+        let n = slots.len();
+        let nn = n as u32;
+        match &self.q_proj {
+            MlaQProj::Lora {
+                q_a,
+                q_a_norm,
+                q_b,
+                q_lora_rank,
+                ..
+            } => {
+                q_a.gemm(gpu, &s.h, &s.c, nn, exact)?;
+                ctx.rmsnorm(&s.c, q_a_norm, &s.c, nn, *q_lora_rank as u32, self.eps)?;
+                q_b.gemm(gpu, &s.c, &s.a, nn, exact)?;
+            }
+            MlaQProj::Direct(q) => q.gemm(gpu, &s.h, &s.a, nn, exact)?,
+        }
+        self.kv_a_mqa.gemm(gpu, &s.h, &s.b, nn, exact)?;
+        let q_dim = self.spec.heads * (self.spec.nope_dim + self.spec.rope_dims);
+        let cache_dim = Self::cache_dim(&self.spec);
+        let v_total = self.spec.heads * self.spec.v_dim;
+        for (i, (&pos, &slot)) in positions.iter().zip(slots).enumerate() {
+            ctx.copy_f32(&s.a, (i * q_dim) as u32, &self.q_full, 0, q_dim as u32)?;
+            ctx.copy_f32(
+                &s.b,
+                (i * cache_dim) as u32,
+                &self.kv_a_buf,
+                0,
+                cache_dim as u32,
+            )?;
+            self.core_single(gpu, pos, slot)?;
+            ctx.copy_f32(&self.v_out, 0, &s.e, (i * v_total) as u32, v_total as u32)?;
+        }
+        self.o_w.gemm(gpu, &s.e, &s.proj, nn, exact)
+    }
+}
+
 enum Mixer {
     Gdn(Box<GdnBlock>),
     Attention(Box<AttentionBlock>),
+    Mla(Box<MlaBlock>),
 }
 
 /// Shared GPU scratch for Hyper-Connections (`qwen4exp`, `hc_count > 1`):
@@ -5734,6 +6375,9 @@ impl Layer {
                 resident,
                 p,
             )?,
+            MixerSpec::Mla(m) => {
+                MlaBlock::plan(m, src, capacity, opts.kv, opts.decode_slots, resident, p)?
+            }
         }
         Ffn::plan(
             &spec.ffn,
@@ -5792,6 +6436,16 @@ impl Layer {
                 opts.kv,
                 opts.decode_slots,
                 prefill_batch,
+                pool.map(|lp| (lp, &mut streamed_uploads)),
+            )?)),
+            MixerSpec::Mla(m) => Mixer::Mla(Box::new(MlaBlock::load(
+                gpu,
+                src,
+                m,
+                graph.eps,
+                capacity,
+                opts.kv,
+                opts.decode_slots,
                 pool.map(|lp| (lp, &mut streamed_uploads)),
             )?)),
         };
@@ -5875,6 +6529,7 @@ impl Layer {
         match &self.mixer {
             Mixer::Gdn(b) => b.reset(),
             Mixer::Attention(b) => b.reset(),
+            Mixer::Mla(b) => b.reset(),
         }
     }
 
@@ -5882,6 +6537,7 @@ impl Layer {
         match &self.mixer {
             Mixer::Gdn(b) => b.host_snapshot_bytes(),
             Mixer::Attention(b) => b.host_snapshot_bytes(live_len),
+            Mixer::Mla(b) => b.host_snapshot_bytes(live_len),
         }
     }
 
@@ -5899,6 +6555,13 @@ impl Layer {
                     v,
                 })
             }
+            Mixer::Mla(b) => {
+                let kv = b.save_kv_prefix(live_len)?;
+                Ok(LayerHostSnapshot::Mla {
+                    saved_len: live_len,
+                    kv,
+                })
+            }
         }
     }
 
@@ -5909,6 +6572,9 @@ impl Layer {
             }
             (Mixer::Attention(b), LayerHostSnapshot::Attention { saved_len, k, v }) => {
                 b.restore_kv_prefix(*saved_len, restore_len, k, v)
+            }
+            (Mixer::Mla(b), LayerHostSnapshot::Mla { saved_len, kv }) => {
+                b.restore_kv_prefix(*saved_len, restore_len, kv)
             }
             _ => Err(BawleyError::new(
                 ErrorCode::Internal,
@@ -5923,7 +6589,7 @@ impl Layer {
     fn copy_snapshot(&self, gpu: &Qwen35Gpu, save: bool) -> Result<()> {
         match &self.mixer {
             Mixer::Gdn(b) => b.copy_snapshot(gpu, save),
-            Mixer::Attention(_) => Ok(()),
+            Mixer::Attention(_) | Mixer::Mla(_) => Ok(()),
         }
     }
 
@@ -5933,7 +6599,7 @@ impl Layer {
     fn roll_back(&self, gpu: &Qwen35Gpu, accepted: u32) -> Result<()> {
         match &self.mixer {
             Mixer::Gdn(b) => b.roll_back(gpu, accepted),
-            Mixer::Attention(_) => Ok(()),
+            Mixer::Attention(_) | Mixer::Mla(_) => Ok(()),
         }
     }
 
@@ -5956,6 +6622,7 @@ impl Layer {
             match &self.mixer {
                 Mixer::Gdn(b) => b.decode(gpu, &self.h, &self.proj)?,
                 Mixer::Attention(b) => b.decode(gpu, &self.h, &self.proj, pos, shared_kv)?,
+                Mixer::Mla(b) => b.decode(gpu, &self.h, &self.proj, pos)?,
             }
             hc_attn.combine(gpu, hc_s, &self.proj, 1)?;
             hc_ffn.mix(gpu, hc_s, &self.h2, 1, eps, true)?;
@@ -5973,6 +6640,7 @@ impl Layer {
         match &self.mixer {
             Mixer::Gdn(b) => b.decode(gpu, &self.h, &self.proj)?,
             Mixer::Attention(b) => b.decode(gpu, &self.h, &self.proj, pos, shared_kv)?,
+            Mixer::Mla(b) => b.decode(gpu, &self.h, &self.proj, pos)?,
         }
         if let Some(w) = &self.mixer_out_norm {
             // Unfused by the quiet acceptance (2026-11-22): the fused
@@ -6022,6 +6690,7 @@ impl Layer {
             match &self.mixer {
                 Mixer::Gdn(b) => b.prefill(gpu, s, n, slot, mode)?,
                 Mixer::Attention(b) => b.prefill(gpu, s, n, pos0, slot, mode, shared_kv)?,
+                Mixer::Mla(b) => b.prefill(gpu, s, n, pos0, slot, mode.exact)?,
             }
             hc_attn.combine(gpu, hc_s, &s.proj, n)?;
             hc_ffn.mix(gpu, hc_s, &s.h2, n, eps, mode.exact)?;
@@ -6040,6 +6709,7 @@ impl Layer {
         match &self.mixer {
             Mixer::Gdn(b) => b.prefill(gpu, s, n, slot, mode)?,
             Mixer::Attention(b) => b.prefill(gpu, s, n, pos0, slot, mode, shared_kv)?,
+            Mixer::Mla(b) => b.prefill(gpu, s, n, pos0, slot, mode.exact)?,
         }
         if let Some(w) = &self.mixer_out_norm {
             // Same convention as the FFN site: s.x is the accumulator.
@@ -6091,6 +6761,7 @@ impl Layer {
                 Mixer::Attention(b) => {
                     b.decode_batch(gpu, s, positions, slots, exact, shared_kv)?
                 }
+                Mixer::Mla(b) => b.decode_batch(gpu, s, positions, slots, exact)?,
             }
             hc_attn.combine(gpu, hc_s, &s.proj, n)?;
             hc_ffn.mix(gpu, hc_s, &s.h2, n, eps, exact)?;
@@ -6108,6 +6779,7 @@ impl Layer {
         match &self.mixer {
             Mixer::Gdn(b) => b.decode_batch(gpu, s, slots, exact)?,
             Mixer::Attention(b) => b.decode_batch(gpu, s, positions, slots, exact, shared_kv)?,
+            Mixer::Mla(b) => b.decode_batch(gpu, s, positions, slots, exact)?,
         }
         if let Some(w) = &self.mixer_out_norm {
             ctx.norm_add(&s.proj, w, &s.x, &s.x, nn, hidden as u32, eps)?;
@@ -6685,6 +7357,10 @@ enum LayerHostSnapshot {
         k: Vec<u8>,
         v: Vec<u8>,
     },
+    Mla {
+        saved_len: usize,
+        kv: Vec<u8>,
+    },
     Gdn {
         state: Vec<u8>,
         hist: Vec<u8>,
@@ -6695,6 +7371,7 @@ impl LayerHostSnapshot {
     fn bytes(&self) -> usize {
         match self {
             Self::Attention { k, v, .. } => k.len() + v.len(),
+            Self::Mla { kv, .. } => kv.len(),
             Self::Gdn { state, hist } => state.len() + hist.len(),
         }
     }
@@ -14673,6 +15350,7 @@ mod lookup_tests {
                         ));
                     }
                 }
+                MixerSpec::Mla(_) => unreachable!(),
             }
         }
 
@@ -14901,6 +15579,7 @@ mod lookup_tests {
                         }
                         matvec(&ow, or, oc, &attn_out)
                     }
+                    MixerSpec::Mla(_) => unreachable!(),
                 };
                 hc_combine_cpu(&mut res_hc, &proj, &attn_inj, hc, hidden);
 
@@ -17989,5 +18668,1055 @@ mod lookup_tests {
                 "gemma4 MoE StreamedMoe vs resident max_diff={st_diff}"
             );
         }
+    }
+
+    #[test]
+    fn minimax_m2_matches_cpu_oracle_and_ledger() {
+        let Ok(_) = Qwen35Gpu::open() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let hidden = 64usize;
+        let heads = 4usize;
+        let kv_heads = 2usize;
+        let head_dim = 16usize;
+        let rope_dims = 8usize; // partial NeoX RoPE (just like MiniMax-M2 64/128!)
+        let exp_w = 24usize;
+        let n_exp = 6usize;
+        let n_used = 2usize;
+        let vocab = 16usize;
+        let eps = 1e-6f32;
+        let rope_base = 5_000_000.0f32;
+        let tokens: Vec<u32> = vec![2, 7, 1, 10, 4, 9];
+
+        let seed = std::cell::Cell::new(0x230b_a10b_u64);
+        let next_f = |scale: f32| -> f32 {
+            let s = seed
+                .get()
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed.set(s);
+            let bits = ((s >> 33) as u32) as f32 / (u32::MAX as f32 / 2.0) - 1.0;
+            bits * scale
+        };
+        let vec_vals =
+            |n: usize, scale: f32| -> Vec<f32> { (0..n).map(|_| next_f(scale)).collect() };
+        let norm_vals = |n: usize| -> Vec<f32> { (0..n).map(|_| 1.0 + next_f(0.15)).collect() };
+
+        let kvs = vec![
+            KvEntry {
+                key: "general.architecture".into(),
+                value: KvVal::Str("minimax-m2".into()),
+            },
+            KvEntry {
+                key: "minimax-m2.block_count".into(),
+                value: KvVal::U32(2),
+            },
+            KvEntry {
+                key: "minimax-m2.context_length".into(),
+                value: KvVal::U32(64),
+            },
+            KvEntry {
+                key: "minimax-m2.embedding_length".into(),
+                value: KvVal::U32(hidden as u32),
+            },
+            KvEntry {
+                key: "minimax-m2.attention.head_count".into(),
+                value: KvVal::U32(heads as u32),
+            },
+            KvEntry {
+                key: "minimax-m2.attention.head_count_kv".into(),
+                value: KvVal::U32(kv_heads as u32),
+            },
+            KvEntry {
+                key: "minimax-m2.attention.key_length".into(),
+                value: KvVal::U32(head_dim as u32),
+            },
+            KvEntry {
+                key: "minimax-m2.attention.value_length".into(),
+                value: KvVal::U32(head_dim as u32),
+            },
+            KvEntry {
+                key: "minimax-m2.attention.layer_norm_rms_epsilon".into(),
+                value: KvVal::F32(eps),
+            },
+            KvEntry {
+                key: "minimax-m2.rope.dimension_count".into(),
+                value: KvVal::U32(rope_dims as u32),
+            },
+            KvEntry {
+                key: "minimax-m2.rope.freq_base".into(),
+                value: KvVal::F32(rope_base),
+            },
+            KvEntry {
+                key: "minimax-m2.expert_count".into(),
+                value: KvVal::U32(n_exp as u32),
+            },
+            KvEntry {
+                key: "minimax-m2.expert_used_count".into(),
+                value: KvVal::U32(n_used as u32),
+            },
+            KvEntry {
+                key: "minimax-m2.expert_feed_forward_length".into(),
+                value: KvVal::U32(exp_w as u32),
+            },
+            KvEntry {
+                key: "minimax-m2.expert_gating_func".into(),
+                value: KvVal::U32(2),
+            }, // SIGMOID
+            KvEntry {
+                key: "tokenizer.ggml.model".into(),
+                value: KvVal::Str("gpt2".into()),
+            },
+            KvEntry {
+                key: "tokenizer.ggml.tokens".into(),
+                value: KvVal::StrArray((0..vocab).map(|i| format!("t{i}")).collect()),
+            },
+        ];
+        let mut ts: Vec<RawTensor> = vec![
+            f32_tensor(
+                "token_embd.weight",
+                &[hidden as u64, vocab as u64],
+                &vec_vals(hidden * vocab, 0.2),
+            ),
+            f32_tensor("output_norm.weight", &[hidden as u64], &norm_vals(hidden)),
+            f32_tensor(
+                "output.weight",
+                &[hidden as u64, vocab as u64],
+                &vec_vals(hidden * vocab, 0.2),
+            ),
+        ];
+        for l in 0..2 {
+            ts.push(f32_tensor(
+                &format!("blk.{l}.attn_norm.weight"),
+                &[hidden as u64],
+                &norm_vals(hidden),
+            ));
+            ts.push(f32_tensor(
+                &format!("blk.{l}.attn_q.weight"),
+                &[hidden as u64, (heads * head_dim) as u64],
+                &vec_vals(hidden * heads * head_dim, 0.15),
+            ));
+            ts.push(f32_tensor(
+                &format!("blk.{l}.attn_k.weight"),
+                &[hidden as u64, (kv_heads * head_dim) as u64],
+                &vec_vals(hidden * kv_heads * head_dim, 0.15),
+            ));
+            ts.push(f32_tensor(
+                &format!("blk.{l}.attn_v.weight"),
+                &[hidden as u64, (kv_heads * head_dim) as u64],
+                &vec_vals(hidden * kv_heads * head_dim, 0.15),
+            ));
+            // Full-vector Q/K RMSNorm weights (MiniMax-M2 exact shape!)
+            ts.push(f32_tensor(
+                &format!("blk.{l}.attn_q_norm.weight"),
+                &[(heads * head_dim) as u64],
+                &norm_vals(heads * head_dim),
+            ));
+            ts.push(f32_tensor(
+                &format!("blk.{l}.attn_k_norm.weight"),
+                &[(kv_heads * head_dim) as u64],
+                &norm_vals(kv_heads * head_dim),
+            ));
+            ts.push(f32_tensor(
+                &format!("blk.{l}.attn_output.weight"),
+                &[(heads * head_dim) as u64, hidden as u64],
+                &vec_vals(heads * head_dim * hidden, 0.15),
+            ));
+            ts.push(f32_tensor(
+                &format!("blk.{l}.ffn_norm.weight"),
+                &[hidden as u64],
+                &norm_vals(hidden),
+            ));
+            ts.push(f32_tensor(
+                &format!("blk.{l}.ffn_gate_inp.weight"),
+                &[hidden as u64, n_exp as u64],
+                &vec_vals(hidden * n_exp, 0.3),
+            ));
+            ts.push(f32_tensor(
+                &format!("blk.{l}.exp_probs_b.bias"),
+                &[n_exp as u64],
+                &vec_vals(n_exp, 0.15),
+            ));
+            ts.push(f32_tensor(
+                &format!("blk.{l}.ffn_gate_exps.weight"),
+                &[hidden as u64, exp_w as u64, n_exp as u64],
+                &vec_vals(hidden * exp_w * n_exp, 0.15),
+            ));
+            ts.push(f32_tensor(
+                &format!("blk.{l}.ffn_up_exps.weight"),
+                &[hidden as u64, exp_w as u64, n_exp as u64],
+                &vec_vals(hidden * exp_w * n_exp, 0.15),
+            ));
+            ts.push(f32_tensor(
+                &format!("blk.{l}.ffn_down_exps.weight"),
+                &[exp_w as u64, hidden as u64, n_exp as u64],
+                &vec_vals(exp_w * hidden * n_exp, 0.15),
+            ));
+        }
+
+        let path = dir.path().join("minimax-m2.gguf");
+        std::fs::write(&path, write_gguf_v3(&kvs, &ts)).unwrap();
+        let insp = bawley_manifest::gguf::inspect(&path, &bawley_manifest::gguf::Limits::default())
+            .unwrap();
+        let registry = bawley_manifest::adapter::AdapterRegistry::builtin().unwrap();
+        let adapter_spec = registry.find("minimax-m2").expect("minimax-m2 registered");
+        adapter_spec.validate_metadata(&insp).unwrap();
+
+        let graph = super::super::adapters::minimax_m2(&insp).unwrap();
+        let f = std::fs::File::open(&path).unwrap();
+        let src = super::super::GgufWeights::with_inspection(&f, &insp).unwrap();
+        let read_v = |name: &str| -> Vec<f32> {
+            let idx = insp.tensors.iter().position(|t| t.name == name).unwrap();
+            src.read_vector(idx).unwrap()
+        };
+        let rmsnorm = |x: &[f32], w: &[f32]| -> Vec<f32> {
+            let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+            let inv = (ms + eps).sqrt().recip();
+            x.iter().zip(w).map(|(v, wi)| v * inv * wi).collect()
+        };
+        let matvec = |w: &[f32], x: &[f32], rows: usize, cols: usize| -> Vec<f32> {
+            (0..rows)
+                .map(|r| (0..cols).map(|c| w[r * cols + c] * x[c]).sum())
+                .collect()
+        };
+        let rope_neox_partial = |x: &mut [f32], n_h: usize, pos: usize| {
+            let half = rope_dims / 2;
+            for h in 0..n_h {
+                for j in 0..half {
+                    let freq = rope_base.powf(-(2.0 * j as f32) / rope_dims as f32);
+                    let ang = pos as f32 * freq;
+                    let (s, c) = ang.sin_cos();
+                    let a = x[h * head_dim + j];
+                    let b = x[h * head_dim + j + half];
+                    x[h * head_dim + j] = a * c - b * s;
+                    x[h * head_dim + j + half] = a * s + b * c;
+                }
+            }
+        };
+
+        let emb = read_v("token_embd.weight");
+        let out_norm = read_v("output_norm.weight");
+        let out_w = read_v("output.weight");
+        let mut k_hist: Vec<Vec<Vec<f32>>> = vec![Vec::new(); 2];
+        let mut v_hist: Vec<Vec<Vec<f32>>> = vec![Vec::new(); 2];
+        let mut expected = Vec::new();
+        for (pos, &tok) in tokens.iter().enumerate() {
+            let mut x = emb[tok as usize * hidden..(tok as usize + 1) * hidden].to_vec();
+            for l in 0..2 {
+                let h = rmsnorm(&x, &read_v(&format!("blk.{l}.attn_norm.weight")));
+                let mut q = rmsnorm(
+                    &matvec(
+                        &read_v(&format!("blk.{l}.attn_q.weight")),
+                        &h,
+                        heads * head_dim,
+                        hidden,
+                    ),
+                    &read_v(&format!("blk.{l}.attn_q_norm.weight")),
+                );
+                let mut k = rmsnorm(
+                    &matvec(
+                        &read_v(&format!("blk.{l}.attn_k.weight")),
+                        &h,
+                        kv_heads * head_dim,
+                        hidden,
+                    ),
+                    &read_v(&format!("blk.{l}.attn_k_norm.weight")),
+                );
+                let v = matvec(
+                    &read_v(&format!("blk.{l}.attn_v.weight")),
+                    &h,
+                    kv_heads * head_dim,
+                    hidden,
+                );
+                rope_neox_partial(&mut q, heads, pos);
+                rope_neox_partial(&mut k, kv_heads, pos);
+                k_hist[l].push(k);
+                v_hist[l].push(v);
+
+                let scale = 1.0f32 / (head_dim as f32).sqrt();
+                let group = heads / kv_heads;
+                let mut attn = vec![0.0f32; heads * head_dim];
+                for hi in 0..heads {
+                    let khi = hi / group;
+                    let qh = &q[hi * head_dim..(hi + 1) * head_dim];
+                    let mut scores: Vec<f32> = (0..=pos)
+                        .map(|t| {
+                            let kh = &k_hist[l][t][khi * head_dim..(khi + 1) * head_dim];
+                            qh.iter().zip(kh).map(|(a, b)| a * b).sum::<f32>() * scale
+                        })
+                        .collect();
+                    let mx = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let mut sum = 0.0f32;
+                    for s in &mut scores {
+                        *s = (*s - mx).exp();
+                        sum += *s;
+                    }
+                    for t in 0..=pos {
+                        let w = scores[t] / sum;
+                        let vh = &v_hist[l][t][khi * head_dim..(khi + 1) * head_dim];
+                        for d in 0..head_dim {
+                            attn[hi * head_dim + d] += w * vh[d];
+                        }
+                    }
+                }
+                let o = matvec(
+                    &read_v(&format!("blk.{l}.attn_output.weight")),
+                    &attn,
+                    hidden,
+                    heads * head_dim,
+                );
+                for (xi, oi) in x.iter_mut().zip(o) {
+                    *xi += oi;
+                }
+
+                let h2 = rmsnorm(&x, &read_v(&format!("blk.{l}.ffn_norm.weight")));
+                let rlog = matvec(
+                    &read_v(&format!("blk.{l}.ffn_gate_inp.weight")),
+                    &h2,
+                    n_exp,
+                    hidden,
+                );
+                let bias = read_v(&format!("blk.{l}.exp_probs_b.bias"));
+                let sig: Vec<f32> = rlog.iter().map(|v| 1.0 / (1.0 + (-v).exp())).collect();
+                let mut order: Vec<usize> = (0..n_exp).collect();
+                order.sort_by(|&a, &b| (sig[b] + bias[b]).total_cmp(&(sig[a] + bias[a])));
+                order.truncate(n_used);
+                let sum: f32 = order.iter().map(|&e| sig[e]).sum();
+                let gw_all = read_v(&format!("blk.{l}.ffn_gate_exps.weight"));
+                let uw_all = read_v(&format!("blk.{l}.ffn_up_exps.weight"));
+                let dw_all = read_v(&format!("blk.{l}.ffn_down_exps.weight"));
+                for &e in &order {
+                    let w = sig[e] / sum;
+                    let g = matvec(
+                        &gw_all[e * exp_w * hidden..(e + 1) * exp_w * hidden],
+                        &h2,
+                        exp_w,
+                        hidden,
+                    );
+                    let u = matvec(
+                        &uw_all[e * exp_w * hidden..(e + 1) * exp_w * hidden],
+                        &h2,
+                        exp_w,
+                        hidden,
+                    );
+                    let mid: Vec<f32> = g
+                        .iter()
+                        .zip(&u)
+                        .map(|(&gi, &ui)| (gi / (1.0 + (-gi).exp())) * ui)
+                        .collect();
+                    let d = matvec(
+                        &dw_all[e * hidden * exp_w..(e + 1) * hidden * exp_w],
+                        &mid,
+                        hidden,
+                        exp_w,
+                    );
+                    for (xi, di) in x.iter_mut().zip(d) {
+                        *xi += w * di;
+                    }
+                }
+            }
+            let xn = rmsnorm(&x, &out_norm);
+            expected = matvec(&out_w, &xn, vocab, hidden);
+        }
+
+        let capacity = 32usize;
+        let opts = EngineOptions {
+            kv: KvCache::F32,
+            gemm_f16_operands: false,
+            ..Default::default()
+        };
+        let plan = alloc_plan_with(&graph, &src, capacity, opts).unwrap();
+        let model = EngineModel::load_with(
+            Qwen35Gpu::open().unwrap(),
+            graph.clone(),
+            &src,
+            capacity,
+            plan.total(),
+            opts,
+        )
+        .unwrap();
+        assert_eq!(
+            model.allocated_bytes(),
+            plan.total(),
+            "minimax-m2 resident ledger == plan"
+        );
+        let mut seq_out = Vec::new();
+        for &tok in &tokens {
+            model.forward_token(tok, &mut seq_out).unwrap();
+        }
+        let diff = seq_out
+            .iter()
+            .zip(&expected)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff < 1e-4,
+            "minimax-m2 decode vs CPU oracle max_diff={diff}"
+        );
+
+        model.reset().unwrap();
+        let mut chunk_out = Vec::new();
+        model
+            .prefill_chunk(&tokens[..4], false, &mut chunk_out)
+            .unwrap();
+        for &tok in &tokens[4..] {
+            model.forward_token(tok, &mut chunk_out).unwrap();
+        }
+        let sc_diff = seq_out
+            .iter()
+            .zip(&chunk_out)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            sc_diff < 1e-3,
+            "minimax-m2 chunk prefill vs seq max_diff={sc_diff}"
+        );
+
+        let slot_bytes = (hidden * exp_w * 4 * 3) as u64;
+        let s_opts = EngineOptions {
+            kv: KvCache::F32,
+            gemm_f16_operands: false,
+            expert_cache_bytes: Some(slot_bytes * 2),
+            ..Default::default()
+        };
+        let s_plan = alloc_plan_with(&graph, &src, capacity, s_opts).unwrap();
+        let f2 = std::fs::File::open(&path).unwrap();
+        let s_model = EngineModel::load_with_streamed(
+            Qwen35Gpu::open().unwrap(),
+            graph,
+            Box::new(super::super::GgufWeights::with_inspection(&f2, &insp).unwrap()),
+            capacity,
+            s_plan.total(),
+            s_opts,
+        )
+        .unwrap();
+        assert_eq!(
+            s_model.allocated_bytes(),
+            s_plan.total(),
+            "minimax-m2 StreamedMoe ledger == plan"
+        );
+        let mut s_out = Vec::new();
+        for &tok in &tokens {
+            s_model.forward_token(tok, &mut s_out).unwrap();
+        }
+        let st_diff = s_out
+            .iter()
+            .zip(&seq_out)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            st_diff < 1e-5,
+            "minimax-m2 StreamedMoe vs resident max_diff={st_diff}"
+        );
+    }
+
+    #[test]
+    fn deepseek2_mla_matches_cpu_oracle_and_ledger() {
+        let Ok(_) = Qwen35Gpu::open() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let hidden = 64usize;
+        let heads = 4usize;
+        let q_lora_rank = 32usize;
+        let kv_lora_rank = 24usize;
+        let nope_dim = 16usize;
+        let rope_dims = 8usize; // kv_lora_rank + rope_dims = 32 (multiple of 32 for Q8_0 KV!)
+        let v_dim = 16usize;
+        let ffn_w = 48usize;
+        let exp_w = 24usize;
+        let n_exp = 6usize;
+        let n_used = 2usize;
+        let vocab = 16usize;
+        let eps = 1e-6f32;
+        let rope_base = 10_000.0f32;
+        let weights_scale = 1.5f32;
+        let tokens: Vec<u32> = vec![1, 9, 3, 12, 5, 2];
+
+        let seed = std::cell::Cell::new(0x0d53_71a0_u64);
+        let next_f = |scale: f32| -> f32 {
+            let s = seed
+                .get()
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed.set(s);
+            let bits = ((s >> 33) as u32) as f32 / (u32::MAX as f32 / 2.0) - 1.0;
+            bits * scale
+        };
+        let vec_vals =
+            |n: usize, scale: f32| -> Vec<f32> { (0..n).map(|_| next_f(scale)).collect() };
+        let norm_vals = |n: usize| -> Vec<f32> { (0..n).map(|_| 1.0 + next_f(0.15)).collect() };
+
+        // 2 layers: layer 0 leading dense SwiGLU, layer 1 sigmoid MoE + exp_probs_b + shared expert.
+        let kvs = vec![
+            KvEntry {
+                key: "general.architecture".into(),
+                value: KvVal::Str("deepseek2".into()),
+            },
+            KvEntry {
+                key: "deepseek2.block_count".into(),
+                value: KvVal::U32(2),
+            },
+            KvEntry {
+                key: "deepseek2.context_length".into(),
+                value: KvVal::U32(64),
+            },
+            KvEntry {
+                key: "deepseek2.embedding_length".into(),
+                value: KvVal::U32(hidden as u32),
+            },
+            KvEntry {
+                key: "deepseek2.feed_forward_length".into(),
+                value: KvVal::U32(ffn_w as u32),
+            },
+            KvEntry {
+                key: "deepseek2.leading_dense_block_count".into(),
+                value: KvVal::U32(1),
+            },
+            KvEntry {
+                key: "deepseek2.attention.head_count".into(),
+                value: KvVal::U32(heads as u32),
+            },
+            KvEntry {
+                key: "deepseek2.attention.head_count_kv".into(),
+                value: KvVal::U32(heads as u32),
+            },
+            KvEntry {
+                key: "deepseek2.attention.q_lora_rank".into(),
+                value: KvVal::U32(q_lora_rank as u32),
+            },
+            KvEntry {
+                key: "deepseek2.attention.kv_lora_rank".into(),
+                value: KvVal::U32(kv_lora_rank as u32),
+            },
+            KvEntry {
+                key: "deepseek2.attention.key_length_mla".into(),
+                value: KvVal::U32((nope_dim + rope_dims) as u32),
+            },
+            KvEntry {
+                key: "deepseek2.attention.value_length_mla".into(),
+                value: KvVal::U32(v_dim as u32),
+            },
+            KvEntry {
+                key: "deepseek2.attention.layer_norm_rms_epsilon".into(),
+                value: KvVal::F32(eps),
+            },
+            KvEntry {
+                key: "deepseek2.rope.dimension_count".into(),
+                value: KvVal::U32(rope_dims as u32),
+            },
+            KvEntry {
+                key: "deepseek2.rope.freq_base".into(),
+                value: KvVal::F32(rope_base),
+            },
+            KvEntry {
+                key: "deepseek2.expert_count".into(),
+                value: KvVal::U32(n_exp as u32),
+            },
+            KvEntry {
+                key: "deepseek2.expert_used_count".into(),
+                value: KvVal::U32(n_used as u32),
+            },
+            KvEntry {
+                key: "deepseek2.expert_feed_forward_length".into(),
+                value: KvVal::U32(exp_w as u32),
+            },
+            KvEntry {
+                key: "deepseek2.expert_shared_count".into(),
+                value: KvVal::U32(1),
+            },
+            KvEntry {
+                key: "deepseek2.expert_weights_scale".into(),
+                value: KvVal::F32(weights_scale),
+            },
+            KvEntry {
+                key: "deepseek2.expert_weights_norm".into(),
+                value: KvVal::Bool(true),
+            },
+            KvEntry {
+                key: "deepseek2.expert_gating_func".into(),
+                value: KvVal::U32(2),
+            }, // SIGMOID
+            KvEntry {
+                key: "tokenizer.ggml.model".into(),
+                value: KvVal::Str("gpt2".into()),
+            },
+            KvEntry {
+                key: "tokenizer.ggml.tokens".into(),
+                value: KvVal::StrArray((0..vocab).map(|i| format!("t{i}")).collect()),
+            },
+        ];
+        let q_dim = heads * (nope_dim + rope_dims);
+        let cache_dim = kv_lora_rank + rope_dims;
+        let mut ts: Vec<RawTensor> = vec![
+            f32_tensor(
+                "token_embd.weight",
+                &[hidden as u64, vocab as u64],
+                &vec_vals(hidden * vocab, 0.2),
+            ),
+            f32_tensor("output_norm.weight", &[hidden as u64], &norm_vals(hidden)),
+            f32_tensor(
+                "output.weight",
+                &[hidden as u64, vocab as u64],
+                &vec_vals(hidden * vocab, 0.2),
+            ),
+        ];
+        for l in 0..2 {
+            ts.push(f32_tensor(
+                &format!("blk.{l}.attn_norm.weight"),
+                &[hidden as u64],
+                &norm_vals(hidden),
+            ));
+            ts.push(f32_tensor(
+                &format!("blk.{l}.attn_q_a.weight"),
+                &[hidden as u64, q_lora_rank as u64],
+                &vec_vals(hidden * q_lora_rank, 0.15),
+            ));
+            ts.push(f32_tensor(
+                &format!("blk.{l}.attn_q_a_norm.weight"),
+                &[q_lora_rank as u64],
+                &norm_vals(q_lora_rank),
+            ));
+            ts.push(f32_tensor(
+                &format!("blk.{l}.attn_q_b.weight"),
+                &[q_lora_rank as u64, q_dim as u64],
+                &vec_vals(q_lora_rank * q_dim, 0.15),
+            ));
+            ts.push(f32_tensor(
+                &format!("blk.{l}.attn_kv_a_mqa.weight"),
+                &[hidden as u64, cache_dim as u64],
+                &vec_vals(hidden * cache_dim, 0.15),
+            ));
+            ts.push(f32_tensor(
+                &format!("blk.{l}.attn_kv_a_norm.weight"),
+                &[kv_lora_rank as u64],
+                &norm_vals(kv_lora_rank),
+            ));
+            ts.push(f32_tensor(
+                &format!("blk.{l}.attn_k_b.weight"),
+                &[nope_dim as u64, kv_lora_rank as u64, heads as u64],
+                &vec_vals(nope_dim * kv_lora_rank * heads, 0.15),
+            ));
+            ts.push(f32_tensor(
+                &format!("blk.{l}.attn_v_b.weight"),
+                &[kv_lora_rank as u64, v_dim as u64, heads as u64],
+                &vec_vals(kv_lora_rank * v_dim * heads, 0.15),
+            ));
+            ts.push(f32_tensor(
+                &format!("blk.{l}.attn_output.weight"),
+                &[(heads * v_dim) as u64, hidden as u64],
+                &vec_vals(heads * v_dim * hidden, 0.15),
+            ));
+            ts.push(f32_tensor(
+                &format!("blk.{l}.ffn_norm.weight"),
+                &[hidden as u64],
+                &norm_vals(hidden),
+            ));
+            if l == 0 {
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.ffn_gate.weight"),
+                    &[hidden as u64, ffn_w as u64],
+                    &vec_vals(hidden * ffn_w, 0.15),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.ffn_up.weight"),
+                    &[hidden as u64, ffn_w as u64],
+                    &vec_vals(hidden * ffn_w, 0.15),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.ffn_down.weight"),
+                    &[ffn_w as u64, hidden as u64],
+                    &vec_vals(ffn_w * hidden, 0.15),
+                ));
+            } else {
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.ffn_gate_inp.weight"),
+                    &[hidden as u64, n_exp as u64],
+                    &vec_vals(hidden * n_exp, 0.3),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.exp_probs_b.bias"),
+                    &[n_exp as u64],
+                    &vec_vals(n_exp, 0.15),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.ffn_gate_exps.weight"),
+                    &[hidden as u64, exp_w as u64, n_exp as u64],
+                    &vec_vals(hidden * exp_w * n_exp, 0.15),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.ffn_up_exps.weight"),
+                    &[hidden as u64, exp_w as u64, n_exp as u64],
+                    &vec_vals(hidden * exp_w * n_exp, 0.15),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.ffn_down_exps.weight"),
+                    &[exp_w as u64, hidden as u64, n_exp as u64],
+                    &vec_vals(exp_w * hidden * n_exp, 0.15),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.ffn_gate_shexp.weight"),
+                    &[hidden as u64, exp_w as u64],
+                    &vec_vals(hidden * exp_w, 0.15),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.ffn_up_shexp.weight"),
+                    &[hidden as u64, exp_w as u64],
+                    &vec_vals(hidden * exp_w, 0.15),
+                ));
+                ts.push(f32_tensor(
+                    &format!("blk.{l}.ffn_down_shexp.weight"),
+                    &[exp_w as u64, hidden as u64],
+                    &vec_vals(exp_w * hidden, 0.15),
+                ));
+            }
+        }
+
+        let path = dir.path().join("deepseek2-mla.gguf");
+        std::fs::write(&path, write_gguf_v3(&kvs, &ts)).unwrap();
+        let insp = bawley_manifest::gguf::inspect(&path, &bawley_manifest::gguf::Limits::default())
+            .unwrap();
+        let registry = bawley_manifest::adapter::AdapterRegistry::builtin().unwrap();
+        let adapter_spec = registry
+            .find("deepseek2")
+            .expect("deepseek2 adapter registered");
+        adapter_spec.validate_metadata(&insp).unwrap();
+        let kv_geom = adapter_spec.kv_geometry(&insp).unwrap();
+        assert_eq!(
+            (
+                kv_geom.kv_head_count,
+                kv_geom.key_length,
+                kv_geom.value_length
+            ),
+            (1, cache_dim as u64, 0)
+        );
+
+        let graph = super::super::adapters::deepseek2(&insp).unwrap();
+        let f = std::fs::File::open(&path).unwrap();
+        let src = super::super::GgufWeights::with_inspection(&f, &insp).unwrap();
+        let read_v = |name: &str| -> Vec<f32> {
+            let idx = insp.tensors.iter().position(|t| t.name == name).unwrap();
+            src.read_vector(idx).unwrap()
+        };
+        let rmsnorm = |x: &[f32], w: &[f32]| -> Vec<f32> {
+            let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+            let inv = (ms + eps).sqrt().recip();
+            x.iter().zip(w).map(|(v, wi)| v * inv * wi).collect()
+        };
+        let matvec = |w: &[f32], x: &[f32], rows: usize, cols: usize| -> Vec<f32> {
+            (0..rows)
+                .map(|r| (0..cols).map(|c| w[r * cols + c] * x[c]).sum())
+                .collect()
+        };
+        let rope_interleaved = |x: &mut [f32], pos: usize| {
+            for j in 0..(rope_dims / 2) {
+                let freq = rope_base.powf(-(2.0 * j as f32) / rope_dims as f32);
+                let ang = pos as f32 * freq;
+                let (s, c) = ang.sin_cos();
+                let a = x[2 * j];
+                let b = x[2 * j + 1];
+                x[2 * j] = a * c - b * s;
+                x[2 * j + 1] = a * s + b * c;
+            }
+        };
+
+        // Independent scalar CPU oracle directly from deepseek2.cpp (absorbed MLA).
+        let emb = read_v("token_embd.weight");
+        let out_norm = read_v("output_norm.weight");
+        let out_w = read_v("output.weight");
+        let mut kv_hist: Vec<Vec<Vec<f32>>> = vec![Vec::new(); 2];
+        let mut expected = Vec::new();
+        let kq_scale = 1.0f32 / ((nope_dim + rope_dims) as f32).sqrt();
+
+        for (pos, &tok) in tokens.iter().enumerate() {
+            let mut x = emb[tok as usize * hidden..(tok as usize + 1) * hidden].to_vec();
+            for (l, layer_kv) in kv_hist.iter_mut().enumerate() {
+                let h = rmsnorm(&x, &read_v(&format!("blk.{l}.attn_norm.weight")));
+                let qa = rmsnorm(
+                    &matvec(
+                        &read_v(&format!("blk.{l}.attn_q_a.weight")),
+                        &h,
+                        q_lora_rank,
+                        hidden,
+                    ),
+                    &read_v(&format!("blk.{l}.attn_q_a_norm.weight")),
+                );
+                let q_full = matvec(
+                    &read_v(&format!("blk.{l}.attn_q_b.weight")),
+                    &qa,
+                    q_dim,
+                    q_lora_rank,
+                );
+                let kv_a = matvec(
+                    &read_v(&format!("blk.{l}.attn_kv_a_mqa.weight")),
+                    &h,
+                    cache_dim,
+                    hidden,
+                );
+                let kv_cmpr = rmsnorm(
+                    &kv_a[..kv_lora_rank],
+                    &read_v(&format!("blk.{l}.attn_kv_a_norm.weight")),
+                );
+                let mut k_pe = kv_a[kv_lora_rank..].to_vec();
+                rope_interleaved(&mut k_pe, pos);
+                let mut k_cur = kv_cmpr.clone();
+                k_cur.extend_from_slice(&k_pe);
+                layer_kv.push(k_cur);
+
+                let kb_all = read_v(&format!("blk.{l}.attn_k_b.weight"));
+                let vb_all = read_v(&format!("blk.{l}.attn_v_b.weight"));
+                let mut v_out = vec![0.0f32; heads * v_dim];
+                for hi in 0..heads {
+                    let q_slice =
+                        &q_full[hi * (nope_dim + rope_dims)..(hi + 1) * (nope_dim + rope_dims)];
+                    let q_nope = &q_slice[..nope_dim];
+                    let mut q_pe = q_slice[nope_dim..].to_vec();
+                    rope_interleaved(&mut q_pe, pos);
+                    let kb_h =
+                        &kb_all[hi * kv_lora_rank * nope_dim..(hi + 1) * kv_lora_rank * nope_dim];
+                    let q_abs = matvec(kb_h, q_nope, kv_lora_rank, nope_dim);
+                    let mut q_cur = q_abs;
+                    q_cur.extend_from_slice(&q_pe);
+
+                    let mut scores: Vec<f32> = (0..=pos)
+                        .map(|t| {
+                            q_cur
+                                .iter()
+                                .zip(&layer_kv[t])
+                                .map(|(a, b)| a * b)
+                                .sum::<f32>()
+                                * kq_scale
+                        })
+                        .collect();
+                    let mx = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let mut sum = 0.0f32;
+                    for s in &mut scores {
+                        *s = (*s - mx).exp();
+                        sum += *s;
+                    }
+                    let mut ctx_cmpr = vec![0.0f32; kv_lora_rank];
+                    for (t, &score) in scores.iter().enumerate() {
+                        let w = score / sum;
+                        for (c_d, &k_d) in ctx_cmpr.iter_mut().zip(&layer_kv[t][..kv_lora_rank]) {
+                            *c_d += w * k_d;
+                        }
+                    }
+                    let vb_h = &vb_all[hi * v_dim * kv_lora_rank..(hi + 1) * v_dim * kv_lora_rank];
+                    let vh = matvec(vb_h, &ctx_cmpr, v_dim, kv_lora_rank);
+                    v_out[hi * v_dim..(hi + 1) * v_dim].copy_from_slice(&vh);
+                }
+                let o = matvec(
+                    &read_v(&format!("blk.{l}.attn_output.weight")),
+                    &v_out,
+                    hidden,
+                    heads * v_dim,
+                );
+                for (xi, oi) in x.iter_mut().zip(o) {
+                    *xi += oi;
+                }
+
+                let h2 = rmsnorm(&x, &read_v(&format!("blk.{l}.ffn_norm.weight")));
+                if l == 0 {
+                    let g = matvec(
+                        &read_v(&format!("blk.{l}.ffn_gate.weight")),
+                        &h2,
+                        ffn_w,
+                        hidden,
+                    );
+                    let u = matvec(
+                        &read_v(&format!("blk.{l}.ffn_up.weight")),
+                        &h2,
+                        ffn_w,
+                        hidden,
+                    );
+                    let mid: Vec<f32> = g
+                        .iter()
+                        .zip(&u)
+                        .map(|(&gi, &ui)| (gi / (1.0 + (-gi).exp())) * ui)
+                        .collect();
+                    let d = matvec(
+                        &read_v(&format!("blk.{l}.ffn_down.weight")),
+                        &mid,
+                        hidden,
+                        ffn_w,
+                    );
+                    for (xi, di) in x.iter_mut().zip(d) {
+                        *xi += di;
+                    }
+                } else {
+                    let rlog = matvec(
+                        &read_v(&format!("blk.{l}.ffn_gate_inp.weight")),
+                        &h2,
+                        n_exp,
+                        hidden,
+                    );
+                    let bias = read_v(&format!("blk.{l}.exp_probs_b.bias"));
+                    let sig: Vec<f32> = rlog.iter().map(|v| 1.0 / (1.0 + (-v).exp())).collect();
+                    let mut order: Vec<usize> = (0..n_exp).collect();
+                    order.sort_by(|&a, &b| (sig[b] + bias[b]).total_cmp(&(sig[a] + bias[a])));
+                    order.truncate(n_used);
+                    let sum: f32 = order.iter().map(|&e| sig[e]).sum();
+                    let gw_all = read_v(&format!("blk.{l}.ffn_gate_exps.weight"));
+                    let uw_all = read_v(&format!("blk.{l}.ffn_up_exps.weight"));
+                    let dw_all = read_v(&format!("blk.{l}.ffn_down_exps.weight"));
+                    for &e in &order {
+                        let w = (sig[e] / sum) * weights_scale;
+                        let g = matvec(
+                            &gw_all[e * exp_w * hidden..(e + 1) * exp_w * hidden],
+                            &h2,
+                            exp_w,
+                            hidden,
+                        );
+                        let u = matvec(
+                            &uw_all[e * exp_w * hidden..(e + 1) * exp_w * hidden],
+                            &h2,
+                            exp_w,
+                            hidden,
+                        );
+                        let mid: Vec<f32> = g
+                            .iter()
+                            .zip(&u)
+                            .map(|(&gi, &ui)| (gi / (1.0 + (-gi).exp())) * ui)
+                            .collect();
+                        let d = matvec(
+                            &dw_all[e * hidden * exp_w..(e + 1) * hidden * exp_w],
+                            &mid,
+                            hidden,
+                            exp_w,
+                        );
+                        for (xi, di) in x.iter_mut().zip(d) {
+                            *xi += w * di;
+                        }
+                    }
+                    let sg = matvec(
+                        &read_v(&format!("blk.{l}.ffn_gate_shexp.weight")),
+                        &h2,
+                        exp_w,
+                        hidden,
+                    );
+                    let su = matvec(
+                        &read_v(&format!("blk.{l}.ffn_up_shexp.weight")),
+                        &h2,
+                        exp_w,
+                        hidden,
+                    );
+                    let smid: Vec<f32> = sg
+                        .iter()
+                        .zip(&su)
+                        .map(|(&gi, &ui)| (gi / (1.0 + (-gi).exp())) * ui)
+                        .collect();
+                    let sd = matvec(
+                        &read_v(&format!("blk.{l}.ffn_down_shexp.weight")),
+                        &smid,
+                        hidden,
+                        exp_w,
+                    );
+                    for (xi, di) in x.iter_mut().zip(sd) {
+                        *xi += di;
+                    }
+                }
+            }
+            let xn = rmsnorm(&x, &out_norm);
+            expected = matvec(&out_w, &xn, vocab, hidden);
+        }
+
+        let capacity = 32usize;
+        for (kv, tol) in [
+            (KvCache::F32, 1e-4f32),
+            (KvCache::F16, 2e-2f32),
+            (KvCache::Q8_0, 5e-2f32),
+        ] {
+            let opts = EngineOptions {
+                kv,
+                gemm_f16_operands: false,
+                ..Default::default()
+            };
+            let plan = alloc_plan_with(&graph, &src, capacity, opts).unwrap();
+            let model = EngineModel::load_with(
+                Qwen35Gpu::open().unwrap(),
+                graph.clone(),
+                &src,
+                capacity,
+                plan.total(),
+                opts,
+            )
+            .unwrap();
+            assert_eq!(
+                model.allocated_bytes(),
+                plan.total(),
+                "deepseek2 MLA {kv:?} ledger == plan"
+            );
+
+            let mut seq_out = Vec::new();
+            for &tok in &tokens {
+                model.forward_token(tok, &mut seq_out).unwrap();
+            }
+            let diff = seq_out
+                .iter()
+                .zip(&expected)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                diff < tol,
+                "deepseek2 MLA {kv:?} decode vs CPU oracle max_diff={diff} >= {tol}"
+            );
+
+            model.reset().unwrap();
+            let mut chunk_out = Vec::new();
+            model
+                .prefill_chunk(&tokens[..4], false, &mut chunk_out)
+                .unwrap();
+            for &tok in &tokens[4..] {
+                model.forward_token(tok, &mut chunk_out).unwrap();
+            }
+            let sc_diff = seq_out
+                .iter()
+                .zip(&chunk_out)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                sc_diff < 1e-3,
+                "deepseek2 MLA {kv:?} chunk prefill vs seq max_diff={sc_diff}"
+            );
+        }
+
+        // StreamedMoe verification
+        let slot_bytes = (hidden * exp_w * 4 * 3) as u64;
+        let s_opts = EngineOptions {
+            kv: KvCache::F32,
+            gemm_f16_operands: false,
+            expert_cache_bytes: Some(slot_bytes * 2),
+            ..Default::default()
+        };
+        let s_plan = alloc_plan_with(&graph, &src, capacity, s_opts).unwrap();
+        let f2 = std::fs::File::open(&path).unwrap();
+        let s_model = EngineModel::load_with_streamed(
+            Qwen35Gpu::open().unwrap(),
+            graph,
+            Box::new(super::super::GgufWeights::with_inspection(&f2, &insp).unwrap()),
+            capacity,
+            s_plan.total(),
+            s_opts,
+        )
+        .unwrap();
+        assert_eq!(
+            s_model.allocated_bytes(),
+            s_plan.total(),
+            "deepseek2 MLA StreamedMoe ledger == plan"
+        );
+        let mut s_out = Vec::new();
+        for &tok in &tokens {
+            s_model.forward_token(tok, &mut s_out).unwrap();
+        }
+        let st_diff = s_out
+            .iter()
+            .zip(&expected)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            st_diff < 1e-4,
+            "deepseek2 MLA StreamedMoe vs oracle max_diff={st_diff}"
+        );
     }
 }

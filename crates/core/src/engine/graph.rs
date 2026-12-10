@@ -183,11 +183,53 @@ pub struct GatedDeltaNetSpec {
     pub output_gate_sigmoid: bool,
 }
 
+/// Query projection of Multi-head Latent Attention (`deepseek2`): either
+/// low-rank compressed (`wq_a` -> `attn_q_a_norm` -> `wq_b`) or direct (`wq`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum MlaQProjSpec {
+    Lora {
+        q_a: Tensor,
+        q_a_norm: Tensor,
+        q_b: Tensor,
+        q_lora_rank: usize,
+    },
+    Direct(Tensor),
+}
+
+/// Absorbed Multi-head Latent Attention (MLA, `deepseek2.cpp`):
+/// compresses K/V into a single cached latent `[kv_lora_rank + rope_dims]` per
+/// token, absorbs `wk_b` into `q_nope` before attention, and decompresses the
+/// weighted latent output via `wv_b` before `wo`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MlaSpec {
+    pub q_proj: MlaQProjSpec,
+    /// `[hidden, kv_lora_rank + rope_dims]`
+    pub kv_a_mqa: Tensor,
+    /// `[kv_lora_rank]`
+    pub kv_a_norm: Tensor,
+    /// Stacked per-head `[nope_dim, kv_lora_rank, heads]`
+    pub k_b: Tensor,
+    /// Stacked per-head `[kv_lora_rank, v_dim, heads]`
+    pub v_b: Tensor,
+    /// `[heads * v_dim, hidden]`
+    pub o: Tensor,
+    pub heads: usize,
+    pub kv_lora_rank: usize,
+    pub nope_dim: usize,
+    pub rope_dims: usize,
+    pub v_dim: usize,
+    pub rope_base: f32,
+    pub rope_interleaved: bool,
+    pub rope_freqs: Option<Tensor>,
+    pub kq_scale: f32,
+}
+
 /// The token mixer of a layer.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MixerSpec {
     Attention(AttentionSpec),
     GatedDeltaNet(GatedDeltaNetSpec),
+    Mla(MlaSpec),
 }
 
 /// Optional shared expert accompanying a routed MoE block (e.g. Qwen3.5-MoE, Gemma 4 26B-A4B).

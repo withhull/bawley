@@ -189,7 +189,13 @@ pub const CATALOG: &[CatalogEntry] = &[
         quant: "Q4_K_M",
         notes: "DeepSeek-R1-Distill-Qwen 32B Thinking (Q4_K_M, ~19.9 GiB)",
     },
-    // ---- GLM-Z1 reasoning family (glm4) ----
+    // ---- GLM-4.7 Flash (MLA MoE) & GLM-Z1 reasoning family ----
+    CatalogEntry {
+        tag: "glm4.7:flash",
+        repo: "unsloth/GLM-4.7-Flash-GGUF",
+        quant: "Q4_K_M",
+        notes: "GLM-4.7-Flash 30B-A3B MLA MoE (Q4_K_M, ~18 GiB)",
+    },
     CatalogEntry {
         tag: "glm-z1:9b",
         repo: "unsloth/GLM-Z1-9B-0414-GGUF",
@@ -201,6 +207,13 @@ pub const CATALOG: &[CatalogEntry] = &[
         repo: "unsloth/GLM-Z1-32B-0414-GGUF",
         quant: "Q4_K_M",
         notes: "GLM-Z1 32B Thinking (Q4_K_M, ~19.7 GiB)",
+    },
+    // ---- MiniMax-M2.5 MoE family (minimax-m2) ----
+    CatalogEntry {
+        tag: "minimax-m2.5",
+        repo: "unsloth/MiniMax-M2.5-GGUF",
+        quant: "Q4_K_M",
+        notes: "MiniMax-M2.5 230B-A10B MoE (sharded Q4_K_M)",
     },
 ];
 
