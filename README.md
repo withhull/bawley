@@ -6,20 +6,28 @@ Website: [bawley.run](https://bawley.run)
 
 ## Install
 
-Requires macOS on Apple Silicon (`arm64`) with Xcode Command Line Tools and Rust `1.96` ([rust-toolchain.toml](rust-toolchain.toml)).
+Requires macOS on Apple Silicon (`arm64`).
 
-### Build from source
+### Install script
 
 ```bash
-git clone https://github.com/withhull/bawley.git
-cd bawley
-cargo build --release -p bawley-cli
+curl -fsSL https://bawley.run/install.sh | sh
 ```
 
 ### Homebrew
 
 ```bash
 brew install --HEAD ./packaging/bawley.rb
+```
+
+### Build from source
+
+Requires Xcode Command Line Tools and Rust `1.96` ([rust-toolchain.toml](rust-toolchain.toml)).
+
+```bash
+git clone https://github.com/withhull/bawley.git
+cd bawley
+cargo build --release -p bawley-cli
 ```
 
 ## Quickstart
@@ -57,7 +65,7 @@ Run `bawley pull --list` to see built-in catalog tags, or pull any Hugging Face 
 | `llama3.2:3b` | Llama 3.2 | `Q4_K_M` | ~1.9 GiB | `bawley pull llama3.2:3b` |
 
 Supported architectures: `qwen3`, `qwen35`, `qwen35moe`, `qwen4exp`, `gemma3`, `llama` (Llama / Mistral / DeepSeek-Llama), `qwen2`, and `qwen3moe`.  
-Supported Metal quantizations: `F32`, `F16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q4_K`, `Q5_K`, `Q6_K` (plus off-GPU `F8_E4M3` for `qwen4exp` PLE tables).
+Supported quantizations: `F32`, `F16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q4_K`, `Q5_K`, `Q6_K` on Metal (plus off-GPU `F8_E4M3` for `qwen4exp` PLE tables), single-file and multi-shard GGUF (`-00001-of-0000N.gguf`).
 
 ## API
 
@@ -105,7 +113,7 @@ Every command supports `--json`. See [docs/reference.md](docs/reference.md) for 
 
 ## Benchmarks
 
-Paired ABBA measurements on MacBook Air M3 (8 GB) against `llama.cpp` `b11695` (`512` input / `256` output tokens, context `2048`, identical artifacts and token IDs):
+Paired ABBA measurements on MacBook Air M3 (8 GB) against `llama.cpp` (`512` input / `256` output tokens, context `2048`, identical artifacts and token IDs):
 
 | Model | Quant | Decode (Bawley vs. llama.cpp) | Warm TTFT (Bawley vs. llama.cpp) |
 | --- | --- | --- | --- |
@@ -117,19 +125,18 @@ Paired ABBA measurements on MacBook Air M3 (8 GB) against `llama.cpp` `b11695` (
 | Gemma 3 1B | `Q4_0` | 95.3 vs. 102.0 tok/s (0.93×) | 312 vs. 287 ms (1.09×) |
 | Llama 3.2 1B | `Q4_K_M` | 88.5 vs. 88.0 tok/s (**1.07×** paired) | 482 vs. 400 ms (1.10×) |
 
-All records above are locally-calibrated on M3 8 GB (engineering build; nothing is certified). Raw records and workload measurements (concurrent batching, prefix caching, speculative decoding, partial GPU residency) are in [benchmarks/results/8gb/](benchmarks/results/8gb/) and [docs/reference.md](docs/reference.md).
+See [benchmarks/README.md](benchmarks/README.md) to reproduce benchmarks on your own Mac and [docs/reference.md](docs/reference.md) for concurrent batching, prefix caching, speculative decoding, and streaming measurements.
 
 ## Documentation
 
 - [Technical Reference](docs/reference.md) — full CLI, HTTP API, quantization, runtime features, and repository layout
-- [Architecture Decisions](docs/adr/) — design contracts and engine ADRs
-- [Certification Matrix](docs/certification-matrix.md) — capability status and test evidence
-- [Benchmarks](benchmarks/README.md) — benchmark protocol and comparison rules
+- [Benchmarks](benchmarks/README.md) — reproducible benchmark harness and `verify --reference` protocol
+- [Contributing](CONTRIBUTING.md) — building, testing, and submitting pull requests
 
 ## Development
 
 ```bash
-scripts/test.sh                                         # fmt, clippy, and all 588 tests
+scripts/test.sh                                         # fmt, clippy, and full test suite
 scripts/verify-harnesses.sh path/to/model.gguf 3GiB     # live Metal CLI + API suite
 scripts/package-macos.sh                                # standalone arm64 release tarball
 ```

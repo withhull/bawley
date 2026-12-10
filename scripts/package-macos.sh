@@ -61,7 +61,6 @@ chmod 0755 "${STAGE_DIR}/bawley"
 cp README.md "${STAGE_DIR}/README.md"
 cp LICENSE "${STAGE_DIR}/LICENSE"
 cp NOTICE "${STAGE_DIR}/NOTICE"
-cp docs/certification-matrix.md "${STAGE_DIR}/CERTIFICATION-MATRIX.md"
 
 if [ -n "${CODESIGN_IDENTITY:-}" ]; then
     echo "signing binary with identity: ${CODESIGN_IDENTITY}"

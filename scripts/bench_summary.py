@@ -78,8 +78,7 @@ def main() -> int:
     md.append(f"# Baseline: {env['artifact']} on {env['chip']} ({env['tier']})")
     md.append("")
     md.append(
-        "Label: **locally-calibrated** (measured on this machine; thermals and "
-        "background load uncontrolled). Not a claim; see `docs/claims.md`."
+        "Measured on this machine (thermals and background load uncontrolled)."
     )
     md.append("")
     md.append(f"- macOS {env['macos']}, power: {env['power_source']}, memory {env['memory_bytes']} B")

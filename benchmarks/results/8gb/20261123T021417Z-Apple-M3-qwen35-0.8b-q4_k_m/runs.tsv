@@ -1,7 +1,0 @@
-round	slot	engine	status	reclaimable_mib_before	swap_delta_mib	record
-1	A	bawleycore-metal	ok	3451	0	r1-A-bawleycore-metal.json
-1	B	llama-metal	ok	3410	0	r1-B-llama-metal.json
-2	A	llama-metal	ok	3366	0	r2-A-llama-metal.json
-2	B	bawleycore-metal	ok	3369	0	r2-B-bawleycore-metal.json
-3	A	bawleycore-metal	ok	3489	0	r3-A-bawleycore-metal.json
-3	B	llama-metal	ok	3513	0	r3-B-llama-metal.json
