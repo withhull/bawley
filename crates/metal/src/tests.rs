@@ -5085,8 +5085,11 @@ fn rope_interleaved_matches_cpu_reference_chunk_and_off() {
         .zip(&k_ref)
         .map(|(a, b)| (a - b).abs())
         .fold(0.0f32, f32::max);
-    assert!(q_diff < 1e-6, "interleaved chunk q_diff={q_diff}");
-    assert!(k_diff < 1e-6, "interleaved chunk k_diff={k_diff}");
+    // Metal fast-math f32 sin/cos can differ from CPU libm by ~1-2 ULP
+    // (~1.01e-6 observed on macOS CI Apple Silicon GPUs); 1e-5 remains
+    // orders of magnitude tighter than any functional RoPE defect.
+    assert!(q_diff < 1e-5, "interleaved chunk q_diff={q_diff}");
+    assert!(k_diff < 1e-5, "interleaved chunk k_diff={k_diff}");
 
     // Also verify row-offset variant on row 2.
     qb.upload(0, &f32_bytes(&q_init)).unwrap();
@@ -5116,7 +5119,7 @@ fn rope_interleaved_matches_cpu_reference_chunk_and_off() {
         .zip(&q_ref[2 * heads * hd..3 * heads * hd])
         .map(|(a, b)| (a - b).abs())
         .fold(0.0f32, f32::max);
-    assert!(off_diff < 1e-6, "interleaved off diff={off_diff}");
+    assert!(off_diff < 1e-5, "interleaved off diff={off_diff}");
 }
 
 #[test]

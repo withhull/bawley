@@ -1735,6 +1735,7 @@ fn serve_concurrent_batch_with_cancel_and_crash_injection() {
     assert_eq!(runtime.worker_generation(), 1, "one warm worker load");
 
     // Part A: 4 concurrent HTTP requests (3 greedy of mixed lengths + 1 sampled).
+    let barrier = Arc::new(std::sync::Barrier::new(4));
     let mut handles = Vec::new();
     for i in 0..4 {
         let addr = addr.clone();
@@ -1743,6 +1744,7 @@ fn serve_concurrent_batch_with_cancel_and_crash_injection() {
         let max_t = max_lens[i];
         let temp = if i == 3 { 0.7 } else { 0.0 };
         let seed = 10 + i as u64;
+        let barrier = barrier.clone();
         handles.push(std::thread::spawn(move || {
             let body = serde_json::json!({
                 "model": "batch-m",
@@ -1762,6 +1764,7 @@ fn serve_concurrent_batch_with_cancel_and_crash_injection() {
                  Connection: close\r\n\r\n{body}",
                 body.len()
             );
+            barrier.wait();
             let raw = http_request(&addr, &req, None);
             let (head, payload) = raw.split_once("\r\n\r\n").expect("http response");
             assert!(head.contains("200 OK"), "member {i} failed:\n{raw}");
@@ -1883,31 +1886,57 @@ fn serve_concurrent_batch_with_cancel_and_crash_injection() {
             )
             .unwrap()
     };
-    let c0 = make_long_run(vec![1, 2, 3, 4]);
-    let c1 = make_long_run(vec![5, 6, 7, 8]);
-    let c2 = make_long_run(vec![9, 10, 11, 12]);
-    // Wait until the batch is actively emitting tokens, then SIGKILL the worker.
-    let mut saw_worker_failed = 0usize;
-    let mut killed = false;
-    for ev in &c0.events {
-        if !killed && matches!(ev, RunEvent::Token { .. }) {
-            let pid = runtime.worker_pid().expect("live worker pid");
-            unsafe {
-                libc::kill(pid as i32, libc::SIGKILL);
-            }
-            killed = true;
-        }
-        if let RunEvent::Error { code, .. } = ev {
-            assert_eq!(code, "WORKER_FAILED");
-            saw_worker_failed += 1;
+    // Hold the dispatcher busy with a temporary blocker run while all 3
+    // crash targets are enqueued, so they always coalesce into a single
+    // 3-member GPU batch regardless of disk/scheduling jitter on CI runners.
+    let blocker = make_long_run(vec![1, 2]);
+    let mut blocker_active = false;
+    for ev in &blocker.events {
+        if matches!(ev, RunEvent::Token { .. }) {
+            blocker_active = true;
             break;
         }
-        if let RunEvent::Done { .. } = ev {
+        if matches!(ev, RunEvent::Done { .. } | RunEvent::Error { .. }) {
             break;
         }
     }
-    assert!(killed, "batch started emitting tokens before SIGKILL");
-    for r in [c1, c2] {
+    assert!(blocker_active, "blocker run entered active execution");
+
+    let c0 = make_long_run(vec![1, 2, 3, 4]);
+    let c1 = make_long_run(vec![5, 6, 7, 8]);
+    let c2 = make_long_run(vec![9, 10, 11, 12]);
+    blocker.cancel.store(true, Ordering::Relaxed);
+    for ev in blocker.events {
+        if matches!(ev, RunEvent::Done { .. } | RunEvent::Error { .. }) {
+            break;
+        }
+    }
+
+    // Wait until all 3 members of the batch are actively emitting tokens,
+    // then SIGKILL the worker mid-batch.
+    for (idx, r) in [&c0, &c1, &c2].iter().enumerate() {
+        let mut saw_tok = false;
+        for ev in &r.events {
+            if matches!(ev, RunEvent::Token { .. }) {
+                saw_tok = true;
+                break;
+            }
+            if matches!(ev, RunEvent::Done { .. } | RunEvent::Error { .. }) {
+                break;
+            }
+        }
+        assert!(
+            saw_tok,
+            "batch member {idx} must emit at least one token before SIGKILL"
+        );
+    }
+    let pid = runtime.worker_pid().expect("live worker pid");
+    unsafe {
+        libc::kill(pid as i32, libc::SIGKILL);
+    }
+
+    let mut saw_worker_failed = 0usize;
+    for r in [c0, c1, c2] {
         for ev in r.events {
             if let RunEvent::Error { code, .. } = ev {
                 assert_eq!(code, "WORKER_FAILED");
